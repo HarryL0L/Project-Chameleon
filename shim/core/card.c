@@ -445,6 +445,17 @@ int card_start(void)
     }
     pthread_once(&g_caller_once, caller_key);
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (s >= 0 && connect(s, (struct sockaddr *)&addr, sizeof addr) == 0) {
+        /* One session at a time: taking the path over would leave that
+         * session's programs with a card nobody new can open. */
+        cham_log("card: another chameleon-kernel already serves %s", addr.sun_path);
+        close(s);
+        return -1;
+    }
+    if (s >= 0) { /* a socket can't connect twice */
+        close(s);
+        s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    }
     unlink(addr.sun_path); /* left by a service that is gone */
     if (s < 0 || pipe2(g_wake, O_CLOEXEC | O_NONBLOCK) != 0 ||
         bind(s, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(s, 16) != 0) {

@@ -105,6 +105,17 @@ static int read_all(int fd, void *buf, size_t len)
     return recv(fd, buf, len, MSG_WAITALL) == (ssize_t)len;
 }
 
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int g_retry_ms;       /* the wait before the next try; 0 = the connection holds */
+static int64_t g_retry_at;   /* no try before this */
+static int64_t g_shim_since; /* when the connection was made */
+
 /* The input socket: skip the device list, say who we are. */
 static void connect_shim(void)
 {
@@ -132,7 +143,9 @@ static void connect_shim(void)
         return;
     }
     g_shim = fd;
-    LOG("connected; the Android keyboard's text goes to text fields\n");
+    g_shim_since = now_ms();
+    if (!g_retry_ms)
+        LOG("connected; the Android keyboard's text goes to text fields\n");
     tell_shim();
 }
 
@@ -141,7 +154,15 @@ static void shim_readable(void)
     struct cham_evdev_record h;
     static char buf[sizeof(struct cham_ime_text) + 4096 + 1];
     if (!read_all(g_shim, &h, sizeof h) || h.size >= sizeof buf || !read_all(g_shim, buf, h.size)) {
-        LOG("lost libchameleon.so\n");
+        /* A connection that ends as soon as it is made (the service takes
+         * one input method; a second session's would keep taking it back):
+         * try again ever more slowly, and say so once. */
+        if (now_ms() - g_shim_since >= 2000)
+            g_retry_ms = 0;
+        if (!g_retry_ms)
+            LOG("lost libchameleon.so\n");
+        g_retry_ms = g_retry_ms ? (g_retry_ms < 16000 ? g_retry_ms * 2 : 30000) : 1000;
+        g_retry_at = now_ms() + g_retry_ms;
         close(g_shim);
         g_shim = -1;
         return;
@@ -266,7 +287,7 @@ int main(void)
     }
 
     for (;;) {
-        if (g_shim < 0)
+        if (g_shim < 0 && now_ms() >= g_retry_at)
             connect_shim();
         while (wl.prepare_read(g_display) != 0)
             wl.dispatch_pending(g_display);

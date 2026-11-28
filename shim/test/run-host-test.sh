@@ -102,6 +102,30 @@ log_check "the terminal gets the same, and the file's place" \
     'grep -q "^to stderr$" "$OUT/dl/out.txt" && grep -q "the debug log is $DL" "$OUT/dl/out.txt"'
 log_check "no wait for a program that stays" '! grep -q "\\] late$" "$DL"'
 log_check "the pipe is gone" '[ -z "$(ls "$OUT/dl/run")" ]'
+# One session at a time: the service refuses a path another one serves, and
+# the launcher says so before it starts anything of a second session.
+guard_check() {
+    if eval "$2"; then
+        echo "ok: one session: $1"
+    else
+        echo "FAIL: one session: $1"
+        exit 1
+    fi
+}
+start_kernel "$OUT/runtime-two" "$OUT/presenter-two" 1
+guard_check "a second service on the same path is refused" \
+    '! start_kernel "$OUT/runtime-two" "$OUT/presenter-two" 1 2> "$OUT/two.txt" &&
+     grep -q "another chameleon-kernel already serves" "$OUT/two.txt"'
+guard_check "the first one still answers" 'XDG_RUNTIME_DIR="$OUT/runtime-two" "$OUT/chameleon-kernel" --report > /dev/null'
+ln -sf "$OUT/chameleon-kernel" "$OUT/dl/chameleon-kernel"
+for f in libchameleon.so libchameleon_udev.so libgbm.so libEGL_chameleon.so; do
+    : > "$OUT/dl/$f" # the launcher only looks whether they are there
+done
+status=0
+XDG_RUNTIME_DIR="$OUT/runtime-two" DBUS_SESSION_BUS_ADDRESS=none CHAMELEON_INIT=$$ "$OUT/dl/chameleon" \
+    sh -c 'echo it ran' > "$OUT/dl/two.txt" 2>&1 || status=$?
+guard_check "the launcher refuses a second session" \
+    '[ "$status" = 2 ] && grep -q "a session is already running" "$OUT/dl/two.txt" && ! grep -q "it ran" "$OUT/dl/two.txt"'
 # The probe of the session's graphics stack (chameleon --probe): the card's
 # part against a service, and a part that crashes and one that hangs, which
 # it must report with the step they were at and outlive. (What it finds of

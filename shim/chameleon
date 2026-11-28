@@ -111,6 +111,15 @@ for lib in libchameleon.so libchameleon_udev.so libgbm.so libEGL_chameleon.so; d
     fi
 done
 
+# One session at a time: a second one would take the first's sockets (the
+# card, the input devices, the link to the app) and leave both half working.
+if XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-$PREFIX/tmp/runtime-$(id -u)} "$SHIM_DIR/chameleon-kernel" --report \
+    >/dev/null 2>&1; then
+    echo "chameleon: a session is already running. End it first (log out of it, or ^C in its terminal);" >&2
+    echo "chameleon: to start a program in it, run the program in a terminal inside it." >&2
+    exit 2
+fi
+
 # The device layer for every program in the session (the bus's services
 # too), as a device node is there for every program: the card, Chameleon's
 # input devices and working udev monitors, and gbm on the card.
