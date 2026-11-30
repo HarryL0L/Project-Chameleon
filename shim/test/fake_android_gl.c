@@ -182,7 +182,8 @@ typedef struct AHardwareBuffer {
 static AHardwareBuffer *fake_ahb_new(uint32_t w, uint32_t h, uint32_t format)
 {
     AHardwareBuffer *b = calloc(1, sizeof *b);
-    b->desc = (ahb_desc){.width = w, .height = h, .layers = 1, .format = format, .stride = w};
+    b->desc = (ahb_desc){.width = w, .height = h, .layers = 1, .format = format,
+                        .stride = getenv("FAKE_AHB_NO_STRIDE") ? 0 : w}; /* as some phones' allocators answer */
     b->refs = 1;
     b->nh.numFds = 1;
     b->nh.data[0] = memfd_create("dmabuf-fake", MFD_CLOEXEC); /* found by name, like a real dmabuf */

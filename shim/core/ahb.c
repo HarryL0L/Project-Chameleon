@@ -92,7 +92,7 @@ static int host_allocate(const ahb_desc *d, AHardwareBuffer **out)
 {
     AHardwareBuffer *b = calloc(1, sizeof *b);
     b->desc = *d;
-    b->desc.stride = d->width;
+    b->desc.stride = getenv("FAKE_AHB_NO_STRIDE") ? 0 : d->width; /* as some phones' allocators answer */
     b->refs = 1;
     b->nh = calloc(1, sizeof(native_handle) + sizeof(int));
     b->nh->numFds = 1;
@@ -577,6 +577,16 @@ static struct cham_bo *bo_new(AHardwareBuffer *buffer, const native_handle *nh, 
         return NULL;
     }
 
+    if (!stride) {
+        /* Some allocators (Samsung's) give no row length for a buffer only
+         * the GPU touches; its rows hold the width, as the kernel's checks
+         * need a framebuffer's pitch to say. */
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            cham_log("buffers: the phone's allocator gives no row length for a %ux%u buffer; "
+                     "%u bytes (the width) are reported", width, height, width * 4);
+        stride = width * 4;
+    }
     struct cham_bo *bo = calloc(1, sizeof *bo);
     bo->width = width;
     bo->height = height;

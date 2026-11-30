@@ -56,6 +56,14 @@ for want in '^chameleon report: ' '^frames: [1-9][0-9]* commits' '^card requests
         exit 1
     fi
 done
+# The same card where the phone's allocator gives no row length for a buffer
+# only the GPU touches (as Samsung's does): framebuffers must still be made.
+(
+    export FAKE_AHB_NO_STRIDE=1
+    start_kernel "$OUT/runtime-kms2" "$OUT/presenter2" 5
+    CHAMELEON_DRM_PATH="$OUT/card13" CHAMELEON_SOCKET="$OUT/presenter2" XDG_RUNTIME_DIR="$OUT/runtime-kms2" \
+        LD_LIBRARY_PATH="$OUT/names" LD_PRELOAD="$OUT/libchameleon.so" "$OUT/kms_test"
+)
 if XDG_RUNTIME_DIR="$OUT/nowhere" "$OUT/chameleon-kernel" --report 2>/dev/null; then
     echo "FAIL: a report without a session"
     exit 1

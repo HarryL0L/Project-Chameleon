@@ -54,6 +54,14 @@ typedef struct {
     uint32_t stride, rfu0;
     uint64_t rfu1;
 } ahb_desc;
+
+/* A buffer's row length in bytes. Some allocators (Samsung's) give none for
+ * a buffer only the GPU touches; its rows then hold the width, which is what
+ * the compositor and the kernel's checks are told (as libchameleon.so does). */
+static uint32_t pitch_of(const ahb_desc *d)
+{
+    return (d->stride ? d->stride : d->width) * 4;
+}
 typedef struct {
     int version, numFds, numInts;
     int data[];
@@ -491,7 +499,7 @@ static struct cham_bo *share_buffer(AHardwareBuffer *ahb, const native_handle *n
     if (fd < 0)
         return NULL;
     android.acquire(ahb); /* the bo's reference */
-    struct cham_bo *bo = cham_bo_wrap(ahb, nh, desc->width, desc->height, desc->stride * 4, format, android.release);
+    struct cham_bo *bo = cham_bo_wrap(ahb, nh, desc->width, desc->height, pitch_of(desc), format, android.release);
     if (!bo) {
         android.release(ahb);
         return NULL;
@@ -852,7 +860,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
         struct wl_proxy *params = wl.marshal_flags(s->dmabuf, 1 /* create_params */, &k_params_iface,
                                                    wl.get_version(s->dmabuf), 0, NULL);
         /* implicit layout: DRM_FORMAT_MOD_INVALID */
-        wl.marshal_flags(params, PARAMS_ADD, NULL, wl.get_version(params), 0, dmabuf, 0u, 0u, desc.stride * 4,
+        wl.marshal_flags(params, PARAMS_ADD, NULL, wl.get_version(params), 0, dmabuf, 0u, 0u, pitch_of(&desc),
                          (uint32_t)(DRM_FORMAT_MOD_INVALID >> 32),
                          (uint32_t)(DRM_FORMAT_MOD_INVALID & 0xffffffff));
         wl_buffer = wl.marshal_flags(params, PARAMS_CREATE_IMMED, wl.buffer_iface, wl.get_version(params), 0, NULL,
@@ -862,7 +870,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
         /* DRI3 1.0: one plane in the driver's own layout, which the X
          * server's gbm (ours, in Xwayland) finds by the dmabuf. The fd is
          * libxcb's to close. */
-        uint32_t stride = desc.stride * 4;
+        uint32_t stride = pitch_of(&desc);
         int fd = stride <= UINT16_MAX ? fcntl(dmabuf, F_DUPFD_CLOEXEC, 0) : -1;
         xcb_generic_error_t *e = NULL;
         if (fd >= 0) {
