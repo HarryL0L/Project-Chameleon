@@ -198,6 +198,15 @@ static int set_crtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y, 
     return ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &c);
 }
 
+/* Wait for the next vblank, so the calls after it have a whole refresh
+ * before a flip they queue completes (a slow machine, like the reference
+ * VM, may otherwise see a vblank between two calls). */
+static void next_vblank(int fd)
+{
+    union drm_wait_vblank vb = {.request = {.type = _DRM_VBLANK_RELATIVE, .sequence = 1}};
+    ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &vb);
+}
+
 static int page_flip(int fd, uint32_t crtc, uint32_t fb, uint32_t flags, uint64_t user_data)
 {
     struct drm_mode_crtc_page_flip f = {.crtc_id = crtc, .fb_id = fb, .flags = flags, .user_data = user_data};
@@ -280,6 +289,7 @@ static void legacy_checks(int fd)
     result("unknown CRTC", page_flip(fd, unknown, fb_b, 0, 0));
     result("unknown framebuffer", page_flip(fd, g_crtc, unknown, 0, 0));
     result("a smaller framebuffer", page_flip(fd, g_crtc, fb_small, 0, 0));
+    next_vblank(fd);
     result("a bigger framebuffer", page_flip(fd, g_crtc, fb_big, 0, 0));
     result("...another at once (the first hasn't completed)", page_flip(fd, g_crtc, fb_a, 0, 0));
     result("a framebuffer of another format", page_flip(fd, g_crtc, fb_argb, 0, 0));
@@ -287,11 +297,13 @@ static void legacy_checks(int fd)
     crtc_state(fd, "after", fb_big);
     result("back to the first framebuffer", page_flip(fd, g_crtc, fb_a, 0, 0));
     usleep(200000);
+    next_vblank(fd);
     result("with an event", page_flip(fd, g_crtc, fb_b, DRM_MODE_PAGE_FLIP_EVENT, 0x1234));
     result("...again while it is pending", page_flip(fd, g_crtc, fb_a, DRM_MODE_PAGE_FLIP_EVENT, 1));
     result("...and without an event", page_flip(fd, g_crtc, fb_a, 0, 0));
     event(fd, "  its event", 0x1234);
     crtc_state(fd, "after", fb_b);
+    next_vblank(fd);
     result("without an event", page_flip(fd, g_crtc, fb_a, 0, 0));
     no_event(fd, "  no event comes");
     crtc_state(fd, "after", fb_a);

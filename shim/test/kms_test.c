@@ -1361,11 +1361,16 @@ int main(int argc, char **argv)
         for (int i = 0; i < 3; i++)
             ok = ok && drmModePageFlip(fd, lcrtc, lfb[i & 1], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0 && wait_flip(fd, 1000);
         usleep(50000);
+        /* Right after a vblank: a whole refresh before the flip completes. */
+        drmVBlank vbl = {.request = {.type = DRM_VBLANK_RELATIVE, .sequence = 1}};
+        drmWaitVBlank(fd, &vbl);
         presents = g_presents;
         ok = ok && drmModePageFlip(fd, lcrtc, lfb[1], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0;
         int busy = drmModePageFlip(fd, lcrtc, lfb[0], DRM_MODE_PAGE_FLIP_EVENT, NULL) != 0 && errno == EBUSY;
         ok = ok && wait_flip(fd, 1000);
         CHECK(ok && busy && g_presents == presents + 1, "...PAGE_FLIP shows the next, one at a time, and its event comes");
+        vbl = (drmVBlank){.request = {.type = DRM_VBLANK_RELATIVE, .sequence = 1}};
+        drmWaitVBlank(fd, &vbl);
         presents = g_presents;
         ok = drmModePageFlip(fd, lcrtc, lfb[0], 0, NULL) == 0;
         busy = drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) != 0 && errno == EBUSY;
