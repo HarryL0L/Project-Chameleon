@@ -5,9 +5,9 @@
  * there for every program.
  *
  * The card's nodes (/dev/dri/card0, or $CHAMELEON_DRM_PATH, and the render
- * node /dev/dri/renderD128; libchameleon_udev.so lists them as drm devices)
- * are served by chameleon-kernel (card.c), as device nodes by the kernel:
- * opening one
+ * node /dev/dri/renderD128, or the numbers common/chameleon_drm.h picks;
+ * libchameleon_udev.so lists them as drm devices) are served by
+ * chameleon-kernel (card.c), as device nodes by the kernel: opening one
  * returns the read end of a pipe the program polls and read()s DRM events
  * from, and a DRM ioctl on it is sent there as the system call's
  * arguments (the service reads and writes our memory itself). Each open is

@@ -154,6 +154,36 @@ log_check "the probe's exit status says something failed" '[ "$status" = 1 ]'
 cc $CFLAGS -shared -fvisibility=hidden -o "$OUT/libchameleon_udev.so" shim/udev/*.c -Wl,-soname,libchameleon_udev.so
 cc -O1 -g -Wall -Wextra -o "$OUT/udev_test" shim/test/udev_test.c $(pkg-config --cflags --libs libinput libudev)
 LD_PRELOAD="$OUT/libchameleon_udev.so" "$OUT/udev_test"
+# A program says so when its view of the card can't be the session's: the
+# numbers aren't the launcher's, or the device tree can't be made. A
+# program with everything right says nothing.
+tree_check() {
+    if eval "$2"; then
+        echo "ok: the card's device tree: $1"
+    else
+        echo "FAIL: the card's device tree: $1"
+        exit 1
+    fi
+}
+mkdir -p "$OUT/tree-alone" && chmod 700 "$OUT/tree-alone"
+CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR="$OUT/tree-alone" LD_PRELOAD="$OUT/libchameleon_udev.so" \
+    readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-alone.txt"
+tree_check "without chameleon-kernel it says the paths are the system's" \
+    'grep -q "readlink: sysfs: chameleon-kernel.s devices don.t answer here (.*), so /sys/dev/char/226:0 and the like are the system.s" "$OUT/tree-alone.txt"'
+start_kernel "$OUT/tree-run" "$OUT/presenter-tree" 1
+CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR="$OUT/tree-run" LD_PRELOAD="$OUT/libchameleon_udev.so" \
+    readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-quiet.txt"
+tree_check "nothing to say when it is right" '[ ! -s "$OUT/tree-quiet.txt" ]'
+env -u CHAMELEON_DRM_CARD -u CHAMELEON_DRM_RENDER XDG_RUNTIME_DIR="$OUT/tree-run" LD_PRELOAD="$OUT/libchameleon_udev.so" \
+    readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-numbers.txt"
+tree_check "a program without the session's numbers says so" \
+    'grep -q "readlink: sysfs: CHAMELEON_DRM_CARD=(not set), CHAMELEON_DRM_RENDER=(not set) here, so this program names the card card0 and renderD128" "$OUT/tree-numbers.txt"'
+CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR=/proc/self/nowhere LD_PRELOAD="$OUT/libchameleon_udev.so" \
+    readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-fail.txt"
+tree_check "a tree that can't be made says where and why" \
+    'grep -q "readlink: sysfs: cannot make the card.s device tree (/proc/self/nowhere.*: .*); libdrm won.t find the card here" "$OUT/tree-fail.txt"'
+cc -O1 -Wall -Wextra -o "$OUT/drm_nodes_test" shim/test/drm_nodes_test.c -lpthread
+"$OUT/drm_nodes_test"
 cc -O1 -Wall -Wextra -o "$OUT/glsl_fix_test" shim/test/glsl_fix_test.c shim/gles/glsl_fix.c
 "$OUT/glsl_fix_test"
 cc -O1 -g -Wall -Wextra -o "$OUT/input_test" shim/test/input_test.c $(pkg-config --cflags --libs wayland-server)
@@ -166,6 +196,14 @@ cc -O1 -g -Wall -Wextra -o "$OUT/evdev_test" shim/test/evdev_test.c -lpthread $(
 start_kernel "$OUT/runtime-ev" "$OUT/presenter-evdev"
 CHAMELEON_DRM_PATH="$OUT/card7" CHAMELEON_SOCKET="$OUT/presenter-evdev" XDG_RUNTIME_DIR="$OUT/runtime-ev" \
     LD_PRELOAD="$OUT/libchameleon.so:$OUT/libchameleon_udev.so" "$OUT/evdev_test"
+# The same for a card on the next free numbers, as on a phone whose GPU has
+# DRM nodes of its own (card0, renderD128): those stay the system's. It
+# starts with the first run's tree left in its runtime directory, as a
+# phone keeps the tree of an earlier session with other numbers.
+mkdir -p "$OUT/runtime-ev2" && cp -a "$OUT/runtime-ev"/chameleon-sys* "$OUT/runtime-ev2/"
+start_kernel "$OUT/runtime-ev2" "$OUT/presenter-evdev2"
+CHAMELEON_DRM_CARD=1 CHAMELEON_DRM_RENDER=129 CHAMELEON_DRM_PATH="$OUT/card10" CHAMELEON_SOCKET="$OUT/presenter-evdev2" \
+    XDG_RUNTIME_DIR="$OUT/runtime-ev2" LD_PRELOAD="$OUT/libchameleon.so:$OUT/libchameleon_udev.so" "$OUT/evdev_test"
 # The same for a session that started before the app reported its screen.
 start_kernel "$OUT/runtime-late" "$OUT/presenter-late" 1
 EVDEV_TEST_LATE_APP=1 CHAMELEON_DRM_PATH="$OUT/card8" CHAMELEON_SOCKET="$OUT/presenter-late" \

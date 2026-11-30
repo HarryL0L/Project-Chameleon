@@ -150,7 +150,14 @@ over, whoever reads it; see the buffers' fences below).
   describes it as for virtio-gpu, while it exists, and EGL lists it as the
   GPU's device (`EGL_EXT_device_drm` with `_render_node`; wlroots opens its
   display there). Real entries in `/dev/dri` are listed next to them and
-  stay real, except a real `card0` or `renderD128`, which ours hide. Enumerations of other
+  stay real. On a phone whose GPU has DRM nodes of its own (Exynos phones'
+  Xclipse), the card takes the next free numbers, as a second card does
+  (`card2`/`renderD130` next to the phone's `card0`, `card1`, `renderD128`
+  and `renderD129`; the launcher picks them and passes them on in
+  `CHAMELEON_DRM_CARD` and `CHAMELEON_DRM_RENDER`); the phone's nodes then
+  open as themselves for its own driver under Android's EGL and Vulkan and
+  are listed in `/dev/dri` as a second card's are, while udev lists only
+  the card, so compositors take it. Enumerations of other
   subsystems (`power_supply`, `backlight`, ...) pass through to the real
   libudev, without its monitor events. Any program in the session
   (`libinput debug-events`) sees the same devices while KWin runs.

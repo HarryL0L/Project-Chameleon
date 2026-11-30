@@ -33,8 +33,20 @@
 #include <xf86drmMode.h>
 
 #include "../../common/cham_io.h"
+#include "../../common/chameleon_drm.h"
 
 #include "check.h"
+
+/* stat() of `path` answers as the system does (past the interposers): the
+ * path isn't the card's. */
+static int as_system(const char *path)
+{
+    struct stat seen, real;
+    int seen_ok = stat(path, &seen) == 0, seen_errno = errno;
+    int real_ok = syscall(SYS_newfstatat, AT_FDCWD, path, &real, 0) == 0;
+    return seen_ok == real_ok && (seen_ok ? seen.st_rdev == real.st_rdev && seen.st_ino == real.st_ino
+                                          : seen_errno == errno);
+}
 
 static int open_restricted(const char *path, int flags, void *data)
 {
@@ -232,9 +244,9 @@ int main(void)
     CHECK(syspath && !udev_list_entry_get_next(first), "one render node listed (%s)", syspath ? syspath : "none");
     d = syspath ? udev_device_new_from_syspath(udev, syspath) : NULL;
     node = d ? udev_device_get_devnode(d) : NULL;
-    CHECK(node && strcmp(node, "/dev/dri/renderD128") == 0 && stat(node, &st) == 0 && S_ISCHR(st.st_mode) &&
-              st.st_rdev == makedev(226, 128) && st.st_rdev == udev_device_get_devnum(d),
-          "/dev/dri/renderD128, 226:128 (%s)", node ? node : "none");
+    CHECK(node && strcmp(node, CHAM_RENDER_PATH) == 0 && stat(node, &st) == 0 && S_ISCHR(st.st_mode) &&
+              st.st_rdev == makedev(226, CHAM_RENDER_MINOR) && st.st_rdev == udev_device_get_devnum(d),
+          "%s, 226:%u (%s)", CHAM_RENDER_PATH, CHAM_RENDER_MINOR, node ? node : "none");
     CHECK(d && !udev_device_get_tags_list_entry(d) && udev_device_get_property_value(d, "ID_PATH"),
           "untagged, with its path (ID_PATH)");
     if (d)
@@ -245,41 +257,44 @@ int main(void)
      * platform card with a render node (virtio-gpu's nodes). */
     printf("libdrm\n");
     char *name = drmGetPrimaryDeviceNameFromFd(fd);
-    CHECK(name && strcmp(name, "/dev/dri/card0") == 0, "primary node name (%s)", name ? name : "none");
+    CHECK(name && strcmp(name, CHAM_DRM_PATH) == 0, "primary node name (%s)", name ? name : "none");
     free(name);
     name = drmGetRenderDeviceNameFromFd(fd);
-    CHECK(name && strcmp(name, "/dev/dri/renderD128") == 0, "render node name (%s)", name ? name : "none");
+    CHECK(name && strcmp(name, CHAM_RENDER_PATH) == 0, "render node name (%s)", name ? name : "none");
     free(name);
     CHECK(drmGetNodeTypeFromFd(fd) == DRM_NODE_PRIMARY, "node type: primary");
-    int rfd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    int rfd = open(CHAM_RENDER_PATH, O_RDWR | O_CLOEXEC);
     CHECK(rfd >= 0 && drmGetNodeTypeFromFd(rfd) == DRM_NODE_RENDER, "the render node opens; node type: render");
     name = rfd >= 0 ? drmGetPrimaryDeviceNameFromFd(rfd) : NULL;
-    CHECK(name && strcmp(name, "/dev/dri/card0") == 0, "...its primary node (%s)", name ? name : "none");
+    CHECK(name && strcmp(name, CHAM_DRM_PATH) == 0, "...its primary node (%s)", name ? name : "none");
     free(name);
     name = rfd >= 0 ? drmGetDeviceNameFromFd2(rfd) : NULL;
-    CHECK(name && strcmp(name, "/dev/dri/renderD128") == 0, "...its name from its uevent (%s)", name ? name : "none");
+    CHECK(name && strcmp(name, CHAM_RENDER_PATH) == 0, "...its name from its uevent (%s)", name ? name : "none");
     free(name);
     if (rfd >= 0)
         close(rfd);
     name = drmGetDeviceNameFromFd2(fd);
-    CHECK(name && strcmp(name, "/dev/dri/card0") == 0, "device name from its uevent (%s)", name ? name : "none");
+    CHECK(name && strcmp(name, CHAM_DRM_PATH) == 0, "device name from its uevent (%s)", name ? name : "none");
     free(name);
     drmDevicePtr dev = NULL;
     CHECK(drmGetDevice2(fd, 0, &dev) == 0 && dev->bustype == DRM_BUS_PLATFORM &&
               dev->available_nodes == (1 << DRM_NODE_PRIMARY | 1 << DRM_NODE_RENDER) &&
-              strcmp(dev->nodes[DRM_NODE_PRIMARY], "/dev/dri/card0") == 0 &&
-              strcmp(dev->nodes[DRM_NODE_RENDER], "/dev/dri/renderD128") == 0 &&
+              strcmp(dev->nodes[DRM_NODE_PRIMARY], CHAM_DRM_PATH) == 0 &&
+              strcmp(dev->nodes[DRM_NODE_RENDER], CHAM_RENDER_PATH) == 0 &&
               strcmp(dev->businfo.platform->fullname, "chameleon") == 0 &&
               strcmp(dev->deviceinfo.platform->compatible[0], "chameleon") == 0,
-          "drmGetDevice2: platform device \"chameleon\" with card0 and renderD128");
+          "drmGetDevice2: platform device \"chameleon\" with %s and %s", CHAM_DRM_NAME, CHAM_RENDER_NAME);
     drmFreeDevice(&dev);
     char resolved[PATH_MAX];
-    CHECK(realpath("/sys/dev/char/226:0/device", resolved) && strcmp(resolved, "/sys/devices/platform/chameleon") == 0,
+    char link[64];
+    snprintf(link, sizeof link, "/sys/dev/char/226:%u/device", CHAM_DRM_MINOR);
+    CHECK(realpath(link, resolved) && strcmp(resolved, "/sys/devices/platform/chameleon") == 0,
           "realpath of its device link (%s)", resolved);
-    CHECK(realpath("/sys/dev/char/226:128/device", resolved) &&
+    snprintf(link, sizeof link, "/sys/dev/char/226:%u/device", CHAM_RENDER_MINOR);
+    CHECK(realpath(link, resolved) &&
               strcmp(resolved, "/sys/devices/platform/chameleon") == 0,
           "...the render node's leads to the same device (%s)", resolved);
-    int fd2 = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    int fd2 = open(CHAM_DRM_PATH, O_RDWR | O_CLOEXEC);
     CHECK(fd2 >= 0 && drmIsKMS(fd2), "the named node opens as the card");
     if (fd2 >= 0)
         close(fd2);
@@ -291,7 +306,10 @@ int main(void)
         snprintf(listed + strlen(listed), sizeof listed - strlen(listed), "%s ", e->d_name);
     if (dir)
         closedir(dir);
-    int missing = !strstr(listed, "card0 ") + !strstr(listed, "renderD128 "), real_dri = (int)syscall(SYS_openat, AT_FDCWD, "/dev/dri",
+    char our_names[2][24];
+    snprintf(our_names[0], sizeof our_names[0], "%s ", CHAM_DRM_NAME);
+    snprintf(our_names[1], sizeof our_names[1], "%s ", CHAM_RENDER_NAME);
+    int missing = !strstr(listed, our_names[0]) + !strstr(listed, our_names[1]), real_dri = (int)syscall(SYS_openat, AT_FDCWD, "/dev/dri",
                                                                      O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     char dents[4096];
     long n;
@@ -306,7 +324,7 @@ int main(void)
             } *d = (void *)(dents + off);
             char want[300];
             snprintf(want, sizeof want, "%s ", d->name);
-            if (d->name[0] != '.' && strcmp(d->name, "card0") != 0 && strcmp(d->name, "renderD128") != 0) {
+            if (d->name[0] != '.' && strcmp(want, our_names[0]) != 0 && strcmp(want, our_names[1]) != 0) {
                 struct stat real_st, seen_st;
                 missing += !strstr(listed, want) ||
                            (fstatat(real_dri, d->name, &real_st, 0) == 0 &&
@@ -318,6 +336,12 @@ int main(void)
     if (real_dri >= 0)
         close(real_dri);
     CHECK(!missing, "/dev/dri: the card's nodes and every real entry, the real ones as they are (%s)", listed);
+    if (CHAM_RENDER_MINOR != 128) {
+        /* A phone's own render node at the first number (as on Exynos phones)
+         * stays its own: the card took the next free numbers. */
+        CHECK(as_system("/dev/dri/renderD128") && as_system("/dev/dri/card0"),
+              "the card on %s and %s; card0 and renderD128 are left to the system", CHAM_DRM_NAME, CHAM_RENDER_NAME);
+    }
 
     /* Tag filters as systemd's libudev applies them: a device needs every
      * tag; the card has seat, the input event nodes none. */
@@ -328,7 +352,7 @@ int main(void)
     CHECK(udev_enumerate_scan_devices(e) == 0, "scan with a tag filter succeeds");
     first = udev_enumerate_get_list_entry(e);
     syspath = first ? udev_list_entry_get_name(first) : NULL;
-    CHECK(syspath && strstr(syspath, "/card0") && !udev_list_entry_get_next(first),
+    CHECK(syspath && strstr(syspath, CHAM_DRM_NAME) && !udev_list_entry_get_next(first),
           "tag seat: only the card (%s)", syspath ? syspath : "none");
     udev_enumerate_add_match_tag(e, "power-switch");
     udev_enumerate_scan_devices(e);
@@ -597,9 +621,9 @@ int main(void)
     struct udev_device *uev = poll(&mp, 1, 2000) == 1 ? udev_monitor_receive_device(drm_mon) : NULL;
     const char *action = uev ? udev_device_get_action(uev) : NULL;
     const char *hotplug = uev ? udev_device_get_property_value(uev, "HOTPLUG") : NULL;
-    CHECK(uev && action && strcmp(action, "change") == 0 && strcmp(udev_device_get_sysname(uev), "card0") == 0 &&
+    CHECK(uev && action && strcmp(action, "change") == 0 && strcmp(udev_device_get_sysname(uev), CHAM_DRM_NAME) == 0 &&
               hotplug && strcmp(hotplug, "1") == 0,
-          "window resized: card0 \"change\" with HOTPLUG=1 (%s)", action ? action : "no event");
+          "window resized: %s \"change\" with HOTPLUG=1 (%s)", CHAM_DRM_NAME, action ? action : "no event");
     if (uev)
         udev_device_unref(uev);
     drmModeRes *res = drmModeGetResources(fd);
