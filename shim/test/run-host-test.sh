@@ -93,6 +93,36 @@ log_check "its lines are whole and in order" \
 log_check "the working files are gone" '[ ! -e "$OUT/log.txt.0" ] && [ ! -e "$OUT/log.txt.1" ]'
 printf 'short\nno newline at the end' | "$OUT/chameleon-log" "$OUT/log2.txt" > /dev/null
 log_check "a short session whole" '[ "$(sed "s/^\[[^]]*\] //" "$OUT/log2.txt" | tr "\n" "|")" = "short|no newline at the end|" ]'
+# The launcher's pick of the card's node numbers, against a stand-in
+# /dev/dri: a node apps may open is the phone's (its GPU driver's) and is
+# passed over; a locked one (many phones' card0) is no one's, so its number
+# is the card's. As the launcher runs, never as root (root opens anything).
+PICK=$(mktemp -d) && chmod 755 "$PICK" # where the launcher's user can reach it
+sed -n '/^if \[ -z "\${CHAMELEON_DRM_CARD:-}" \]/,/export CHAMELEON_DRM_RENDER=/p' shim/chameleon |
+    sed "s|/dev/dri/|$PICK/dri/|g" > "$PICK/pick.sh"
+printf 'fi\necho "$CHAMELEON_DRM_CARD $CHAMELEON_DRM_RENDER"\n' >> "$PICK/pick.sh"
+pick() {
+    rm -rf "$PICK/dri" && mkdir -m 755 "$PICK/dri"
+    for node in $2; do
+        touch "$PICK/dri/${node%:*}" && chmod "${node#*:}" "$PICK/dri/${node%:*}"
+    done
+    if [ "$(id -u)" = 0 ]; then
+        got=$(env -u CHAMELEON_DRM_CARD -u CHAMELEON_DRM_RENDER setpriv --reuid=65534 --regid=65534 --clear-groups sh < "$PICK/pick.sh")
+    else
+        got=$(env -u CHAMELEON_DRM_CARD -u CHAMELEON_DRM_RENDER sh < "$PICK/pick.sh")
+    fi
+    if [ "$got" = "$3" ]; then
+        echo "ok: the card's numbers: $1 ($got)"
+    else
+        echo "FAIL: the card's numbers: $1: $got, not $3"
+        exit 1
+    fi
+}
+pick "no DRM nodes" "" "0 128"
+pick "a locked card0, as many phones have" "card0:000" "0 128"
+pick "the phone's own nodes" "card0:666 card1:666 renderD128:666 renderD129:666" "2 130"
+pick "the phone's own nodes and a locked one after them" "card0:666 card1:000 renderD128:666" "1 129"
+rm -rf "$PICK"
 # The launcher's part: the session's output and exit status through the
 # recorder, which doesn't wait for a program that outlives the session.
 mkdir -p "$OUT/dl/home"

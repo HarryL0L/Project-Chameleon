@@ -157,7 +157,9 @@ over, whoever reads it; see the buffers' fences below).
   `CHAMELEON_DRM_CARD` and `CHAMELEON_DRM_RENDER`); the phone's nodes then
   open as themselves for its own driver under Android's EGL and Vulkan and
   are listed in `/dev/dri` as a second card's are, while udev lists only
-  the card, so compositors take it. Enumerations of other
+  the card, so compositors take it. A node apps may not open (many
+  phones have a locked `card0`) is no one's here: its number stays the
+  card's. Enumerations of other
   subsystems (`power_supply`, `backlight`, ...) pass through to the real
   libudev, without its monitor events. Any program in the session
   (`libinput debug-events`) sees the same devices while KWin runs.
