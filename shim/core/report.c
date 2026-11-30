@@ -64,7 +64,7 @@ void report_count(int what)
     __atomic_add_fetch(&g_counts[what], 1, __ATOMIC_RELAXED);
 }
 
-static void comm_of(pid_t pid, char *out, size_t size)
+void report_comm(pid_t pid, char *out, size_t size)
 {
     char path[40];
     snprintf(path, sizeof path, "/proc/%d/comm", (int)pid);
@@ -118,7 +118,7 @@ void report_request(unsigned nr, const char *name, int waits, int ret, uint64_t 
         g_answers[i].nr = nr;
         g_answers[i].ret = ret;
         g_answers[i].count = 0;
-        comm_of(card_caller_pid(), g_answers[i].comm, sizeof g_answers[i].comm);
+        report_comm(card_caller_pid(), g_answers[i].comm, sizeof g_answers[i].comm);
         first = 1;
     }
     if (i < g_nanswers) {
@@ -138,12 +138,12 @@ void report_request(unsigned nr, const char *name, int waits, int ret, uint64_t 
     else if (first)
         cham_log("debug: %s: %s, the first one (%.2f ms)", comm, request_name(nr, buf, sizeof buf), ns / 1e6);
     if (say_slow) {
-        comm_of(card_caller_pid(), comm, sizeof comm);
+        report_comm(card_caller_pid(), comm, sizeof comm);
         cham_log("debug: slow: %s waited %.1f ms for %s", comm, ns / 1e6, request_name(nr, buf, sizeof buf));
     }
 }
 
-void report_refusal(int kind, int err, const char *fmt, ...)
+int report_refusal(int kind, int err, const char *fmt, ...)
 {
     char text[sizeof g_reasons[0].text];
     va_list ap;
@@ -170,14 +170,15 @@ void report_refusal(int kind, int err, const char *fmt, ...)
         g_reasons_full = 1;
     pthread_mutex_unlock(&g_report_lock);
     /* a real commit's refusal is logged by its caller, always */
-    if (g_debug && first && kind != REPORT_COMMIT)
+    if (g_debug && first && (kind == REPORT_TEST || kind == REPORT_LEGACY))
         cham_log("debug: a %s was refused (%s): %s (the first time)",
                  kind == REPORT_TEST ? "test commit" : "legacy call", strerror(-err), text);
+    return first;
 }
 
 void report_write(FILE *out)
 {
-    static const char *const k_kinds[] = {"commit", "test commit", "legacy call"};
+    static const char *const k_kinds[] = {"commit", "test commit", "legacy call", "framebuffer"};
     char buf[48], comm[20];
     uint32_t w, h;
     uint64_t all = 0, refused = 0;
@@ -185,7 +186,7 @@ void report_write(FILE *out)
     pid_t master = kms_master_pid();
     fprintf(out, "chameleon report: chameleon-kernel has run for %.0f s\n", (now_ns() - g_start_ns) / 1e9);
     if (master) {
-        comm_of(master, comm, sizeof comm);
+        report_comm(master, comm, sizeof comm);
         fprintf(out, "screen: mode %ux%u, set by %s (the DRM master)\n", w, h, comm);
     } else {
         fprintf(out, "screen: no DRM master now (last mode %ux%u)\n", w, h);

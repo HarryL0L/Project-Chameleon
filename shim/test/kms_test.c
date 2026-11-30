@@ -679,12 +679,19 @@ int main(int argc, char **argv)
         CHECK(drmModeAddFB2(fd, 1080, 1800, DRM_FORMAT_RGB565, handles, pitches, offsets, &fb, 0) != 0 &&
                   errno == EINVAL,
               "a framebuffer in a format no plane shows is refused (EINVAL)");
+        pitches[0] = 1000;
+        CHECK(drmModeAddFB2(fd, 1080, 1800, DRM_FORMAT_XBGR8888, handles, pitches, offsets, &fb, 0) != 0 &&
+                  errno == EINVAL,
+              "a framebuffer whose rows are shorter than its width is refused (EINVAL)");
         struct gbm_bo *xrgb = gbm_bo_create(gbm, 640, 480, DRM_FORMAT_XRGB8888, GBM_BO_USE_SCANOUT);
         handles[0] = xrgb ? gbm_bo_get_handle(xrgb).u32 : 0;
         pitches[0] = xrgb ? gbm_bo_get_stride(xrgb) : 0;
         CHECK(xrgb && drmModeAddFB2(fd, 640, 480, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0) == 0 &&
                   drmModeRmFB(fd, fb) == 0,
               "an XRGB8888 framebuffer is accepted");
+        CHECK(xrgb && drmModeAddFB2(fd, 640, 500, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0) != 0 &&
+                  errno == EINVAL,
+              "a framebuffer bigger than its buffer is refused (EINVAL)");
         if (xrgb)
             gbm_bo_destroy(xrgb);
     }

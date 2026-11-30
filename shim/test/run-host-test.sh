@@ -44,7 +44,10 @@ CHAMELEON_DRM_PATH="$OUT/card0" CHAMELEON_SOCKET="$OUT/presenter" XDG_RUNTIME_DI
 # the refusals kms_test provoked and the card's reasons.
 for want in '^chameleon report: ' '^frames: [1-9][0-9]* commits' '^card requests: [1-9][0-9]*, [1-9][0-9]* refused' \
     '^  MODE_ATOMIC  *[1-9]' ' x MODE_ATOMIC: Invalid argument (kms_test)' ' x commit, .*: ' ' x test commit, .*: ' \
-    ' x ioctl 0x.* (not one of the card.s): Invalid argument'; do
+    ' x ioctl 0x.* (not one of the card.s): Invalid argument' \
+    ' x framebuffer, Invalid argument: kms_test: a format no plane shows$' \
+    ' x framebuffer, Invalid argument: kms_test: a row shorter than the width$' \
+    ' x framebuffer, Invalid argument: kms_test: bigger than its buffer$'; do
     if grep -q -- "$want" "$OUT/report.txt"; then
         echo "ok: the report has: $want"
     else

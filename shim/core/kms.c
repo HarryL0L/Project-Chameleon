@@ -789,20 +789,40 @@ static void dumb_show(const struct fb *fb, uint32_t y1, uint32_t y2)
 
 /* ---- framebuffers ---- */
 
+/* Says why a framebuffer was refused, once for each reason (the program
+ * only learns an errno), and gives back err. */
+static int fb_refused(const struct fake_fd *f, const struct drm_mode_fb_cmd2 *c, const struct cham_bo *bo, int err,
+                      const char *why)
+{
+    static int said;
+    char comm[20], buffer[48] = "";
+    report_comm(f->pid, comm, sizeof comm);
+    if (bo)
+        snprintf(buffer, sizeof buffer, ", its buffer %ux%u", bo->width, bo->height);
+    if (report_refusal(REPORT_FRAMEBUFFER, err, "%s: %s", comm, why) && said < 20) {
+        said++;
+        cham_log("refusing %s's framebuffer (%s): %s: format %.4s %ux%u, pitch %u, offset %u, flags 0x%x, "
+                 "modifier 0x%llx%s",
+                 comm, strerror(-err), why, (const char *)&c->pixel_format, c->width, c->height, c->pitches[0],
+                 c->offsets[0], c->flags, (unsigned long long)c->modifier[0], buffer);
+    }
+    return err;
+}
+
 static int add_fb2(struct fake_fd *f, struct drm_mode_fb_cmd2 *c)
 {
-    if (!plane_has_format(c->pixel_format))
-        return -EINVAL; /* as the kernel: a format no plane can show */
+    if (!plane_has_format(c->pixel_format)) /* as the kernel: a format no plane can show */
+        return fb_refused(f, c, NULL, -EINVAL, "a format no plane shows");
     if (!c->width || !c->height || (uint64_t)c->pitches[0] < (uint64_t)c->width * 4)
-        return -EINVAL; /* framebuffer_check: a row holds the width */
+        return fb_refused(f, c, NULL, -EINVAL, "a row shorter than the width"); /* framebuffer_check */
     struct cham_bo *bo = handle_bo(f, c->handles[0]), *mem = NULL;
     if (!bo)
-        return -ENOENT;
+        return fb_refused(f, c, NULL, -ENOENT, "no buffer with that handle");
     if (bo->dumb) {
         /* What the memory holds may be a framebuffer (drm_gem_fb_init_with_funcs);
          * the card's copy of it is the buffer that goes on screen. */
         if ((uint64_t)(c->height - 1) * c->pitches[0] + (uint64_t)c->width * 4 + c->offsets[0] > bo->dumb->size)
-            return -EINVAL;
+            return fb_refused(f, c, NULL, -EINVAL, "bigger than its dumb buffer");
         mem = bo;
         bo_ref_locked(mem);
         pthread_mutex_unlock(&g_lock); /* allocating takes it */
@@ -813,7 +833,7 @@ static int add_fb2(struct fake_fd *f, struct drm_mode_fb_cmd2 *c)
             return -ENOMEM;
         }
     } else if (c->width > bo->width || c->height > bo->height) {
-        return -EINVAL;
+        return fb_refused(f, c, bo, -EINVAL, "bigger than its buffer");
     }
     struct fb *fb = calloc(1, sizeof *fb);
     if (!fb) {

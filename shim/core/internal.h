@@ -287,9 +287,12 @@ int report_debug(void); /* the session records a debug log (chameleon --debug-lo
 /* A card request `nr` (name NULL: not one of the card's) answered `ret` after
  * ns; waits: its caller asked to wait, the time says nothing. */
 void report_request(unsigned nr, const char *name, int waits, int ret, uint64_t ns);
-enum { REPORT_COMMIT, REPORT_TEST, REPORT_LEGACY };
-/* Why a commit (REPORT_*) was refused with err. */
-void report_refusal(int kind, int err, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+enum { REPORT_COMMIT, REPORT_TEST, REPORT_LEGACY, REPORT_FRAMEBUFFER };
+/* Why a commit or framebuffer (REPORT_*) was refused with err; 1 the first
+ * time this reason is seen. */
+int report_refusal(int kind, int err, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+/* The program name of pid, for the lines above ("?" if unknown). */
+void report_comm(pid_t pid, char *out, size_t size);
 enum { REPORT_INPUT_DROPPED, REPORT_COUNTS };
 void report_count(int what);
 void report_write(FILE *out);
