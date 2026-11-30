@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* window.c: a Wayland or X11 window fed by Android's GPU driver through an
- * AImageReader, for EGL's Wayland platform and Vulkan's surfaces.
+ * AImageReader (or with buffers of the caller's own), for EGL's Wayland
+ * platform and Vulkan's surfaces.
  * The caller serializes the calls on one window. */
 #ifndef CHAM_WINDOW_H
 #define CHAM_WINDOW_H
@@ -35,6 +36,21 @@ int cham_window_commit(struct cham_window *w, int callback, int dx, int dy, cons
                        int *width, int *height);
 /* After the driver's surface on it is gone. */
 void cham_window_destroy(struct cham_window *w);
+
+/* Buffers of the caller's own instead of the reader's, as a Linux driver's
+ * swapchain allocates its images: an AHardwareBuffer of 8-bit RGBA the GPU
+ * draws into and samples (NULL on failure), and the caller's reference to it
+ * given back. */
+void *cham_window_new_buffer(int width, int height);
+void cham_window_put_buffer(void *ahb);
+/* Shows one as the window's next frame. fence: the end of the GPU's work on
+ * it (taken over), or -1; callback, width, height as for commit. 0 or -1. */
+int cham_window_show(struct cham_window *w, void *ahb, int fence, int callback, int *width, int *height);
+/* 1 while the compositor (or X server) still holds a buffer shown. */
+int cham_window_held(struct cham_window *w, void *ahb);
+/* Handles the window's events, waiting up to timeout_ms (-1: as long as it
+ * takes) for one if none is here. 0, or -1 when the connection is lost. */
+int cham_window_events(struct cham_window *w, int timeout_ms);
 
 /* X11 windows: libxcb with DRI3 and Present at hand. */
 int cham_window_x11_available(void);

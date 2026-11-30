@@ -109,6 +109,8 @@ screen keeps its first size instead of following the app's window),
 Vulkan driver in place of the phone's own; see below),
 `CHAMELEON_ANDROID_NAMESPACE=0` (Android's libraries loaded among the
 program's own, as before there was a namespace for them; see below),
+`CHAMELEON_VULKAN_WSI=android` (Vulkan windows on Android's own swapchain
+instead of the driver's; see below),
 `CHAMELEON_SYNC_WAIT=1` (programs wait for the GPU before handing any frame
 over, whoever reads it; see the buffers' fences below).
 
@@ -219,10 +221,20 @@ over, whoever reads it; see the buffers' fences below).
   swaps them for the driver's own (`vulkan/vulkan.c`; the forwarders are
   generated from Khronos's header in `include/vulkan` by `vulkan/gen_vk.py`, which also finds
   each function that carries such an object in an array or a structure and
-  stops if one isn't written by hand). A Wayland window is an Android
-  swapchain on the same kind of window an EGL surface has (an
-  `AImageReader`, `vendor/window.c`): each presented image goes to the
-  compositor as it is, shared through the render node (`vulkan/wsi.c`).
+  stops if one isn't written by hand). A window's swapchain is the
+  driver's own, as a Linux driver's is (`vulkan/wsi.c`): its images are
+  Android buffers allocated by the driver and brought into Android's driver
+  (`VK_ANDROID_external_memory_android_hardware_buffer`); acquiring takes
+  one the compositor has given back, presenting submits only the program's
+  semaphores and a semaphore whose sync file goes with the buffer as its
+  fence, and the buffer goes to the compositor as it is, shared through the
+  render node (`vendor/window.c`). Android's buffers aren't sRGB, so an sRGB
+  swapchain (or one used as a storage image) draws into images of its own
+  format, each copied into its buffer on the GPU when presented. Where
+  Android's driver can't bring buffers in or give sync files, and with
+  `CHAMELEON_VULKAN_WSI=android`, the swapchain is Android's own on the same
+  kind of window an EGL surface has (an `AImageReader`), each presented
+  image going on to the compositor from there.
   Its formats are 8-bit RGBA, plain or sRGB (no BGRA: Android's buffers
   have none); FIFO waits for the compositor's frame callback, mailbox
   doesn't; its size is the swapchain's. Android stores an opaque window's
@@ -331,8 +343,10 @@ libxcb-present0 libx11-xcb1`) runs, with memfd stand-ins for `AHardwareBuffer`:
   is one (a stand-in that writes down what it is asked for), each of them
   and libadrenotools, and not with `CHAMELEON_ANDROID_NAMESPACE=0`;
 - a Vulkan program's window against a real libwayland-server: surface,
-  swapchains (FIFO and mailbox, opaque and with alpha), each frame's pixels
-  as the compositor reads them from the shared buffer
+  swapchains (FIFO and mailbox, opaque and with alpha, sRGB), each frame's
+  pixels as the compositor reads them from the shared buffer, on the
+  driver's own swapchain (a stand-in for Android's buffers brought in and
+  their sync files) and on Android's (`CHAMELEON_VULKAN_WSI=android`)
   (`wayland_client_test`, also under the validation layer);
 - the same on X11, against a stand-in X server with DRI3 and Present: the
   pixmaps of the session's buffers, each frame's pixels as the server reads

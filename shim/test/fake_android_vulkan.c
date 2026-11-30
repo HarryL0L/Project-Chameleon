@@ -15,6 +15,14 @@
  *    Wayland, only "inherit" for its alpha, and no size but its window's.
  * And it checks what no driver would: that a device group names the driver's
  * own physical device.
+ *
+ * It also brings Android's buffers in as images (VK_ANDROID_external_memory_
+ * android_hardware_buffer) and gives sync files of semaphores and takes
+ * them for semaphores and fences (VK_KHR_external_semaphore_fd, _fence_fd),
+ * which the driver here doesn't: an image of a buffer is an image of its
+ * own in memory this file reads, and the pixels reach the buffer when a
+ * sync file is asked for (the GPU is done then: this waits for it). Every
+ * sync file given is one of -1, a finished one.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -55,6 +63,11 @@ static struct {
     const native_handle *(*get_native_handle)(const struct AHardwareBuffer *);
 } win;
 
+/* What the tests read: buffers brought in, Android swapchains made. */
+struct fake_vulkan_state {
+    int buffers_imported, android_swapchains, sync_files;
+} fake_vulkan_state;
+
 static void load(void)
 {
     const char *path = getenv("FAKE_VULKAN_DRIVER");
@@ -77,6 +90,10 @@ static void load(void)
         *(void **)&win.get_native_handle = dlsym(wlib, "AHardwareBuffer_getNativeHandle");
     }
 }
+
+/* Android's, and the sync files this file gives instead of the driver. */
+static const char *const k_added[] = {"VK_ANDROID_external_memory_android_hardware_buffer",
+                                      "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd"};
 
 static int for_another_loader(const void *chain)
 {
@@ -138,7 +155,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, c
         }
     }
     g_physical = physical;
-    return real_create_device(physical, info, allocator, device);
+    VkDeviceCreateInfo mine = *info;
+    const char *names[64];
+    mine.enabledExtensionCount = 0;
+    mine.ppEnabledExtensionNames = names;
+    for (uint32_t i = 0; i < info->enabledExtensionCount && i < 64; i++) {
+        int added = 0;
+        for (size_t k = 0; k < 3; k++)
+            added |= strcmp(info->ppEnabledExtensionNames[i], k_added[k]) == 0;
+        if (!added)
+            names[mine.enabledExtensionCount++] = info->ppEnabledExtensionNames[i];
+    }
+    return real_create_device(physical, &mine, allocator, device);
 }
 
 /* The driver's list and one more name, the way the driver gives lists. */
@@ -174,10 +202,31 @@ static PFN_vkEnumerateDeviceExtensionProperties real_device_extensions;
 static VKAPI_ATTR VkResult VKAPI_CALL device_extensions(VkPhysicalDevice physical, const char *layer,
                                                        uint32_t *count, VkExtensionProperties *out)
 {
-    uint32_t room = *count, n = 0;
-    real_device_extensions(physical, layer, &n, NULL);
-    return with_one_more(real_device_extensions(physical, layer, count, out),
-                         "VK_ANDROID_external_memory_android_hardware_buffer", n, count, out, room);
+    uint32_t n = 0;
+    VkResult r = real_device_extensions(physical, layer, &n, NULL);
+    if (r != VK_SUCCESS)
+        return r;
+    VkExtensionProperties *all = calloc(n + 3, sizeof *all);
+    r = real_device_extensions(physical, layer, &n, all);
+    for (size_t k = 0; k < 3; k++) {
+        int there = 0;
+        for (uint32_t i = 0; i < n && !there; i++)
+            there = strcmp(all[i].extensionName, k_added[k]) == 0;
+        if (!there) {
+            strcpy(all[n].extensionName, k_added[k]);
+            all[n++].specVersion = 1;
+        }
+    }
+    if (!out) {
+        *count = n;
+    } else {
+        r = *count < n ? VK_INCOMPLETE : VK_SUCCESS;
+        if (*count > n)
+            *count = n;
+        memcpy(out, all, *count * sizeof *out);
+    }
+    free(all);
+    return r;
 }
 
 /* ---- Android's windows ---- */
@@ -325,6 +374,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_swapchain(VkDevice device, const Vk
     ((PFN_vkGetPhysicalDeviceMemoryProperties)driver(g_instance, "vkGetPhysicalDeviceMemoryProperties"))(g_physical,
                                                                                                          &mem);
     struct fake_swapchain *sc = calloc(1, sizeof *sc);
+    fake_vulkan_state.android_swapchains++;
     sc->device = device;
     sc->surface = surface;
     sc->width = info->imageExtent.width;
@@ -448,6 +498,249 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_present(VkQueue queue, const VkPrese
     return result;
 }
 
+/* ---- Android's buffers as images, and sync files ---- */
+
+#define BROUGHT_MAX 64
+static struct brought {
+    VkDevice device;
+    VkImage image;
+    struct AHardwareBuffer *ahb;
+    const uint8_t *pixels; /* the image's memory, mapped */
+    VkSubresourceLayout layout;
+    uint32_t width, height;
+} g_brought[BROUGHT_MAX];
+static pthread_mutex_t g_brought_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const void *in_chain(const void *chain, VkStructureType type)
+{
+    for (const VkBaseInStructure *s = chain; s; s = s->pNext)
+        if (s->sType == type)
+            return s;
+    return NULL;
+}
+
+/* Android's drivers say whether an image on an Android buffer is possible;
+ * FAKE_NO_LINEAR plays one that draws into no linear image. */
+static VKAPI_ATTR VkResult VKAPI_CALL image_format_props2(VkPhysicalDevice physical,
+                                                         const VkPhysicalDeviceImageFormatInfo2 *info,
+                                                         VkImageFormatProperties2 *props)
+{
+    const VkPhysicalDeviceExternalImageFormatInfo *external =
+        in_chain(info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+    if (!external || external->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)
+        return image_format2 ? image_format2(physical, info, props) : VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (!image_format2)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (getenv("FAKE_NO_LINEAR") && info->tiling == VK_IMAGE_TILING_LINEAR)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    VkPhysicalDeviceImageFormatInfo2 plain = *info;
+    plain.pNext = NULL;
+    VkExternalImageFormatProperties *ext_props =
+        (VkExternalImageFormatProperties *)in_chain(props->pNext, VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
+    VkImageFormatProperties2 mine = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+    VkResult r = image_format2(physical, &plain, &mine);
+    if (r != VK_SUCCESS)
+        return r;
+    props->imageFormatProperties = mine.imageFormatProperties;
+    if (ext_props)
+        ext_props->externalMemoryProperties = (VkExternalMemoryProperties){
+            .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
+                                      VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+            .exportFromImportedHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
+            .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device, const VkImageCreateInfo *info,
+                                                  const VkAllocationCallbacks *allocator, VkImage *image)
+{
+    const VkExternalMemoryImageCreateInfo *external = in_chain(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+    if (!external || !(external->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID))
+        return DEVICE_FN(device, vkCreateImage)(device, info, allocator, image);
+    if ((const void *)external != info->pNext) {
+        fprintf(stderr, "fake_android_vulkan: an Android buffer's image with more in its chain\n");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (info->tiling != VK_IMAGE_TILING_LINEAR) {
+        /* Chameleon's buffers are plain rows of pixels: drivers that can't
+         * read gralloc's own layouts draw black into anything else. */
+        fprintf(stderr, "fake_android_vulkan: an Android buffer's image that is not linear\n");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    VkImageCreateInfo mine = *info;
+    mine.pNext = external->pNext;
+    mine.tiling = VK_IMAGE_TILING_LINEAR; /* memory this file reads */
+    VkResult r = DEVICE_FN(device, vkCreateImage)(device, &mine, allocator, image);
+    if (r != VK_SUCCESS)
+        return r;
+    pthread_mutex_lock(&g_brought_lock);
+    for (int i = 0; i < BROUGHT_MAX; i++) {
+        if (!g_brought[i].image) {
+            g_brought[i] = (struct brought){.device = device, .image = *image, .width = info->extent.width,
+                                            .height = info->extent.height};
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_brought_lock);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image, const VkAllocationCallbacks *allocator)
+{
+    pthread_mutex_lock(&g_brought_lock);
+    for (int i = 0; i < BROUGHT_MAX; i++)
+        if (image && g_brought[i].image == image)
+            memset(&g_brought[i], 0, sizeof g_brought[i]);
+    pthread_mutex_unlock(&g_brought_lock);
+    DEVICE_FN(device, vkDestroyImage)(device, image, allocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL ahb_properties(VkDevice device, const struct AHardwareBuffer *buffer,
+                                                    VkAndroidHardwareBufferPropertiesANDROID *props)
+{
+    (void)device;
+    ahb_desc desc;
+    win.describe(buffer, &desc);
+    props->allocationSize = (VkDeviceSize)desc.stride * 4 * desc.height;
+    props->memoryTypeBits = 1; /* which, this file decides below */
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
+                                                     const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
+    const VkImportAndroidHardwareBufferInfoANDROID *import =
+        in_chain(info->pNext, VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID);
+    if (!import)
+        return DEVICE_FN(device, vkAllocateMemory)(device, info, allocator, memory);
+    const VkMemoryDedicatedAllocateInfo *dedicated =
+        in_chain(info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+    struct brought *b = NULL;
+    pthread_mutex_lock(&g_brought_lock);
+    for (int i = 0; i < BROUGHT_MAX && dedicated && !b; i++)
+        if (g_brought[i].image && g_brought[i].image == dedicated->image)
+            b = &g_brought[i];
+    pthread_mutex_unlock(&g_brought_lock);
+    if (!b) {
+        fprintf(stderr, "fake_android_vulkan: an Android buffer brought in without its image\n");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    ahb_desc desc;
+    win.describe(import->buffer, &desc);
+    if (desc.width != b->width || desc.height != b->height) {
+        fprintf(stderr, "fake_android_vulkan: a %ux%u buffer for a %ux%u image\n", desc.width, desc.height,
+                b->width, b->height);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    VkMemoryRequirements need;
+    DEVICE_FN(device, vkGetImageMemoryRequirements)(device, b->image, &need);
+    VkPhysicalDeviceMemoryProperties mem;
+    ((PFN_vkGetPhysicalDeviceMemoryProperties)driver(g_instance, "vkGetPhysicalDeviceMemoryProperties"))(g_physical,
+                                                                                                         &mem);
+    VkMemoryAllocateInfo mine = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = need.size};
+    for (uint32_t t = 0; t < mem.memoryTypeCount; t++) {
+        if ((need.memoryTypeBits & 1u << t) && (mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            mine.memoryTypeIndex = t;
+            break;
+        }
+    }
+    VkResult r = DEVICE_FN(device, vkAllocateMemory)(device, &mine, allocator, memory);
+    void *mapped = NULL;
+    if (r == VK_SUCCESS)
+        r = DEVICE_FN(device, vkMapMemory)(device, *memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+    if (r != VK_SUCCESS)
+        return r;
+    VkImageSubresource whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    DEVICE_FN(device, vkGetImageSubresourceLayout)(device, b->image, &whole, &b->layout);
+    b->pixels = mapped;
+    b->ahb = import->buffer;
+    fake_vulkan_state.buffers_imported++;
+    return VK_SUCCESS;
+}
+
+/* The GPU is done: every image of a buffer to its buffer. */
+static void to_buffers(VkDevice device)
+{
+    pthread_mutex_lock(&g_brought_lock);
+    for (int i = 0; i < BROUGHT_MAX; i++) {
+        struct brought *b = &g_brought[i];
+        if (b->device != device || !b->pixels)
+            continue;
+        ahb_desc desc;
+        win.describe(b->ahb, &desc);
+        size_t size = (size_t)desc.stride * 4 * desc.height;
+        uint8_t *to = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, win.get_native_handle(b->ahb)->data[0], 0);
+        if (to == MAP_FAILED)
+            continue;
+        for (uint32_t y = 0; y < desc.height; y++)
+            memcpy(to + (size_t)y * desc.stride * 4, b->pixels + b->layout.offset + y * b->layout.rowPitch,
+                   (size_t)desc.width * 4);
+        munmap(to, size);
+    }
+    pthread_mutex_unlock(&g_brought_lock);
+}
+
+static VkQueue first_queue(VkDevice device)
+{
+    VkQueue queue;
+    DEVICE_FN(device, vkGetDeviceQueue)(device, 0, 0, &queue);
+    return queue;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
+                                                      const VkAllocationCallbacks *allocator, VkSemaphore *semaphore)
+{
+    VkSemaphoreCreateInfo mine = *info;
+    if (in_chain(info->pNext, VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO)) {
+        if (((const VkBaseInStructure *)info->pNext)->sType != VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO) {
+            fprintf(stderr, "fake_android_vulkan: an exportable semaphore with more in its chain\n");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        mine.pNext = ((const VkBaseInStructure *)info->pNext)->pNext;
+    }
+    return DEVICE_FN(device, vkCreateSemaphore)(device, &mine, allocator, semaphore);
+}
+
+/* A semaphore's sync file: its signal is waited for (taken), and so is the
+ * GPU; the file is a finished one. */
+static VKAPI_ATTR VkResult VKAPI_CALL get_semaphore_fd(VkDevice device, const VkSemaphoreGetFdInfoKHR *info, int *fd)
+{
+    if (info->handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    VkQueue queue = first_queue(device);
+    VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo take = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+                         .pWaitSemaphores = &info->semaphore, .pWaitDstStageMask = &all};
+    DEVICE_FN(device, vkQueueSubmit)(queue, 1, &take, VK_NULL_HANDLE);
+    DEVICE_FN(device, vkQueueWaitIdle)(queue);
+    to_buffers(device);
+    fake_vulkan_state.sync_files++;
+    *fd = -1;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL import_semaphore_fd(VkDevice device, const VkImportSemaphoreFdInfoKHR *info)
+{
+    if (info->handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT || info->fd != -1 ||
+        !(info->flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT)) {
+        fprintf(stderr, "fake_android_vulkan: only finished sync files are taken, for the time being\n");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    VkSubmitInfo signal = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .signalSemaphoreCount = 1,
+                           .pSignalSemaphores = &info->semaphore};
+    return DEVICE_FN(device, vkQueueSubmit)(first_queue(device), 1, &signal, VK_NULL_HANDLE);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL import_fence_fd(VkDevice device, const VkImportFenceFdInfoKHR *info)
+{
+    if (info->handleType != VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT || info->fd != -1 ||
+        !(info->flags & VK_FENCE_IMPORT_TEMPORARY_BIT)) {
+        fprintf(stderr, "fake_android_vulkan: only finished sync files are taken, for the time being\n");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    return DEVICE_FN(device, vkQueueSubmit)(first_queue(device), 0, NULL, info->fence);
+}
+
 static PFN_vkVoidFunction own_device_function(const char *name)
 {
     static const struct {
@@ -459,6 +752,14 @@ static PFN_vkVoidFunction own_device_function(const char *name)
         {"vkGetSwapchainImagesKHR", (PFN_vkVoidFunction)swapchain_images},
         {"vkAcquireNextImageKHR", (PFN_vkVoidFunction)acquire_image},
         {"vkQueuePresentKHR", (PFN_vkVoidFunction)queue_present},
+        {"vkCreateImage", (PFN_vkVoidFunction)create_image},
+        {"vkDestroyImage", (PFN_vkVoidFunction)destroy_image},
+        {"vkAllocateMemory", (PFN_vkVoidFunction)allocate_memory},
+        {"vkGetAndroidHardwareBufferPropertiesANDROID", (PFN_vkVoidFunction)ahb_properties},
+        {"vkCreateSemaphore", (PFN_vkVoidFunction)create_semaphore},
+        {"vkGetSemaphoreFdKHR", (PFN_vkVoidFunction)get_semaphore_fd},
+        {"vkImportSemaphoreFdKHR", (PFN_vkVoidFunction)import_semaphore_fd},
+        {"vkImportFenceFdKHR", (PFN_vkVoidFunction)import_fence_fd},
     };
     for (size_t i = 0; i < sizeof k_own / sizeof *k_own; i++)
         if (strcmp(name, k_own[i].name) == 0)
@@ -487,6 +788,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
             {"vkGetPhysicalDeviceSurfaceCapabilitiesKHR", (PFN_vkVoidFunction)surface_capabilities},
             {"vkGetPhysicalDeviceSurfaceFormatsKHR", (PFN_vkVoidFunction)surface_formats},
             {"vkGetPhysicalDeviceSurfacePresentModesKHR", (PFN_vkVoidFunction)surface_modes},
+            {"vkGetPhysicalDeviceImageFormatProperties2", (PFN_vkVoidFunction)image_format_props2},
         };
         for (size_t i = 0; i < sizeof k_own / sizeof *k_own; i++)
             if (strcmp(name, k_own[i].name) == 0)

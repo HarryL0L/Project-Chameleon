@@ -211,7 +211,8 @@ Code: [`shim/core/`](shim/core/) · protocol: [`common/chameleon_proto.h`](commo
 - **Firefox:** finds `libgbm.so.1` and the render node, and shares WebGL
   frames through `EGL_MESA_image_dma_buf_export`.
 - **Vulkan:** programs get the phone's driver through Chameleon's, with
-  Wayland and X11 windows built on Android's own swapchain. With
+  Wayland and X11 windows on a swapchain of its own, as a Linux driver's
+  (Android's own swapchain where the phone's driver can't do that). With
   `CHAMELEON_VULKAN_DRIVER=/path/driver.so` and Termux's `libadrenotools`
   package, another Android-built driver runs below it instead, which can
   give a phone a newer Vulkan than its own driver has.
@@ -344,6 +345,7 @@ everything else works the same.
 | Requirement | Needed for |
 |---|---|
 | A Vulkan driver with `VK_KHR_android_surface` and `VK_KHR_swapchain` | Vulkan programs and their windows |
+| `VK_ANDROID_external_memory_android_hardware_buffer`, `VK_KHR_external_semaphore_fd`, `VK_KHR_external_fence_fd` (Vulkan 1.1) | windows on Chameleon's own swapchain; without them, Android's |
 | `libadrenotools` from Termux, Android 9 or newer | only for a GPU driver of your own below Chameleon's |
 
 Qt, GTK and other apps need nothing beyond this.

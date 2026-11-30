@@ -27,10 +27,30 @@
  *  - its pace: FIFO waits for the compositor's frame callback before the
  *    next frame, mailbox doesn't. Android's swapchain itself never waits
  *    for a display here (the reader takes every frame at once).
+ *
+ * A swapchain of the driver's own images instead, where Android's driver
+ * can bring Android's buffers in (VK_ANDROID_external_memory_android_
+ * hardware_buffer) and hand out sync files: what a Linux driver's swapchain
+ * is. Its images are buffers allocated here, shown on the window as they
+ * are (vendor/window.c), with no Android swapchain and no reader between:
+ *  - acquiring takes an image the compositor has given back (its
+ *    wl_buffer.release, or the X server's IdleNotify) and the program
+ *    doesn't hold; its semaphore and fence are signalled at once (a sync
+ *    file of -1, which is a finished one);
+ *  - presenting submits nothing but the program's semaphores to wait for
+ *    and a semaphore to signal, whose sync file goes with the buffer as its
+ *    fence (core/dmabuf.c: the GPU isn't waited for here when the
+ *    compositor asks for the fence), and shows the buffer.
+ * Android's buffers are plain 8-bit RGBA, which Android's drivers don't
+ * bring in as sRGB: an sRGB swapchain (or one used in ways a buffer can't
+ * be) draws into images of the program's format, and presenting copies
+ * each into its buffer on the GPU first. CHAMELEON_VULKAN_WSI=android keeps
+ * to Android's swapchain; so does anything this can't set up.
  */
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "vulkan.h"
 
@@ -49,10 +69,32 @@ struct surface {
     struct surface *next;
 };
 
+#define OWN_IMAGES_MAX 16
+
+struct image {
+    void *ahb;                    /* the buffer shown: ours */
+    VkImage shown;                /* it, brought into the driver */
+    VkDeviceMemory shown_memory;
+    VkImage drawn;                /* copying: the program's image, copied into `shown` */
+    VkDeviceMemory drawn_memory;
+    VkCommandBuffer copy;         /* copying: the copy, for the queue family of the pool */
+    VkFence done;                 /* the image's last present has been submitted... */
+    int submitted;                /* ...and `done` is to be waited for */
+    int acquired;                 /* the program holds it */
+};
+
 struct swapchain {
-    VkSwapchainKHR real; /* Android's, which the program holds too */
+    VkSwapchainKHR real; /* Android's, which the program holds too; or this structure (own) */
     struct surface *surface;
     int fifo;
+    /* A swapchain of the driver's own images: */
+    int own, copy;
+    VkFormat format;
+    uint32_t width, height, count, turn; /* turn: the image to try first */
+    struct image images[OWN_IMAGES_MAX];
+    VkSemaphore ready;    /* signalled by each present's submit, exported as its sync file */
+    VkCommandPool pool;   /* copying: the copies' */
+    uint32_t pool_family;
     struct swapchain *next;
 };
 
@@ -313,6 +355,431 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceSurfacePresentModesKHR(Vk
     return give(all, 2, sizeof *all, pPresentModeCount, pPresentModes);
 }
 
+/* ---- swapchains of the driver's own images ---- */
+
+#define OWN_SEMAPHORE_FD "VK_KHR_external_semaphore_fd"
+#define OWN_FENCE_FD "VK_KHR_external_fence_fd"
+#define OWN_AHB "VK_ANDROID_external_memory_android_hardware_buffer"
+#define OWN_FOREIGN "VK_EXT_queue_family_foreign"
+
+/* What a buffer brought into the driver may be used for directly. */
+#define OWN_DIRECT_USAGE                                                                                         \
+    (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |           \
+     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)
+#define OWN_SHOWN_USAGE (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+
+static int own_wanted(void)
+{
+    const char *v = getenv("CHAMELEON_VULKAN_WSI");
+    return !(v && strcmp(v, "android") == 0) && cham_wsi_available();
+}
+
+static int listed(const VkExtensionProperties *have, uint32_t n, const char *name)
+{
+    for (uint32_t i = 0; i < n; i++)
+        if (strcmp(have[i].extensionName, name) == 0)
+            return 1;
+    return 0;
+}
+
+uint32_t cham_wsi_device_extensions(const VkExtensionProperties *have, uint32_t n, const char **names,
+                                    uint32_t count)
+{
+    if (!own_wanted() || !listed(have, n, OWN_AHB) || !listed(have, n, OWN_SEMAPHORE_FD) ||
+        !listed(have, n, OWN_FENCE_FD))
+        return count;
+    static const char *const k_wanted[] = {OWN_AHB, OWN_SEMAPHORE_FD, OWN_FENCE_FD, OWN_FOREIGN};
+    for (size_t k = 0; k < sizeof k_wanted / sizeof *k_wanted; k++) {
+        int there = !listed(have, n, k_wanted[k]); /* the driver hasn't it: nothing to add */
+        for (uint32_t i = 0; i < count && !there; i++)
+            there = strcmp(names[i], k_wanted[k]) == 0;
+        if (!there)
+            names[count++] = k_wanted[k];
+    }
+    return count;
+}
+
+void cham_wsi_device_made(struct device *dev, uint32_t api_version)
+{
+    if (VK_API_VERSION_MINOR(api_version) < 1 && VK_API_VERSION_MAJOR(api_version) == 1)
+        return; /* external memory and sync files are Vulkan 1.1's */
+    PFN_vkGetDeviceProcAddr proc = dev->physical->instance->device_proc;
+    VkDevice d = dev->o.real;
+    dev->own.ahb_properties = proc(d, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    dev->own.get_semaphore_fd = (PFN_vkGetSemaphoreFdKHR)proc(d, "vkGetSemaphoreFdKHR");
+    dev->own.import_semaphore_fd = (PFN_vkImportSemaphoreFdKHR)proc(d, "vkImportSemaphoreFdKHR");
+    dev->own.import_fence_fd = (PFN_vkImportFenceFdKHR)proc(d, "vkImportFenceFdKHR");
+    dev->own.ok = dev->own.ahb_properties && dev->own.get_semaphore_fd && dev->own.import_semaphore_fd &&
+                  dev->own.import_fence_fd;
+}
+
+/* The first memory type of `bits`, preferring device-local ones. */
+static uint32_t memory_type(const VkPhysicalDeviceMemoryProperties *mem, uint32_t bits)
+{
+    for (uint32_t t = 0; t < mem->memoryTypeCount; t++)
+        if ((bits & 1u << t) && (mem->memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            return t;
+    for (uint32_t t = 0; t < 32; t++)
+        if (bits & 1u << t)
+            return t;
+    return 0;
+}
+
+static void own_free(struct device *dev, struct swapchain *sc)
+{
+    VkDevice d = dev->o.real;
+    for (uint32_t i = 0; i < sc->count; i++) {
+        struct image *im = &sc->images[i];
+        if (im->submitted)
+            DEV_FN(&dev->o, vkWaitForFences)(d, 1, &im->done, VK_TRUE, UINT64_MAX);
+    }
+    for (uint32_t i = 0; i < sc->count; i++) {
+        struct image *im = &sc->images[i];
+        if (im->copy)
+            DEV_FN(&dev->o, vkFreeCommandBuffers)(d, sc->pool, 1, &im->copy);
+        if (im->done)
+            DEV_FN(&dev->o, vkDestroyFence)(d, im->done, NULL);
+        if (im->drawn)
+            DEV_FN(&dev->o, vkDestroyImage)(d, im->drawn, NULL);
+        if (im->drawn_memory)
+            DEV_FN(&dev->o, vkFreeMemory)(d, im->drawn_memory, NULL);
+        if (im->shown)
+            DEV_FN(&dev->o, vkDestroyImage)(d, im->shown, NULL);
+        if (im->shown_memory)
+            DEV_FN(&dev->o, vkFreeMemory)(d, im->shown_memory, NULL);
+        /* The window keeps its own reference while the compositor holds it. */
+        cham_window_put_buffer(im->ahb);
+    }
+    if (sc->pool)
+        DEV_FN(&dev->o, vkDestroyCommandPool)(d, sc->pool, NULL);
+    if (sc->ready)
+        DEV_FN(&dev->o, vkDestroySemaphore)(d, sc->ready, NULL);
+    sc->count = 0;
+    sc->pool = VK_NULL_HANDLE;
+    sc->ready = VK_NULL_HANDLE;
+}
+
+/* One image: its buffer, brought into the driver, and when copying, an
+ * image of the program's own to draw into. */
+static VkResult own_image(struct device *dev, struct swapchain *sc, const VkSwapchainCreateInfoKHR *info,
+                          const VkPhysicalDeviceMemoryProperties *mem, struct image *im)
+{
+    VkDevice d = dev->o.real;
+    im->ahb = cham_window_new_buffer((int)sc->width, (int)sc->height);
+    if (!im->ahb)
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    VkExternalMemoryImageCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                                .handleTypes =
+                                                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+    VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &external,
+                             .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                             .extent = {sc->width, sc->height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                             .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+                             .usage = sc->copy ? OWN_SHOWN_USAGE
+                                               : info->imageUsage,
+                             .sharingMode = sc->copy ? VK_SHARING_MODE_EXCLUSIVE : info->imageSharingMode,
+                             .queueFamilyIndexCount = sc->copy ? 0 : info->queueFamilyIndexCount,
+                             .pQueueFamilyIndices = sc->copy ? NULL : info->pQueueFamilyIndices,
+                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    VkResult r = DEV_FN(&dev->o, vkCreateImage)(d, &ici, NULL, &im->shown);
+    if (r != VK_SUCCESS)
+        return r;
+    VkAndroidHardwareBufferPropertiesANDROID props = {
+        .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+    r = ((PFN_vkGetAndroidHardwareBufferPropertiesANDROID)dev->own.ahb_properties)(d, im->ahb, &props);
+    if (r != VK_SUCCESS)
+        return r;
+    VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                               .image = im->shown};
+    VkImportAndroidHardwareBufferInfoANDROID import = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .pNext = &dedicated,
+        .buffer = im->ahb};
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import,
+                                .allocationSize = props.allocationSize,
+                                .memoryTypeIndex = memory_type(mem, props.memoryTypeBits)};
+    r = DEV_FN(&dev->o, vkAllocateMemory)(d, &mai, NULL, &im->shown_memory);
+    if (r == VK_SUCCESS)
+        r = DEV_FN(&dev->o, vkBindImageMemory)(d, im->shown, im->shown_memory, 0);
+    if (r != VK_SUCCESS || !sc->copy)
+        return r;
+
+    VkImageCreateInfo drawn = ici;
+    drawn.pNext = NULL;
+    drawn.format = info->imageFormat;
+    drawn.usage = info->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    drawn.sharingMode = info->imageSharingMode;
+    drawn.queueFamilyIndexCount = info->queueFamilyIndexCount;
+    drawn.pQueueFamilyIndices = info->pQueueFamilyIndices;
+    r = DEV_FN(&dev->o, vkCreateImage)(d, &drawn, NULL, &im->drawn);
+    if (r != VK_SUCCESS)
+        return r;
+    VkMemoryRequirements need;
+    DEV_FN(&dev->o, vkGetImageMemoryRequirements)(d, im->drawn, &need);
+    VkMemoryAllocateInfo plain = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = need.size,
+                                  .memoryTypeIndex = memory_type(mem, need.memoryTypeBits)};
+    r = DEV_FN(&dev->o, vkAllocateMemory)(d, &plain, NULL, &im->drawn_memory);
+    if (r == VK_SUCCESS)
+        r = DEV_FN(&dev->o, vkBindImageMemory)(d, im->drawn, im->drawn_memory, 0);
+    return r;
+}
+
+/* Why not, or NULL: the swapchain is made of the driver's own images. */
+/* The buffers are plain rows of pixels (see cham_window_new_buffer), so the
+ * images on them are linear; ask the driver whether it draws into those. */
+static int own_linear_ok(struct device *dev, VkImageUsageFlags usage)
+{
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 query =
+        INST_FN(&dev->physical->o, vkGetPhysicalDeviceImageFormatProperties2);
+    if (!query)
+        return 0;
+    VkPhysicalDeviceExternalImageFormatInfo external = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+    VkPhysicalDeviceImageFormatInfo2 fi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                                           .pNext = &external, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                           .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_LINEAR,
+                                           .usage = usage};
+    VkExternalImageFormatProperties ext_props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+    VkImageFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext_props};
+    if (query(dev->physical->o.real, &fi, &props) != VK_SUCCESS)
+        return 0;
+    return (ext_props.externalMemoryProperties.externalMemoryFeatures &
+            VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
+}
+
+static const char *own_create(struct device *dev, struct swapchain *sc, const VkSwapchainCreateInfoKHR *info)
+{
+    if (!dev->own.ok)
+        return "Android's driver can't bring its buffers in or give sync files";
+    if (info->imageArrayLayers != 1 || info->flags)
+        return "layered or special images";
+    if (info->imageFormat != VK_FORMAT_R8G8B8A8_UNORM && info->imageFormat != VK_FORMAT_R8G8B8A8_SRGB)
+        return "another format";
+    sc->format = info->imageFormat;
+    sc->width = info->imageExtent.width;
+    sc->height = info->imageExtent.height;
+    sc->copy = info->imageFormat != VK_FORMAT_R8G8B8A8_UNORM || (info->imageUsage & ~OWN_DIRECT_USAGE);
+    /* Enough for a program that draws faster than the compositor takes
+     * frames never to wait for one (mailbox), as a Linux driver has. */
+    uint32_t count = sc->fifo ? 3 : 5;
+    if (info->minImageCount > count)
+        count = info->minImageCount;
+    if (count > OWN_IMAGES_MAX)
+        return "too many images";
+
+    if (!own_linear_ok(dev, sc->copy ? OWN_SHOWN_USAGE : info->imageUsage))
+        return "Android's driver can't draw into plain buffers";
+
+    VkDevice d = dev->o.real;
+    VkExportSemaphoreCreateInfo exportable = {.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+                                              .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+    VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &exportable};
+    if (DEV_FN(&dev->o, vkCreateSemaphore)(d, &sci, NULL, &sc->ready) != VK_SUCCESS) {
+        sc->ready = VK_NULL_HANDLE;
+        return "no semaphore to export";
+    }
+    VkPhysicalDeviceMemoryProperties mem;
+    INST_FN(&dev->physical->o, vkGetPhysicalDeviceMemoryProperties)(dev->physical->o.real, &mem);
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    for (sc->count = 0; sc->count < count; sc->count++) {
+        struct image *im = &sc->images[sc->count];
+        VkResult r = own_image(dev, sc, info, &mem, im);
+        if (r == VK_SUCCESS)
+            r = DEV_FN(&dev->o, vkCreateFence)(d, &fci, NULL, &im->done);
+        if (r != VK_SUCCESS) {
+            int allocated = im->ahb != NULL;
+            sc->count++; /* its parts are freed too */
+            own_free(dev, sc);
+            return allocated ? "Android's driver takes no such buffer" : "no Android buffer of that size";
+        }
+    }
+    return NULL;
+}
+
+/* Copies are recorded for the family of the queue presenting. */
+static VkResult own_copies(struct device *dev, struct swapchain *sc, uint32_t family)
+{
+    VkDevice d = dev->o.real;
+    if (sc->pool && sc->pool_family == family)
+        return VK_SUCCESS;
+    if (sc->pool) {
+        for (uint32_t i = 0; i < sc->count; i++) {
+            if (sc->images[i].submitted)
+                DEV_FN(&dev->o, vkWaitForFences)(d, 1, &sc->images[i].done, VK_TRUE, UINT64_MAX);
+            DEV_FN(&dev->o, vkFreeCommandBuffers)(d, sc->pool, 1, &sc->images[i].copy);
+            sc->images[i].copy = VK_NULL_HANDLE;
+        }
+        DEV_FN(&dev->o, vkDestroyCommandPool)(d, sc->pool, NULL);
+        sc->pool = VK_NULL_HANDLE;
+    }
+    VkCommandPoolCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                    .queueFamilyIndex = family};
+    VkResult r = DEV_FN(&dev->o, vkCreateCommandPool)(d, &cpci, NULL, &sc->pool);
+    if (r != VK_SUCCESS) {
+        sc->pool = VK_NULL_HANDLE;
+        return r;
+    }
+    sc->pool_family = family;
+    const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkImageSubresourceLayers layers = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    for (uint32_t i = 0; i < sc->count; i++) {
+        struct image *im = &sc->images[i];
+        VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                            .commandPool = sc->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                            .commandBufferCount = 1};
+        r = DEV_FN(&dev->o, vkAllocateCommandBuffers)(d, &cbai, &im->copy);
+        if (r != VK_SUCCESS) {
+            im->copy = VK_NULL_HANDLE;
+            return r;
+        }
+        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                          .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT};
+        DEV_FN(&dev->o, vkBeginCommandBuffer)(im->copy, &begin);
+        VkImageMemoryBarrier before[2] = {
+            {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+             .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+             .image = im->drawn, .subresourceRange = all},
+            {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+             .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+             .image = im->shown, .subresourceRange = all}};
+        DEV_FN(&dev->o, vkCmdPipelineBarrier)(im->copy, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, before);
+        VkImageCopy region = {.srcSubresource = layers, .dstSubresource = layers,
+                              .extent = {sc->width, sc->height, 1}};
+        DEV_FN(&dev->o, vkCmdCopyImage)(im->copy, im->drawn, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, im->shown,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        VkImageMemoryBarrier after[2] = {before[0], before[1]};
+        after[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        after[0].dstAccessMask = 0;
+        after[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        after[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        after[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        after[1].dstAccessMask = 0;
+        after[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        after[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        DEV_FN(&dev->o, vkCmdPipelineBarrier)(im->copy, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 2, after);
+        r = DEV_FN(&dev->o, vkEndCommandBuffer)(im->copy);
+        if (r != VK_SUCCESS)
+            return r;
+    }
+    return VK_SUCCESS;
+}
+
+static uint64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static VkResult own_acquire(struct device *dev, struct swapchain *sc, uint64_t timeout, VkSemaphore semaphore,
+                            VkFence fence, uint32_t *index)
+{
+    uint64_t deadline = timeout == UINT64_MAX ? UINT64_MAX : now_ns() + timeout;
+    uint32_t held_by_program = 0;
+    for (uint32_t i = 0; i < sc->count; i++)
+        held_by_program += sc->images[i].acquired;
+    if (held_by_program == sc->count)
+        return timeout ? VK_TIMEOUT : VK_NOT_READY;
+    struct surface *s = sc->surface;
+    pthread_mutex_lock(&s->lock);
+    for (;;) {
+        for (uint32_t k = 0; k < sc->count; k++) {
+            uint32_t i = (sc->turn + k) % sc->count;
+            struct image *im = &sc->images[i];
+            if (im->acquired || cham_window_held(s->w, im->ahb))
+                continue;
+            pthread_mutex_unlock(&s->lock);
+            /* Nothing to wait for on the GPU: a sync file of -1 is one
+             * that has signalled. */
+            if (semaphore) {
+                VkImportSemaphoreFdInfoKHR is = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+                                                 .semaphore = semaphore,
+                                                 .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                                                 .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                                                 .fd = -1};
+                VkResult r = dev->own.import_semaphore_fd(dev->o.real, &is);
+                if (r != VK_SUCCESS)
+                    return r;
+            }
+            if (fence) {
+                VkImportFenceFdInfoKHR is = {.sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, .fence = fence,
+                                             .flags = VK_FENCE_IMPORT_TEMPORARY_BIT,
+                                             .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, .fd = -1};
+                VkResult r = dev->own.import_fence_fd(dev->o.real, &is);
+                if (r != VK_SUCCESS)
+                    return r;
+            }
+            im->acquired = 1;
+            sc->turn = (i + 1) % sc->count;
+            *index = i;
+            return VK_SUCCESS;
+        }
+        /* The compositor holds the rest: wait for it to give one back. */
+        uint64_t now = now_ns();
+        if (timeout == 0 || now >= deadline) {
+            pthread_mutex_unlock(&s->lock);
+            return timeout ? VK_TIMEOUT : VK_NOT_READY;
+        }
+        int ms = deadline == UINT64_MAX ? -1 : (int)((deadline - now + 999999) / 1000000);
+        if (cham_window_events(s->w, ms) != 0) {
+            pthread_mutex_unlock(&s->lock);
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+    }
+}
+
+/* The submit of one presented image: the program's semaphores waited for
+ * (by the first of a present's), its copy, the semaphore whose sync file
+ * goes with the buffer. Gives the sync file, or -1. */
+static VkResult own_submit(struct queue *q, struct swapchain *sc, uint32_t index, const VkPresentInfoKHR *info,
+                           int waits, int *sync_file)
+{
+    struct device *dev = q->device;
+    struct image *im = &sc->images[index];
+    VkDevice d = dev->o.real;
+    *sync_file = -1;
+    if (sc->copy && own_copies(dev, sc, q->family) != VK_SUCCESS)
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (im->submitted) {
+        DEV_FN(&dev->o, vkWaitForFences)(d, 1, &im->done, VK_TRUE, UINT64_MAX);
+        DEV_FN(&dev->o, vkResetFences)(d, 1, &im->done);
+        im->submitted = 0;
+    }
+    VkPipelineStageFlags stages[16], *stage = stages;
+    uint32_t n = waits ? info->waitSemaphoreCount : 0;
+    if (n > 16 && !(stage = malloc(n * sizeof *stage)))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < n; i++)
+        stage[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = n,
+                           .pWaitSemaphores = info->pWaitSemaphores, .pWaitDstStageMask = stage,
+                           .commandBufferCount = sc->copy ? 1 : 0, .pCommandBuffers = &im->copy,
+                           .signalSemaphoreCount = 1, .pSignalSemaphores = &sc->ready};
+    VkResult r = DEV_FN(&q->o, vkQueueSubmit)(q->o.real, 1, &submit, im->done);
+    if (stage != stages)
+        free(stage);
+    if (r != VK_SUCCESS)
+        return r;
+    im->submitted = 1;
+    VkSemaphoreGetFdInfoKHR get = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, .semaphore = sc->ready,
+                                   .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+    if (dev->own.get_semaphore_fd(d, &get, sync_file) != VK_SUCCESS) {
+        /* No sync file: the semaphore is waited for on the queue (so it can
+         * be signalled again), and the frame on the CPU. */
+        VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo drain = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+                              .pWaitSemaphores = &sc->ready, .pWaitDstStageMask = &all};
+        DEV_FN(&q->o, vkQueueSubmit)(q->o.real, 1, &drain, VK_NULL_HANDLE);
+        DEV_FN(&dev->o, vkWaitForFences)(d, 1, &im->done, VK_TRUE, UINT64_MAX);
+        *sync_file = -1;
+    }
+    return VK_SUCCESS;
+}
+
 /* ---- swapchains ---- */
 
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCreateInfo,
@@ -325,25 +792,42 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateSwapchainKHR(VkDevice device, const 
     struct swapchain *sc = calloc(1, sizeof *sc);
     if (!sc)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    VkSwapchainCreateInfoKHR info = *pCreateInfo;
-    /* The reader takes each frame as it is presented: Android's own mode
-     * only decides how its queue behaves, and FIFO loses no frame. */
-    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    /* Alpha is the compositor's to honour: Android passes it on as it is. */
-    VkSurfaceCapabilitiesKHR caps;
-    if (INST_FN(p, vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(p->real, info.surface, &caps) == VK_SUCCESS &&
-        !(caps.supportedCompositeAlpha & info.compositeAlpha))
-        info.compositeAlpha = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
-                                  ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
-                                  : (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha &
-                                                                  -caps.supportedCompositeAlpha);
-    VkResult result = DEV_FN(&dev->o, vkCreateSwapchainKHR)(dev->o.real, &info, pAllocator, &sc->real);
-    if (result != VK_SUCCESS) {
-        free(sc);
-        return result;
-    }
     sc->surface = s;
     sc->fifo = pCreateInfo->presentMode != VK_PRESENT_MODE_MAILBOX_KHR;
+    struct swapchain *old = pCreateInfo->oldSwapchain ? swapchain_for(dev, pCreateInfo->oldSwapchain, 0) : NULL;
+
+    const char *why = s ? own_create(dev, sc, pCreateInfo) : "not a window of this driver";
+    if (!why) {
+        static int said;
+        if (!said++)
+            cham_log("vulkan: windows get this driver's own swapchains (%u images%s)", sc->count,
+                     sc->copy ? ", each copied into its buffer" : "");
+        sc->own = 1;
+        sc->real = (VkSwapchainKHR)(uintptr_t)sc;
+    } else {
+        static int said;
+        if (s && dev->own.ok && !said++)
+            cham_log("vulkan: a window gets Android's swapchain: %s", why);
+        VkSwapchainCreateInfoKHR info = *pCreateInfo;
+        if (old && old->own) /* not Android's to retire */
+            info.oldSwapchain = VK_NULL_HANDLE;
+        /* The reader takes each frame as it is presented: Android's own mode
+         * only decides how its queue behaves, and FIFO loses no frame. */
+        info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        /* Alpha is the compositor's to honour: Android passes it on as it is. */
+        VkSurfaceCapabilitiesKHR caps;
+        if (INST_FN(p, vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(p->real, info.surface, &caps) == VK_SUCCESS &&
+            !(caps.supportedCompositeAlpha & info.compositeAlpha))
+            info.compositeAlpha = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
+                                      ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
+                                      : (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha &
+                                                                      -caps.supportedCompositeAlpha);
+        VkResult result = DEV_FN(&dev->o, vkCreateSwapchainKHR)(dev->o.real, &info, pAllocator, &sc->real);
+        if (result != VK_SUCCESS) {
+            free(sc);
+            return result;
+        }
+    }
     if (s) {
         pthread_mutex_lock(&s->lock);
         cham_window_renew(s->w, pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
@@ -361,8 +845,12 @@ VKAPI_ATTR void VKAPI_CALL cham_vkDestroySwapchainKHR(VkDevice device, VkSwapcha
                                                      const VkAllocationCallbacks *pAllocator)
 {
     struct device *dev = (struct device *)device;
-    free(swapchain_for(dev, swapchain, 1));
-    DEV_FN(&dev->o, vkDestroySwapchainKHR)(dev->o.real, swapchain, pAllocator);
+    struct swapchain *sc = swapchain_for(dev, swapchain, 1);
+    if (sc && sc->own)
+        own_free(dev, sc);
+    else if (swapchain)
+        DEV_FN(&dev->o, vkDestroySwapchainKHR)(dev->o.real, swapchain, pAllocator);
+    free(sc);
 }
 
 void cham_wsi_device_gone(struct device *dev)
@@ -370,52 +858,153 @@ void cham_wsi_device_gone(struct device *dev)
     while (dev->swapchains) {
         struct swapchain *sc = dev->swapchains;
         dev->swapchains = sc->next;
+        if (sc->own)
+            own_free(dev, sc);
         free(sc);
     }
 }
 
-/* Android queues each image into the reader of its window; from there it
- * goes to the compositor. */
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain,
+                                                           uint32_t *pSwapchainImageCount, VkImage *pSwapchainImages)
+{
+    struct device *dev = (struct device *)device;
+    struct swapchain *sc = swapchain_for(dev, swapchain, 0);
+    if (!sc || !sc->own)
+        return DEV_FN(&dev->o, vkGetSwapchainImagesKHR)(dev->o.real, swapchain, pSwapchainImageCount,
+                                                        pSwapchainImages);
+    VkImage *all = malloc(sc->count * sizeof *all);
+    if (!all)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < sc->count; i++)
+        all[i] = sc->copy ? sc->images[i].drawn : sc->images[i].shown;
+    return give(all, sc->count, sizeof *all, pSwapchainImageCount, pSwapchainImages);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain,
+                                                         uint64_t timeout, VkSemaphore semaphore, VkFence fence,
+                                                         uint32_t *pImageIndex)
+{
+    struct device *dev = (struct device *)device;
+    struct swapchain *sc = swapchain_for(dev, swapchain, 0);
+    if (sc && sc->own)
+        return own_acquire(dev, sc, timeout, semaphore, fence, pImageIndex);
+    return DEV_FN(&dev->o, vkAcquireNextImageKHR)(dev->o.real, swapchain, timeout, semaphore, fence, pImageIndex);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImage2KHR(VkDevice device,
+                                                          const VkAcquireNextImageInfoKHR *pAcquireInfo,
+                                                          uint32_t *pImageIndex)
+{
+    struct device *dev = (struct device *)device;
+    struct swapchain *sc = swapchain_for(dev, pAcquireInfo->swapchain, 0);
+    if (sc && sc->own) /* one device: its one device mask */
+        return own_acquire(dev, sc, pAcquireInfo->timeout, pAcquireInfo->semaphore, pAcquireInfo->fence,
+                           pImageIndex);
+    return DEV_FN(&dev->o, vkAcquireNextImage2KHR)(dev->o.real, pAcquireInfo, pImageIndex);
+}
+
+/* Each swapchain's frame: Android's swapchains queue theirs into the
+ * window's reader, from where it goes to the compositor; the driver's own
+ * submit theirs and show the buffer. */
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 {
     struct queue *q = (struct queue *)queue;
+    uint32_t n = pPresentInfo->swapchainCount;
+    struct swapchain *list[16], **scs = list;
+    VkSwapchainKHR android_list[16], *android = android_list;
+    uint32_t android_index_list[16], *android_index = android_index_list;
+    VkResult android_result_list[16], *android_results = android_result_list;
+    if (n > 16) {
+        scs = malloc(n * sizeof *scs);
+        android = malloc(n * sizeof *android);
+        android_index = malloc(n * sizeof *android_index);
+        android_results = malloc(n * sizeof *android_results);
+        if (!scs || !android || !android_index || !android_results) {
+            free(scs), free(android), free(android_index), free(android_results);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
     /* FIFO: at most one frame ahead of the compositor. */
-    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
-        struct swapchain *sc = swapchain_for(q->device, pPresentInfo->pSwapchains[i], 0);
+    uint32_t android_count = 0;
+    int waits_left = 1; /* the program's semaphores: for the first submit */
+    VkResult result = VK_SUCCESS;
+    for (uint32_t i = 0; i < n; i++) {
+        struct swapchain *sc = scs[i] = swapchain_for(q->device, pPresentInfo->pSwapchains[i], 0);
         if (sc && sc->surface && sc->fifo) {
             pthread_mutex_lock(&sc->surface->lock);
             int lost = cham_window_wait_frame(sc->surface->w) != 0;
             pthread_mutex_unlock(&sc->surface->lock);
-            if (lost)
-                return VK_ERROR_SURFACE_LOST_KHR;
+            if (lost) {
+                result = VK_ERROR_SURFACE_LOST_KHR;
+                goto done;
+            }
+        }
+        if (!sc || !sc->own) {
+            android[android_count] = pPresentInfo->pSwapchains[i];
+            android_index[android_count++] = pPresentInfo->pImageIndices[i];
         }
     }
-    VkResult result = DEV_FN(&q->o, vkQueuePresentKHR)(q->o.real, pPresentInfo);
-    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
-        VkResult one = pPresentInfo->pResults ? pPresentInfo->pResults[i] : result;
-        struct swapchain *sc = swapchain_for(q->device, pPresentInfo->pSwapchains[i], 0);
-        if (!sc || !sc->surface || (one != VK_SUCCESS && one != VK_SUBOPTIMAL_KHR))
-            continue;
-        int width = 0, height = 0, now_w = 0, now_h = 0;
-        pthread_mutex_lock(&sc->surface->lock);
-        int lost = cham_window_commit(sc->surface->w, sc->fifo, 0, 0, NULL, 0, 0, &width, &height) != 0;
+
+    VkResult android_result = VK_SUCCESS;
+    if (android_count) {
+        VkPresentInfoKHR info = *pPresentInfo;
+        info.swapchainCount = android_count;
+        info.pSwapchains = android;
+        info.pImageIndices = android_index;
+        info.pResults = android_results;
+        if (android_count < n) { /* the program's semaphores go to the submits below */
+            info.waitSemaphoreCount = 0;
+            info.pWaitSemaphores = NULL;
+        } else {
+            waits_left = 0;
+        }
+        android_result = DEV_FN(&q->o, vkQueuePresentKHR)(q->o.real, &info);
+    }
+
+    for (uint32_t i = 0, a = 0; i < n; i++) {
+        struct swapchain *sc = scs[i];
+        VkResult one;
+        int width = 0, height = 0, now_w = 0, now_h = 0, lost;
+        if (!sc || !sc->own) {
+            one = android_count ? android_results[a++] : android_result;
+            if (!sc || !sc->surface || (one != VK_SUCCESS && one != VK_SUBOPTIMAL_KHR))
+                goto result;
+            pthread_mutex_lock(&sc->surface->lock);
+            lost = cham_window_commit(sc->surface->w, sc->fifo, 0, 0, NULL, 0, 0, &width, &height) != 0;
+        } else {
+            int sync_file = -1;
+            uint32_t index = pPresentInfo->pImageIndices[i];
+            one = index < sc->count ? own_submit(q, sc, index, pPresentInfo, waits_left, &sync_file)
+                                    : VK_ERROR_OUT_OF_DATE_KHR;
+            waits_left = 0;
+            if (one != VK_SUCCESS)
+                goto result;
+            sc->images[index].acquired = 0;
+            pthread_mutex_lock(&sc->surface->lock);
+            lost = cham_window_show(sc->surface->w, sc->images[index].ahb, sync_file, sc->fifo, &width, &height) != 0;
+        }
         /* An X11 window that has changed size: the program should make a
          * swapchain of its new size. */
         int resized = !lost && sc->surface->x11 &&
                       cham_window_x11_size(sc->surface->w, 0, &now_w, &now_h, NULL) == 0 &&
                       (now_w != width || now_h != height);
         pthread_mutex_unlock(&sc->surface->lock);
-        if (lost) {
-            if (pPresentInfo->pResults)
-                pPresentInfo->pResults[i] = VK_ERROR_SURFACE_LOST_KHR;
-            if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
-                result = VK_ERROR_SURFACE_LOST_KHR;
-        } else if (resized) {
-            if (pPresentInfo->pResults && pPresentInfo->pResults[i] == VK_SUCCESS)
-                pPresentInfo->pResults[i] = VK_SUBOPTIMAL_KHR;
-            if (result == VK_SUCCESS)
-                result = VK_SUBOPTIMAL_KHR;
-        }
+        if (lost)
+            one = VK_ERROR_SURFACE_LOST_KHR;
+        else if (resized && one == VK_SUCCESS)
+            one = VK_SUBOPTIMAL_KHR;
+    result:
+        if (pPresentInfo->pResults)
+            pPresentInfo->pResults[i] = one;
+        /* The call's result: the first error, else suboptimal if any is. */
+        if (one < 0 && result >= 0)
+            result = one;
+        else if (one == VK_SUBOPTIMAL_KHR && result == VK_SUCCESS)
+            result = one;
+    }
+done:
+    if (scs != list) {
+        free(scs), free(android), free(android_index), free(android_results);
     }
     return result;
 }

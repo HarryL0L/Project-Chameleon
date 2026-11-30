@@ -665,17 +665,29 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateDevice(VkPhysicalDevice physicalDevi
     }
 
     struct device *dev = calloc(1, sizeof *dev);
-    /* The card's extension is this driver's, not Android's. */
-    const char **names = malloc((info.enabledExtensionCount + 1) * sizeof *names);
+    /* The card's extension is this driver's, not Android's; and room for what
+     * this driver's own swapchains need of Android's. */
+    const char **names = malloc((info.enabledExtensionCount + 7) * sizeof *names);
     if (!dev || !names) {
         free(dev);
         free(names);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     uint32_t kept = 0;
-    for (uint32_t i = 0; i < info.enabledExtensionCount; i++)
+    int swapchain = 0;
+    for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
         if (strcmp(info.ppEnabledExtensionNames[i], VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) != 0)
             names[kept++] = info.ppEnabledExtensionNames[i];
+        swapchain |= strcmp(info.ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
+    }
+    VkExtensionProperties *have = NULL;
+    uint32_t have_count = 0;
+    if (swapchain && INST_FN(&p->o, vkEnumerateDeviceExtensionProperties)(p->o.real, NULL, &have_count, NULL) ==
+                         VK_SUCCESS &&
+        (have = malloc((have_count + 1) * sizeof *have)) &&
+        INST_FN(&p->o, vkEnumerateDeviceExtensionProperties)(p->o.real, NULL, &have_count, have) == VK_SUCCESS)
+        kept = cham_wsi_device_extensions(have, have_count, names, kept);
+    free(have);
     info.enabledExtensionCount = kept;
     info.ppEnabledExtensionNames = names;
 
@@ -688,8 +700,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateDevice(VkPhysicalDevice physicalDevi
     VkResult result = INST_FN(&p->o, vkCreateDevice)(p->o.real, &info, pAllocator, &created);
     if (group_before)
         group_before->pNext = theirs;
-    free(names);
     if (result != VK_SUCCESS) {
+        free(names);
         free(dev);
         return result;
     }
@@ -701,6 +713,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateDevice(VkPhysicalDevice physicalDevi
         if (!entries[i].own && entries[i].level == LEVEL_DEVICE)
             dev->table.fn[entries[i].slot] = p->instance->device_proc(created, entries[i].name);
     pthread_mutex_init(&dev->lock, NULL);
+    for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
+        if (strcmp(names[i], "VK_ANDROID_external_memory_android_hardware_buffer") == 0) {
+            VkPhysicalDeviceProperties props;
+            INST_FN(&p->o, vkGetPhysicalDeviceProperties)(p->o.real, &props);
+            cham_wsi_device_made(dev, props.apiVersion);
+        }
+    }
+    free(names);
     *pDevice = (VkDevice)dev;
     return VK_SUCCESS;
 }
@@ -736,7 +756,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cham_vkGetDeviceProcAddr(VkDevice devic
 /* ---- queues ---- */
 
 /* A queue's one wrapper, made when it is first asked for. */
-static VkQueue queue_for(struct device *dev, VkQueue real)
+static VkQueue queue_for(struct device *dev, VkQueue real, uint32_t family)
 {
     if (!real)
         return VK_NULL_HANDLE;
@@ -749,6 +769,7 @@ static VkQueue queue_for(struct device *dev, VkQueue real)
         q->o.real = real;
         q->o.t = &dev->table;
         q->device = dev;
+        q->family = family;
         q->next = dev->queues;
         dev->queues = q;
     }
@@ -762,7 +783,7 @@ VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceQueue(VkDevice device, uint32_t queue
     struct device *dev = (struct device *)device;
     VkQueue real = VK_NULL_HANDLE;
     DEV_FN(&dev->o, vkGetDeviceQueue)(dev->o.real, queueFamilyIndex, queueIndex, &real);
-    *pQueue = queue_for(dev, real);
+    *pQueue = queue_for(dev, real, queueFamilyIndex);
 }
 
 VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2 *pQueueInfo,
@@ -771,7 +792,7 @@ VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceQueue2(VkDevice device, const VkDevic
     struct device *dev = (struct device *)device;
     VkQueue real = VK_NULL_HANDLE;
     DEV_FN(&dev->o, vkGetDeviceQueue2)(dev->o.real, pQueueInfo, &real);
-    *pQueue = queue_for(dev, real);
+    *pQueue = queue_for(dev, real, pQueueInfo->queueFamilyIndex);
 }
 
 static VkCommandBuffer real_cmd(VkCommandBuffer cmd)

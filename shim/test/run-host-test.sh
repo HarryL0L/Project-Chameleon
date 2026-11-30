@@ -346,6 +346,11 @@ if ! vulkan_window "$OUT/runtime-vkw2" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_valid
     exit 1
 fi
 grep "PASSED" "$OUT/vulkan-window-validation.log" | sed 's/^/  (validation layer) /'
+# ...and on Android's own swapchain, as CHAMELEON_VULKAN_WSI=android keeps to.
+vulkan_window "$OUT/runtime-vkw3" CHAMELEON_VULKAN_WSI=android
+# ...and when the driver can't draw into the plain buffers the own swapchain
+# has, Android's swapchain again.
+vulkan_window "$OUT/runtime-vkw4" FAKE_NO_LINEAR=1
 # ...and on X11: the frames go to an X server (a stand-in with DRI3 and
 # Present) as pixmaps of the session's buffers.
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -o "$OUT/x11_window_test" shim/test/x11_window_test.c \
@@ -367,6 +372,7 @@ if ! x11_window "$OUT/runtime-x112" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validati
     exit 1
 fi
 grep "PASSED" "$OUT/x11-window-validation.log" | sed 's/^/  (validation layer) /'
+x11_window "$OUT/runtime-x113" CHAMELEON_VULKAN_WSI=android
 # Android's own libraries are opened through Termux's namespace helper where
 # $PREFIX has one (a stand-in here, which writes down what it is asked for):
 # those of the EGL vendor, of gbm and the windows, the Vulkan driver's, and

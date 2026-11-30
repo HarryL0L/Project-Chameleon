@@ -47,6 +47,8 @@ HAND = {
     "vkDestroySurfaceKHR", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceFormatsKHR",
     "vkGetPhysicalDeviceSurfacePresentModesKHR", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR",
     "vkQueuePresentKHR",
+    # ...and a swapchain of this driver's own images answers these itself.
+    "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
 }
 # Functions of this driver alone, from a platform's header (their prototypes
 # are in vulkan.h): Android has none by these names.

@@ -131,6 +131,7 @@ struct physical {
 struct queue {
     struct dev_obj o;
     struct device *device;
+    uint32_t family;
     struct queue *next;
 };
 
@@ -148,6 +149,16 @@ struct device {
     struct queue *queues;
     struct cmd *cmds; /* every command buffer: a pool's go with the pool */
     struct swapchain *swapchains;
+    /* Swapchains of this driver's own images (wsi.c): Android's buffers
+     * brought into the driver, and sync files for their fences. Set when
+     * the driver has what that takes and a swapchain was asked for. */
+    struct {
+        int ok;
+        PFN_vkVoidFunction ahb_properties; /* vkGetAndroidHardwareBufferPropertiesANDROID */
+        PFN_vkGetSemaphoreFdKHR get_semaphore_fd;
+        PFN_vkImportSemaphoreFdKHR import_semaphore_fd;
+        PFN_vkImportFenceFdKHR import_fence_fd;
+    } own;
 };
 
 /* ---- wsi.c: Wayland and X11 windows ---- */
@@ -160,5 +171,12 @@ int cham_wsi_xlib_available(void);
 /* What a program left behind of an instance's surfaces, a device's swapchains. */
 void cham_wsi_instance_gone(struct instance *inst);
 void cham_wsi_device_gone(struct device *dev);
+/* The device extensions Android's driver needs for swapchains of this
+ * driver's own images, among the `n` it lists (`have`): added to `names`
+ * (room for 6 more) unless there already. Gives the new count. */
+uint32_t cham_wsi_device_extensions(const VkExtensionProperties *have, uint32_t n, const char **names,
+                                    uint32_t count);
+/* After the device is made with them. */
+void cham_wsi_device_made(struct device *dev, uint32_t api_version);
 
 #endif

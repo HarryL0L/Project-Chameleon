@@ -190,6 +190,12 @@ static AHardwareBuffer *fake_ahb_new(uint32_t w, uint32_t h, uint32_t format)
         abort();
     return b;
 }
+API int AHardwareBuffer_allocate(const ahb_desc *d, AHardwareBuffer **out)
+{
+    *out = fake_ahb_new(d->width, d->height, d->format);
+    (*out)->desc.usage = d->usage;
+    return 0;
+}
 API void AHardwareBuffer_describe(const AHardwareBuffer *b, ahb_desc *d) { *d = b->desc; }
 API const void *AHardwareBuffer_getNativeHandle(const AHardwareBuffer *b) { return &b->nh; }
 API void AHardwareBuffer_acquire(AHardwareBuffer *b) { b->refs++; }

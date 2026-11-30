@@ -89,6 +89,9 @@ static struct {
     uint64_t last_modifier;
     int last_fd, last_ready; /* the buffer of the last commit, and whether poll() called it readable then */
     volatile int stop;
+    volatile int hold; /* a compositor still using every buffer it was given: none released */
+    struct wl_resource *held[16];
+    int held_count;
 } srv;
 
 static void *(*buffer_ahb_acquire)(int); /* libchameleon: AHardwareBuffer * or NULL */
@@ -242,7 +245,9 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r)
     (void)c;
     struct surface *s = wl_resource_get_user_data(r);
     if (s->pending && s->pending != s->current) {
-        if (s->current) {
+        if (s->current && srv.hold && srv.held_count < 16) {
+            srv.held[srv.held_count++] = s->current;
+        } else if (s->current) {
             wl_resource_post_event(s->current, 0 /* release */);
             srv.releases++;
         }
@@ -323,6 +328,10 @@ static void *server_main(void *arg)
     struct wl_event_loop *loop = wl_display_get_event_loop(display);
     while (!srv.stop) {
         wl_event_loop_dispatch(loop, 10);
+        while (!srv.hold && srv.held_count > 0) { /* done with them now */
+            wl_resource_post_event(srv.held[--srv.held_count], 0 /* release */);
+            srv.releases++;
+        }
         wl_display_flush_clients(display);
     }
     return NULL;
@@ -528,6 +537,20 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
           srv.last_stride);
     CHECK(srv.releases == 5 && srv.frames_done == 6, "buffers released (%d) and frames paced (%d callbacks)",
           srv.releases, srv.frames_done);
+    struct { int buffers_imported, android_swapchains, sync_files; } *vk_state =
+        dlsym(dlopen(getenv("CHAMELEON_ANDROID_VULKAN"), RTLD_NOW | RTLD_NOLOAD), "fake_vulkan_state");
+    const char *wsi = getenv("CHAMELEON_VULKAN_WSI");
+    int no_linear = getenv("FAKE_NO_LINEAR") != NULL;
+    int android_wsi = (wsi && strcmp(wsi, "android") == 0) || no_linear;
+    if (android_wsi)
+        CHECK(vk_state && vk_state->android_swapchains == 1 && vk_state->buffers_imported == 0,
+              no_linear ? "a driver that draws into no plain buffer: Android's swapchain instead"
+                        : "CHAMELEON_VULKAN_WSI=android: Android's swapchain, as before");
+    else
+        CHECK(vk_state && vk_state->android_swapchains == 0 && vk_state->buffers_imported == 3 &&
+                  vk_state->sync_files == 6,
+              "the driver's own swapchain: %d buffers of its own, a sync file with each frame (%d), no Android swapchain",
+              vk_state ? vk_state->buffers_imported : -1, vk_state ? vk_state->sync_files : -1);
 
     /* The window gets another size: a new swapchain, this one unpaced and
      * with alpha. */
@@ -557,6 +580,57 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
              query_counter_calls, swaps, swap_interval_calls, last_swap_interval, readers, geometry_calls; } *fake =
         dlsym(dlopen(getenv("CHAMELEON_ANDROID_MEDIANDK"), RTLD_NOW | RTLD_NOLOAD), "fake_state");
     CHECK(fake && fake->readers == 1, "one window for the surface's life (%d)", fake ? fake->readers : -1);
+
+    /* sRGB, which Android's buffers aren't: drawn into images of that format,
+     * each copied into its buffer when presented. */
+    old = swapchain;
+    scci.imageFormat = VK_FORMAT_R8G8B8A8_SRGB;
+    scci.oldSwapchain = old;
+    int imported = vk_state ? vk_state->buffers_imported : 0;
+    r = vkCreateSwapchainKHR(vk_dev, &scci, NULL, &swapchain);
+    vkDestroySwapchainKHR(vk_dev, old, NULL);
+    image_count = 16;
+    vkGetSwapchainImagesKHR(vk_dev, swapchain, &image_count, images);
+    right = 0;
+    for (int i = 0; i < 3 && r == VK_SUCCESS; i++) {
+        r = vk_frame(swapchain, images, k_colours[i][0], k_colours[i][1], k_colours[i][2]);
+        wl_display_roundtrip(display);
+        right += shown((int)k_colours[i][0] * 255, (int)k_colours[i][1] * 255, (int)k_colours[i][2] * 255);
+    }
+    CHECK(r == VK_SUCCESS && srv.commits == 13 && right == 3 &&
+              (android_wsi || (vk_state && vk_state->buffers_imported > imported)),
+          "an sRGB swapchain: 3 frames shown in their colours (%d)", r);
+
+    if (!android_wsi) {
+        /* The compositor holds every buffer it gets (still drawing from
+         * them): the program must wait for one to come back. */
+        srv.hold = 1;
+        int frames = 0;
+        for (int i = 0; i < 4 && r == VK_SUCCESS; i++) {
+            r = vk_frame(swapchain, images, k_colours[i][0], k_colours[i][1], k_colours[i][2]);
+            wl_display_roundtrip(display);
+            frames += r == VK_SUCCESS;
+        }
+        VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence;
+        vkCreateFence(vk_dev, &fci, NULL, &fence);
+        uint32_t index;
+        VkResult none = vkAcquireNextImageKHR(vk_dev, swapchain, 0, VK_NULL_HANDLE, fence, &index);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        VkResult timed = vkAcquireNextImageKHR(vk_dev, swapchain, 20000000, VK_NULL_HANDLE, fence, &index);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long waited_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        CHECK(frames == 4 && none == VK_NOT_READY,
+              "the compositor holding all 5 buffers: no image to acquire at once (%d)", none);
+        CHECK(timed == VK_TIMEOUT && waited_ms >= 15, "...and a wait for one ends when its time is up (%d, %ld ms)",
+              timed, waited_ms);
+        srv.hold = 0;
+        VkResult back = vkAcquireNextImageKHR(vk_dev, swapchain, UINT64_MAX, VK_NULL_HANDLE, fence, &index);
+        CHECK(back == VK_SUCCESS && vkWaitForFences(vk_dev, 1, &fence, VK_TRUE, 1000000000) == VK_SUCCESS,
+              "buffers given back: an image acquired, its fence signalled (%d)", back);
+        vkDestroyFence(vk_dev, fence, NULL);
+    }
 
     vkDestroySwapchainKHR(vk_dev, swapchain, NULL);
     vkDestroySemaphore(vk_dev, vk_acquired, NULL);

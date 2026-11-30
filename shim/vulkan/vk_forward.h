@@ -763,7 +763,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysi
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, uint32_t* pPresentModeCount, VkPresentModeKHR* pPresentModes);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain);
 VKAPI_ATTR void VKAPI_CALL cham_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance, uint32_t* pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence);
@@ -1823,16 +1826,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceSurfaceSupportKHR(
     struct inst_obj *o = (struct inst_obj *)physicalDevice;
     return ((PFN_vkGetPhysicalDeviceSurfaceSupportKHR)o->t->fn[I_vkGetPhysicalDeviceSurfaceSupportKHR])((VkPhysicalDevice)o->real, queueFamilyIndex, surface, pSupported);
 }
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    return ((PFN_vkGetSwapchainImagesKHR)o->t->fn[D_vkGetSwapchainImagesKHR])((VkDevice)o->real, swapchain, pSwapchainImageCount, pSwapchainImages);
-}
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    return ((PFN_vkAcquireNextImageKHR)o->t->fn[D_vkAcquireNextImageKHR])((VkDevice)o->real, swapchain, timeout, semaphore, fence, pImageIndex);
-}
 static VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetDeviceGroupPresentCapabilitiesKHR(VkDevice device, VkDeviceGroupPresentCapabilitiesKHR* pDeviceGroupPresentCapabilities)
 {
     struct dev_obj *o = (struct dev_obj *)device;
@@ -1847,11 +1840,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDevicePresentRectanglesK
 {
     struct inst_obj *o = (struct inst_obj *)physicalDevice;
     return ((PFN_vkGetPhysicalDevicePresentRectanglesKHR)o->t->fn[I_vkGetPhysicalDevicePresentRectanglesKHR])((VkPhysicalDevice)o->real, surface, pRectCount, pRects);
-}
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    return ((PFN_vkAcquireNextImage2KHR)o->t->fn[D_vkAcquireNextImage2KHR])((VkDevice)o->real, pAcquireInfo, pImageIndex);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice, const VkVideoProfileInfoKHR* pVideoProfile, VkVideoCapabilitiesKHR* pCapabilities)
 {
