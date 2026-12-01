@@ -488,6 +488,37 @@ int main(void)
     CHECK(pressed_at == when / 1000, "the press carries the app's event time (%llu us, want %llu)",
           (unsigned long long)pressed_at, (unsigned long long)(when / 1000));
 
+    /* A burst of keys (a keyboard that types a paste as keys): more than
+     * the 64 events a reader's queue holds. Read the way a compositor does,
+     * every few ms; all must come, in order. */
+    {
+        static const int burst_keys[] = {KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P};
+        enum { BURST = 150 };
+        for (int i = 0; i < BURST; i++) {
+            send_input(c, CHAM_INPUT_KEY, burst_keys[i % 10], 1);
+            send_input(c, CHAM_INPUT_KEY, burst_keys[i % 10], 0);
+        }
+        int got = 0, in_order = 1;
+        struct pollfd bp = {li ? libinput_get_fd(li) : -1, POLLIN, 0};
+        for (uint64_t until = now_ns() + 3000000000ull; li && got < 2 * BURST && now_ns() < until;) {
+            poll(&bp, 1, 5);
+            libinput_dispatch(li);
+            while ((ev = libinput_get_event(li))) {
+                if (libinput_event_get_type(ev) == LIBINPUT_EVENT_KEYBOARD_KEY) {
+                    struct libinput_event_keyboard *k = libinput_event_get_keyboard_event(ev);
+                    int want_down = got % 2 == 0;
+                    if ((int)libinput_event_keyboard_get_key(k) != burst_keys[got / 2 % 10] ||
+                        (libinput_event_keyboard_get_key_state(k) == LIBINPUT_KEY_STATE_PRESSED) != want_down)
+                        in_order = 0;
+                    got++;
+                }
+                libinput_event_destroy(ev);
+            }
+        }
+        CHECK(got == 2 * BURST && in_order, "a burst of %d keys all comes, in order (%d of %d presses and releases%s)",
+              BURST, got, 2 * BURST, in_order ? "" : ", out of order");
+    }
+
     send_input(c, CHAM_INPUT_MOUSE_MOTION, 0, CHAM_INPUT_DELTA(7, -3));
     send_input(c, CHAM_INPUT_MOUSE_BUTTON, BTN_RIGHT, 1);
     send_input(c, CHAM_INPUT_MOUSE_BUTTON, BTN_RIGHT, 0);
