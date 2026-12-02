@@ -796,27 +796,6 @@ static struct device *button_device(unsigned code, int down)
     return on_tablet ? t : &g_dev[DEV_MOUSE];
 }
 
-/* Keys of the keyboard come at most one a millisecond. A burst of them (text
- * typed as keys: a paste from a keyboard that sends keys) would otherwise
- * overflow the readers' queues, which hold 64 events as the kernel's do,
- * and lose keys; no real keyboard reports them faster. Typing is slower
- * than this, so it never waits. Runs on input.c's thread, so what comes
- * after a burst (committed text, touches) stays after it. */
-#define KEY_GAP_NS 1000000
-static void pace_key(void)
-{
-    static uint64_t last;
-    uint64_t now = now_ns();
-    if (last && now - last < KEY_GAP_NS) {
-        uint64_t wait = KEY_GAP_NS - (now - last);
-        struct timespec ts = {0, (long)wait};
-        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
-        }
-        now = now_ns();
-    }
-    last = now;
-}
-
 int evdev_input(const struct cham_msg *m)
 {
     struct device *mouse = &g_dev[DEV_MOUSE];
@@ -837,7 +816,6 @@ int evdev_input(const struct cham_msg *m)
     case CHAM_INPUT_PAD_FRAME:
         return touch(&g_dev[DEV_TOUCHPAD], &g_pad, m->id - CHAM_INPUT_PAD_DOWN + CHAM_INPUT_TOUCH_DOWN, m);
     case CHAM_INPUT_KEY:
-        pace_key();
         return key(&g_dev[DEV_KEYBOARD], (unsigned)m->a, m->b != 0);
     case CHAM_INPUT_MOUSE_BUTTON:
         return key(button_device((unsigned)m->a, m->b != 0), (unsigned)m->a, m->b != 0);

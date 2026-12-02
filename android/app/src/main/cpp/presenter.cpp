@@ -24,6 +24,7 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
@@ -39,6 +40,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "cham_io.h"
 #include "chameleon_proto.h"
@@ -185,6 +187,73 @@ void send_msg(uint32_t type, uint32_t id, uint64_t a, uint64_t b, int fd = -1, u
     int rc = cham_send(g_client, &msg, fd);
     if (rc < 0)
         LOGE("send type %u failed: %s", type, strerror(-rc));
+}
+
+// Input to the producer, in the order it came. The keyboard's keys go at
+// most one a millisecond, as a real keyboard's do: a keyboard that types a
+// paste as keys sends hundreds at once, which would overflow the 64 events a
+// reader's queue holds on the Linux side and lose keys. A key that comes
+// sooner, and everything after it, waits in a queue that one thread sends;
+// the rest goes out at once from the caller, which never sleeps.
+constexpr uint64_t kKeyGapNs = 1000000;
+constexpr size_t kInputQueueMax = 16384;
+struct InputMsg {
+    uint32_t kind;
+    uint64_t a, b;
+};
+// Never destroyed: the sending thread may still wait on them when the
+// process exits.
+std::mutex &g_in_lock = *new std::mutex;  // before g_send_lock; held while sending input, for the order
+std::condition_variable &g_in_cv = *new std::condition_variable;
+std::deque<InputMsg> &g_in_queue = *new std::deque<InputMsg>;
+uint64_t g_in_last_key;  // when the last key went out (CLOCK_MONOTONIC ns)
+
+int64_t mono_ns();  // CLOCK_MONOTONIC, below
+
+// With g_in_lock held.
+void send_input_now(const InputMsg &m, uint64_t now)
+{
+    if (m.kind == CHAM_INPUT_KEY)
+        g_in_last_key = now;
+    send_msg(CHAM_INPUT, m.kind, m.a, m.b);
+}
+
+void input_sender()
+{
+    std::unique_lock<std::mutex> lock(g_in_lock);
+    for (;;) {
+        g_in_cv.wait(lock, [] { return !g_in_queue.empty(); });
+        uint64_t now = (uint64_t)mono_ns();
+        if (g_in_queue.front().kind == CHAM_INPUT_KEY && now - g_in_last_key < kKeyGapNs) {
+            uint64_t wait = kKeyGapNs - (now - g_in_last_key);
+            lock.unlock();
+            timespec ts{0, (long)wait};
+            while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+            }
+            lock.lock();
+            now = (uint64_t)mono_ns();
+        }
+        InputMsg m = g_in_queue.front();
+        g_in_queue.pop_front();
+        send_input_now(m, now);
+        g_in_cv.notify_all();  // a caller waiting for room
+    }
+}
+
+void send_input(uint32_t kind, uint64_t a, uint64_t b)
+{
+    InputMsg m{kind, a, b};
+    std::unique_lock<std::mutex> lock(g_in_lock);
+    uint64_t now = (uint64_t)mono_ns();
+    if (g_in_queue.empty() && (kind != CHAM_INPUT_KEY || now - g_in_last_key >= kKeyGapNs)) {
+        send_input_now(m, now);
+        return;
+    }
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(input_sender).detach(); });
+    g_in_cv.wait(lock, [] { return g_in_queue.size() < kInputQueueMax; });
+    g_in_queue.push_back(m);
+    g_in_cv.notify_all();
 }
 
 // The same, for code holding g_lock.
@@ -1335,7 +1404,7 @@ Java_io_github_harryl0l_chameleon_ClipboardShare_nativeClipboardOffer(JNIEnv *, 
 JNIEXPORT void JNICALL
 Java_io_github_harryl0l_chameleon_InputSender_nativeSendInput(JNIEnv *, jclass, jint kind, jlong a, jlong b)
 {
-    send_msg(CHAM_INPUT, (uint32_t)kind, (uint64_t)a, (uint64_t)b);
+    send_input((uint32_t)kind, (uint64_t)a, (uint64_t)b);
 }
 
 }  // extern "C"

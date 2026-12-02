@@ -298,6 +298,13 @@ static void send_input(int c, uint32_t kind, uint64_t a, uint64_t b)
 
 static struct wl_display *g_display;
 
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
 static void pump(int times)
 {
     for (int i = 0; i < times; i++) {
@@ -465,6 +472,33 @@ int main(void)
     CHECK(strcmp(got, "100=1 16=1 16=0 100=0 ") == 0, "German layout: '@' typed as AltGr+Q (%s)", got);
     send_keymap("us");
     pump(10);
+
+    /* A paste typed as keys: far more than the 64 events a reader's queue
+     * holds. The keys come at a keyboard's pace, so a reader that reads
+     * every few ms, as a compositor does, gets them all, in order. */
+    {
+        enum { BURST = 150 };
+        for (int i = 0; i < BURST; i++) {
+            send_input(c, CHAM_INPUT_KEYSYM, 'a', 1);
+            send_input(c, CHAM_INPUT_KEYSYM, 'a', 0);
+        }
+        int keys = 0, in_order = 1, dropped = 0;
+        for (uint64_t until = now_ms() + 5000; keys < 2 * BURST && now_ms() < until;) {
+            usleep(5000);
+            while (kfd >= 0 && read(kfd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
+                if (ev.type == EV_SYN && ev.code == SYN_DROPPED)
+                    dropped++;
+                if (ev.type != EV_KEY)
+                    continue;
+                if (ev.code != KEY_A || ev.value != (keys % 2 == 0))
+                    in_order = 0;
+                keys++;
+            }
+        }
+        CHECK(keys == 2 * BURST && in_order && !dropped,
+              "a paste typed as keys all comes, in order (%d of %d presses and releases, %d SYN_DROPPED)", keys,
+              2 * BURST, dropped);
+    }
 
     /* The clipboard, both ways, through ext_data_control_v1. */
     printf("clipboard\n");

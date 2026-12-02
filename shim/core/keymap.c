@@ -10,10 +10,12 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../common/chameleon_proto.h"
@@ -187,8 +189,29 @@ static int lookup(uint32_t sym, unsigned *key, int *shift, int *level3)
     return best < 3;
 }
 
+/* Keys this file types come at most one a millisecond, like a real
+ * keyboard's. Text typed as keys can be a whole paste, and a burst of it
+ * would overflow the readers' queues, which hold 64 events as the kernel's
+ * do, and lose keys. Typing is slower than this, so it never waits. Runs on
+ * input.c's thread, so what comes after a burst stays after it. Keys the app
+ * sends as keys are paced by the app, the keyboard's own side. */
+#define KEY_GAP_NS 1000000
+static void pace(void)
+{
+    static uint64_t last;
+    uint64_t now = now_ns();
+    if (last && now - last < KEY_GAP_NS) {
+        struct timespec ts = {0, (long)(KEY_GAP_NS - (now - last))};
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+        }
+        now = now_ns();
+    }
+    last = now;
+}
+
 static int send_key(unsigned key, int down)
 {
+    pace();
     struct cham_msg m = {CHAM_INPUT, CHAM_INPUT_KEY, key, (uint64_t)down};
     return evdev_input(&m);
 }
