@@ -1361,19 +1361,26 @@ int main(int argc, char **argv)
         for (int i = 0; i < 3; i++)
             ok = ok && drmModePageFlip(fd, lcrtc, lfb[i & 1], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0 && wait_flip(fd, 1000);
         usleep(50000);
-        /* Right after a vblank: a whole refresh before the flip completes. */
-        drmVBlank vbl = {.request = {.type = DRM_VBLANK_RELATIVE, .sequence = 1}};
-        drmWaitVBlank(fd, &vbl);
+        /* A flip stays pending while Android hasn't shown the frame before
+         * it (the app holds its frames): the busy checks don't depend on how
+         * soon this thread runs again. The first flip below completes (the
+         * frame before it was shown); the second waits until the app lets go. */
+        g_hold_latch = 1;
+        ok = ok && drmModePageFlip(fd, lcrtc, lfb[1], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0 && wait_flip(fd, 1000);
         presents = g_presents;
-        ok = ok && drmModePageFlip(fd, lcrtc, lfb[1], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0;
-        int busy = drmModePageFlip(fd, lcrtc, lfb[0], DRM_MODE_PAGE_FLIP_EVENT, NULL) != 0 && errno == EBUSY;
+        ok = ok && drmModePageFlip(fd, lcrtc, lfb[0], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0;
+        int busy = drmModePageFlip(fd, lcrtc, lfb[1], DRM_MODE_PAGE_FLIP_EVENT, NULL) != 0 && errno == EBUSY;
+        g_hold_latch = 0;
         ok = ok && wait_flip(fd, 1000);
         CHECK(ok && busy && g_presents == presents + 1, "...PAGE_FLIP shows the next, one at a time, and its event comes");
-        vbl = (drmVBlank){.request = {.type = DRM_VBLANK_RELATIVE, .sequence = 1}};
-        drmWaitVBlank(fd, &vbl);
+        usleep(50000);
+        g_hold_latch = 1;
+        ok = drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) == 0;
+        usleep(100000);
         presents = g_presents;
-        ok = drmModePageFlip(fd, lcrtc, lfb[0], 0, NULL) == 0;
+        ok = ok && drmModePageFlip(fd, lcrtc, lfb[0], 0, NULL) == 0;
         busy = drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) != 0 && errno == EBUSY;
+        g_hold_latch = 0;
         usleep(100000);
         struct pollfd lp = {fd, POLLIN, 0};
         ok = ok && poll(&lp, 1, 0) == 0 && drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) == 0;
