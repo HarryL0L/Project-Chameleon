@@ -691,6 +691,192 @@ static void find_objects(int fd)
     }
 }
 
+/* A lease's objects by name, as GET_LEASE gives them. */
+static void lease_objects(int fd, const char *what, uint32_t cursor)
+{
+    uint32_t ids[16];
+    struct drm_mode_get_lease g = {.count_objects = 16, .objects_ptr = (uintptr_t)ids};
+    int ret = ioctl(fd, DRM_IOCTL_MODE_GET_LEASE, &g);
+    printf("%-60s %s:", what, ret ? strerror(errno) : "ok");
+    /* by name (the cards number their objects differently), then whether
+     * they came in id order, as the kernel's idr gives them */
+    const uint32_t kinds[4] = {g_conn, g_crtc, cursor, g_plane};
+    const char *names[4] = {"connector", "crtc", "cursor", "primary"};
+    int ascending = 1, others = 0;
+    for (uint32_t i = 0; !ret && i < g.count_objects && i < 16; i++) {
+        ascending &= i == 0 || ids[i - 1] < ids[i];
+        others += ids[i] != g_conn && ids[i] != g_crtc && ids[i] != g_plane && (!cursor || ids[i] != cursor);
+    }
+    for (int k = 0; !ret && k < 4; k++)
+        for (uint32_t i = 0; kinds[k] && i < g.count_objects && i < 16; i++)
+            if (ids[i] == kinds[k])
+                printf(" %s", names[k]);
+    if (!ret)
+        printf("%s%s", others ? " +others" : "", ascending ? "" : " (not in id order)");
+    printf("\n");
+}
+
+static void lessees(int fd, const char *what)
+{
+    uint32_t ids[8];
+    struct drm_mode_list_lessees l = {.count_lessees = 8, .lessees_ptr = (uintptr_t)ids};
+    int ret = ioctl(fd, DRM_IOCTL_MODE_LIST_LESSEES, &l);
+    printf("%-60s %s:", what, ret ? strerror(errno) : "ok");
+    for (uint32_t i = 0; !ret && i < l.count_lessees && i < 8; i++)
+        printf(" %u", ids[i]);
+    printf("\n");
+}
+
+/* CREATE_LEASE: -1, or the lessee's file (printing its id). */
+static int lease(int fd, const char *what, const uint32_t *ids, uint32_t n, uint32_t flags)
+{
+    struct drm_mode_create_lease cl = {.object_ids = (uintptr_t)ids, .object_count = n, .flags = flags};
+    int ret = ioctl(fd, DRM_IOCTL_MODE_CREATE_LEASE, &cl);
+    if (ret) {
+        result(what, ret);
+        return -1;
+    }
+    printf("%-60s ok, lessee %u%s\n", what, cl.lessee_id,
+           (fcntl((int)cl.fd, F_GETFD) & FD_CLOEXEC) ? ", close-on-exec" : "");
+    return (int)cl.fd;
+}
+
+/* Leases (drm_lease.c): a lessee file sees and drives only the objects
+ * leased to it, while its lessor is master. */
+static void lease_checks(int fd)
+{
+    printf("== leases\n");
+    const char *path = getenv("CHAMELEON_DRM_PATH");
+    struct drm_mode_get_plane_res pr = {0};
+    uint32_t planes[4] = {0}, cursor = 0;
+    ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr);
+    pr.plane_id_ptr = (uintptr_t)planes;
+    pr.count_planes = pr.count_planes > 4 ? 4 : pr.count_planes;
+    ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr);
+    for (uint32_t i = 0; i < pr.count_planes; i++)
+        if (planes[i] != g_plane)
+            cursor = planes[i];
+    int l = lease(fd, "an empty lease", NULL, 0, 0);
+    lessees(fd, "  LIST_LESSEES (an empty lease isn't listed)");
+    close(l);
+
+    /* A file without universal planes: a CRTC brings its planes along. */
+    result("DROP_MASTER", ioctl(fd, DRM_IOCTL_DROP_MASTER, 0));
+    int old = open(path ? path : "/dev/dri/card0", O_RDWR | O_CLOEXEC); /* master: none was */
+    uint32_t cc[3] = {g_crtc, g_conn, g_plane};
+    l = lease(old, "crtc + connector (no universal planes)", cc, 2, 0);
+    lease_objects(l, "  the lessee's objects", cursor);
+    close(l);
+    lease(old, "crtc + connector + primary (no universal planes)", cc, 3, 0);
+    close(old);
+    result("SET_MASTER again", ioctl(fd, DRM_IOCTL_SET_MASTER, 0));
+
+    uint32_t p_active = prop(fd, g_crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE", NULL);
+    uint32_t bad[4];
+    lease(fd, "crtc + connector (a plane missing)", cc, 2, 0);
+    bad[0] = g_crtc, bad[1] = g_conn, bad[2] = 99999;
+    lease(fd, "with an object that doesn't exist", bad, 3, 0);
+    bad[2] = g_plane, bad[3] = g_enc;
+    lease(fd, "with an encoder", bad, 4, 0);
+    bad[3] = p_active;
+    lease(fd, "with a property", bad, 4, 0);
+    bad[3] = g_plane;
+    lease(fd, "an object twice", bad, 4, 0);
+    lease(fd, "flags other than O_CLOEXEC and O_NONBLOCK", cc, 3, O_RDWR);
+    lease(fd, "a bad pointer", (const uint32_t *)8, 3, 0);
+    int other = open(path ? path : "/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    lease(other, "from a file that isn't master", cc, 3, 0);
+
+    l = lease(fd, "crtc + connector + primary, close-on-exec", cc, 3, O_CLOEXEC);
+    lease(fd, "  the same objects again", cc, 3, 0);
+    if (cursor) {
+        uint32_t c1 = cursor;
+        lease(fd, "  the cursor plane alone", &c1, 1, 0);
+    }
+    lessees(fd, "  LIST_LESSEES");
+    lease_objects(l, "  GET_LEASE of the lessee", cursor);
+    struct drm_mode_get_lease all = {0};
+    result("  GET_LEASE of the lessor", ioctl(fd, DRM_IOCTL_MODE_GET_LEASE, &all));
+    uint32_t got[128];
+    all.objects_ptr = (uintptr_t)got;
+    all.count_objects = all.count_objects > 128 ? 128 : all.count_objects;
+    ioctl(fd, DRM_IOCTL_MODE_GET_LEASE, &all);
+    int has_crtc = 0, has_plane = 0;
+    for (uint32_t i = 0; i < all.count_objects; i++)
+        has_crtc |= got[i] == g_crtc, has_plane |= got[i] == g_plane;
+    printf("%-60s %s, %s\n", "    with the leased CRTC and plane", yes(has_crtc), yes(has_plane));
+
+    struct drm_mode_card_res r = {0};
+    result("  lessee GETRESOURCES", ioctl(l, DRM_IOCTL_MODE_GETRESOURCES, &r));
+    printf("%-60s %u, %u\n", "    crtcs, connectors", r.count_crtcs, r.count_connectors);
+    struct drm_mode_get_plane_res lp = {0};
+    ioctl(l, DRM_IOCTL_MODE_GETPLANERESOURCES, &lp);
+    printf("%-60s %u\n", "    planes (no universal planes asked)", lp.count_planes);
+    struct drm_set_client_cap atomic = {DRM_CLIENT_CAP_ATOMIC, 1};
+    ioctl(l, DRM_IOCTL_SET_CLIENT_CAP, &atomic);
+    lp = (struct drm_mode_get_plane_res){0};
+    ioctl(l, DRM_IOCTL_MODE_GETPLANERESOURCES, &lp);
+    printf("%-60s %u\n", "    planes (atomic)", lp.count_planes);
+    result("  lessee GETCRTC", ioctl(l, DRM_IOCTL_MODE_GETCRTC, &(struct drm_mode_crtc){.crtc_id = g_crtc}));
+    result("  lessee GETPLANE primary", ioctl(l, DRM_IOCTL_MODE_GETPLANE, &(struct drm_mode_get_plane){.plane_id = g_plane}));
+    if (cursor) {
+        result("  lessee GETPLANE cursor",
+               ioctl(l, DRM_IOCTL_MODE_GETPLANE, &(struct drm_mode_get_plane){.plane_id = cursor}));
+        result("  lessee OBJ_GETPROPERTIES cursor",
+               ioctl(l, DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
+                     &(struct drm_mode_obj_get_properties){.obj_id = cursor, .obj_type = DRM_MODE_OBJECT_PLANE}));
+        uint32_t c_fb = prop(fd, cursor, DRM_MODE_OBJECT_PLANE, "FB_ID", NULL), one = 1;
+        uint64_t zero = 0;
+        result("  lessee commit to the cursor plane",
+               commit(l, DRM_MODE_ATOMIC_TEST_ONLY, 1, &cursor, &one, &c_fb, &zero, 0));
+    }
+    uint32_t one = 1;
+    uint64_t v1 = 1;
+    result("  lessee test commit to its CRTC", commit(l, DRM_MODE_ATOMIC_TEST_ONLY, 1, &g_crtc, &one, &p_active, &v1, 0));
+    result("  lessee GETENCODER", ioctl(l, DRM_IOCTL_MODE_GETENCODER, &(struct drm_mode_get_encoder){.encoder_id = g_enc}));
+    lessees(l, "  lessee LIST_LESSEES");
+    lease(l, "  a lease by the lessee", cc, 3, 0);
+    struct drm_auth a = {0};
+    result("  lessee GET_MAGIC", ioctl(l, DRM_IOCTL_GET_MAGIC, &a));
+    result("  lessee SET_MASTER (it is master)", ioctl(l, DRM_IOCTL_SET_MASTER, 0));
+    result("  lessor GETPLANE cursor still", cursor ? ioctl(fd, DRM_IOCTL_MODE_GETPLANE,
+                                                              &(struct drm_mode_get_plane){.plane_id = cursor}) : 0);
+
+    struct drm_mode_revoke_lease rv = {.lessee_id = 4242};
+    result("REVOKE_LEASE of no lessee", ioctl(fd, DRM_IOCTL_MODE_REVOKE_LEASE, &rv));
+    struct drm_mode_list_lessees ll = {0};
+    ioctl(fd, DRM_IOCTL_MODE_LIST_LESSEES, &ll);
+    uint32_t id = 0;
+    ll.count_lessees = 1;
+    ll.lessees_ptr = (uintptr_t)&id;
+    ioctl(fd, DRM_IOCTL_MODE_LIST_LESSEES, &ll);
+    rv.lessee_id = id;
+    result("REVOKE_LEASE by the lessee itself", ioctl(l, DRM_IOCTL_MODE_REVOKE_LEASE, &rv));
+    result("REVOKE_LEASE", ioctl(fd, DRM_IOCTL_MODE_REVOKE_LEASE, &rv));
+    result("REVOKE_LEASE again", ioctl(fd, DRM_IOCTL_MODE_REVOKE_LEASE, &rv));
+    lessees(fd, "  LIST_LESSEES");
+    r = (struct drm_mode_card_res){0};
+    result("  revoked lessee GETRESOURCES", ioctl(l, DRM_IOCTL_MODE_GETRESOURCES, &r));
+    printf("%-60s %u, %u\n", "    crtcs, connectors", r.count_crtcs, r.count_connectors);
+    result("  revoked lessee GETCRTC", ioctl(l, DRM_IOCTL_MODE_GETCRTC, &(struct drm_mode_crtc){.crtc_id = g_crtc}));
+    lease_objects(l, "  revoked lessee GET_LEASE", cursor);
+    result("  revoked lessee VERSION", ioctl(l, DRM_IOCTL_VERSION, &(struct drm_version){0}));
+    int l2 = lease(fd, "the same objects after revoking", cc, 3, 0);
+    lessees(fd, "  LIST_LESSEES");
+    close(l2);
+    lessees(fd, "  LIST_LESSEES once its file is closed");
+    close(l);
+    l = lease(fd, "the same objects once both files are closed", cc, 3, 0);
+    result("lessor DROP_MASTER", ioctl(fd, DRM_IOCTL_DROP_MASTER, 0));
+    result("  lessee GETCRTC", ioctl(l, DRM_IOCTL_MODE_GETCRTC, &(struct drm_mode_crtc){.crtc_id = g_crtc}));
+    lessees(l, "  lessee LIST_LESSEES (its lessor isn't master)");
+    result("lessor SET_MASTER", ioctl(fd, DRM_IOCTL_SET_MASTER, 0));
+    close(fd);
+    result("lessor closed: lessee GETCRTC", ioctl(l, DRM_IOCTL_MODE_GETCRTC, &(struct drm_mode_crtc){.crtc_id = g_crtc}));
+    close(l);
+    close(other);
+}
+
 int main(void)
 {
     const char *path = getenv("CHAMELEON_DRM_PATH");
@@ -914,5 +1100,6 @@ int main(void)
     printf("%-60s %s\n", "  encoder crtc_id (unbound)", e.crtc_id ? "set" : "0");
     legacy_checks(fd);
     dumb_checks(fd);
+    lease_checks(fd); /* closes the card */
     return 0;
 }

@@ -401,6 +401,32 @@ static const uint32_t *object_props(uint32_t obj, uint32_t *type, uint32_t *coun
     return NULL;
 }
 
+/* ---- leases ---- */
+
+/* drm_is_current_master: the master, or a lessee while its lessor is. */
+static int is_master(const struct fake_fd *f)
+{
+    return f == g_master || (f->lessee && f->lessor && f->lessor == g_master);
+}
+
+/* The objects a lease may hold (drm_mode_object_lease_required). */
+static int lease_object(uint32_t id)
+{
+    return id == ID_CRTC || id == ID_CONNECTOR || id == ID_PLANE || (id == ID_CURSOR && g_has_cursor);
+}
+
+/* drm_lease_held: a lessee sees only the CRTC, connector and planes of its
+ * lease; every other file sees them all. */
+static int held(const struct fake_fd *f, uint32_t id)
+{
+    if (!f->lessee || !lease_object(id))
+        return 1;
+    for (int i = 0; i < f->nlease; i++)
+        if (f->lease[i] == id)
+            return 1;
+    return 0;
+}
+
 /* ---- mode objects ---- */
 
 static int get_resources(const struct fake_fd *f, struct drm_mode_card_res *r)
@@ -417,9 +443,9 @@ static int get_resources(const struct fake_fd *f, struct drm_mode_card_res *r)
     r->count_fbs = n;
     r->min_width = r->min_height = 1;
     r->max_width = r->max_height = 16384;
-    if (put_ids(r->crtc_id_ptr, &r->count_crtcs, crtcs, 1) ||
+    if (put_ids(r->crtc_id_ptr, &r->count_crtcs, crtcs, held(f, ID_CRTC) ? 1u : 0u) ||
         put_ids(r->encoder_id_ptr, &r->count_encoders, encs, 1) ||
-        put_ids(r->connector_id_ptr, &r->count_connectors, conns, 1))
+        put_ids(r->connector_id_ptr, &r->count_connectors, conns, held(f, ID_CONNECTOR) ? 1u : 0u))
         return -EFAULT;
     return 0;
 }
@@ -447,7 +473,7 @@ static int put_props(const struct fake_fd *f, uint32_t obj, const uint32_t *prop
 
 static int get_connector(struct fake_fd *f, struct drm_mode_get_connector *c)
 {
-    if (c->connector_id != ID_CONNECTOR)
+    if (c->connector_id != ID_CONNECTOR || !held(f, ID_CONNECTOR))
         return -ENOENT;
     static const uint32_t enc = ID_ENCODER;
     /* Encoders and modes: all of them if they fit, else none. */
@@ -468,20 +494,20 @@ static int get_connector(struct fake_fd *f, struct drm_mode_get_connector *c)
                      c->prop_values_ptr, &c->count_props);
 }
 
-static int get_encoder(struct drm_mode_get_encoder *e)
+static int get_encoder(const struct fake_fd *f, struct drm_mode_get_encoder *e)
 {
     if (e->encoder_id != ID_ENCODER)
         return -ENOENT;
     e->encoder_type = DRM_MODE_ENCODER_DSI;
-    e->crtc_id = g_state.conn_crtc;
-    e->possible_crtcs = 1;
+    e->crtc_id = held(f, ID_CRTC) ? g_state.conn_crtc : 0; /* a lessee's view (drm_lease_filter_crtcs) */
+    e->possible_crtcs = held(f, ID_CRTC);
     e->possible_clones = 0;
     return 0;
 }
 
-static int get_crtc(struct drm_mode_crtc *c)
+static int get_crtc(const struct fake_fd *f, struct drm_mode_crtc *c)
 {
-    if (c->crtc_id != ID_CRTC)
+    if (c->crtc_id != ID_CRTC || !held(f, ID_CRTC))
         return -ENOENT;
     c->fb_id = g_state.primary.fb;
     c->x = g_state.primary.src_x >> 16;
@@ -499,9 +525,13 @@ static int get_crtc(struct drm_mode_crtc *c)
 
 static int get_plane_resources(const struct fake_fd *f, struct drm_mode_get_plane_res *r)
 {
-    static const uint32_t planes[] = {ID_PLANE, ID_CURSOR};
     /* The primary and cursor planes: listed only for universal-planes clients. */
-    return put_ids(r->plane_id_ptr, &r->count_planes, planes, f->universal_planes ? 1u + (g_has_cursor != 0) : 0u);
+    uint32_t planes[2], n = 0;
+    if (f->universal_planes && held(f, ID_PLANE))
+        planes[n++] = ID_PLANE;
+    if (f->universal_planes && g_has_cursor && held(f, ID_CURSOR))
+        planes[n++] = ID_CURSOR;
+    return put_ids(r->plane_id_ptr, &r->count_planes, planes, n);
 }
 
 /* The plane's formats: what gbm allocates (RGBA and BGRA Android buffers),
@@ -518,15 +548,15 @@ static int plane_has_format(uint32_t format)
     return 0;
 }
 
-static int get_plane(struct drm_mode_get_plane *p)
+static int get_plane(const struct fake_fd *f, struct drm_mode_get_plane *p)
 {
-    if (p->plane_id != ID_PLANE && (p->plane_id != ID_CURSOR || !g_has_cursor))
+    if ((p->plane_id != ID_PLANE && (p->plane_id != ID_CURSOR || !g_has_cursor)) || !held(f, p->plane_id))
         return -ENOENT;
     const struct plane_state *ps = p->plane_id == ID_CURSOR ? &g_state.cursor : &g_state.primary;
     const uint32_t n = sizeof k_plane_formats / sizeof k_plane_formats[0];
-    p->crtc_id = ps->crtc;
+    p->crtc_id = ps->crtc && held(f, ps->crtc) ? ps->crtc : 0;
     p->fb_id = ps->fb;
-    p->possible_crtcs = 1;
+    p->possible_crtcs = held(f, ID_CRTC);
     p->gamma_size = 0;
     if (p->count_format_types >= n && copy_to_user(p->format_type_ptr, k_plane_formats, sizeof k_plane_formats))
         return -EFAULT;
@@ -540,6 +570,8 @@ static int obj_get_properties(const struct fake_fd *f, struct drm_mode_obj_get_p
 {
     uint32_t type, n;
     const uint32_t *props = object_props(o->obj_id, &type, &n);
+    if (!held(f, o->obj_id))
+        return -ENOENT;
     if (o->obj_id == ID_ENCODER && (!o->obj_type || o->obj_type == DRM_MODE_OBJECT_ENCODER))
         return -EINVAL; /* an object without properties */
     if (!props || (o->obj_type && o->obj_type != type))
@@ -1267,7 +1299,7 @@ static int commit(struct fake_fd *f, struct drm_mode_atomic *a)
         if (list_u32(l, l->objs, a->objs_ptr, i, &obj))
             return -EFAULT;
         const uint32_t *obj_props = object_props(obj, &type, &nprops);
-        if (!obj_props)
+        if (!obj_props || !held(f, obj))
             REFUSE(-ENOENT, "object %u has no properties", obj);
         if (list_u32(l, l->counts, a->count_props_ptr, i, &count))
             return -EFAULT;
@@ -1285,7 +1317,10 @@ static int commit(struct fake_fd *f, struct drm_mode_atomic *a)
                 v = l->values[k];
             else if (copy_from_user(&v, a->prop_values_ptr + k * sizeof v, sizeof v))
                 return -EFAULT;
-            int ret = prop_value_ok(prop, v) ? set_prop(&s, obj, prop, v, &touched) : -EINVAL;
+            int ret = !prop_value_ok(prop, v) ? -EINVAL
+                      : (prop == P_CONN_CRTC_ID || prop == P_PLANE_CRTC_ID) && v && !held(f, (uint32_t)v)
+                          ? -EACCES /* a CRTC this lessee doesn't hold */
+                          : set_prop(&s, obj, prop, v, &touched);
             if (ret)
                 REFUSE(ret, "object %u property %u = %llu", obj, prop, (unsigned long long)v);
         }
@@ -1509,7 +1544,7 @@ static uint32_t legacy_mode_blob(const struct drm_mode_modeinfo *m)
 
 static int set_crtc(struct fake_fd *f, struct drm_mode_crtc *c)
 {
-    if (c->crtc_id != ID_CRTC)
+    if (c->crtc_id != ID_CRTC || !held(f, ID_CRTC))
         return -ENOENT;
     if ((c->x & 0xffff0000) || (c->y & 0xffff0000))
         return -ERANGE;
@@ -1539,7 +1574,7 @@ static int set_crtc(struct fake_fd *f, struct drm_mode_crtc *c)
         uint32_t id;
         if (copy_from_user(&id, c->set_connectors_ptr + i * sizeof id, sizeof id))
             return -EFAULT;
-        if (id != ID_CONNECTOR)
+        if (id != ID_CONNECTOR || !held(f, id))
             return -ENOENT;
     }
     struct plane_state *p = &s.primary;
@@ -1570,7 +1605,7 @@ static int page_flip(struct fake_fd *f, struct drm_mode_crtc_page_flip_target *p
         return -EINVAL; /* one kind of target only */
     if (p->flags & DRM_MODE_PAGE_FLIP_ASYNC)
         return -EINVAL; /* DRM_CAP_ASYNC_PAGE_FLIP is 0 */
-    if (p->crtc_id != ID_CRTC)
+    if (p->crtc_id != ID_CRTC || !held(f, ID_CRTC))
         return -ENOENT;
     if (p->flags & DRM_MODE_PAGE_FLIP_TARGET)
         return -EINVAL; /* DRM_CAP_PAGE_FLIP_TARGET is 0 */
@@ -1597,7 +1632,7 @@ static int page_flip(struct fake_fd *f, struct drm_mode_crtc_page_flip_target *p
 
 static int set_plane(struct fake_fd *f, struct drm_mode_set_plane *c)
 {
-    if (c->plane_id != ID_PLANE && (c->plane_id != ID_CURSOR || !g_has_cursor))
+    if ((c->plane_id != ID_PLANE && (c->plane_id != ID_CURSOR || !g_has_cursor)) || !held(f, c->plane_id))
         return -ENOENT;
     int cursor = c->plane_id == ID_CURSOR;
     struct kms_state s = g_state;
@@ -1605,7 +1640,7 @@ static int set_plane(struct fake_fd *f, struct drm_mode_set_plane *c)
     struct plane_state *p = cursor ? &s.cursor : &s.primary;
     const struct fb *fb = NULL;
     if (c->fb_id) {
-        if (!(fb = fb_find(c->fb_id)) || c->crtc_id != ID_CRTC)
+        if (!(fb = fb_find(c->fb_id)) || c->crtc_id != ID_CRTC || !held(f, ID_CRTC))
             return -ENOENT;
     }
     if (!fb) { /* the plane off */
@@ -1630,7 +1665,7 @@ static int legacy_cursor(struct fake_fd *f, const struct drm_mode_cursor2 *c)
 {
     if (!c->flags || (c->flags & ~(uint32_t)DRM_MODE_CURSOR_FLAGS))
         return -EINVAL;
-    if (c->crtc_id != ID_CRTC)
+    if (c->crtc_id != ID_CRTC || !held(f, ID_CRTC))
         return -ENOENT;
     if (!g_has_cursor)
         return -ENXIO; /* a CRTC without a cursor plane or cursor functions */
@@ -1674,7 +1709,7 @@ static int set_property(struct fake_fd *f, uint32_t obj, uint32_t obj_type, uint
     const uint32_t *props = object_props(obj, &type, &n);
     if (obj == ID_ENCODER && (!obj_type || obj_type == DRM_MODE_OBJECT_ENCODER))
         return -EINVAL; /* an object without properties */
-    if (!props || (obj_type && obj_type != type))
+    if (!props || !held(f, obj) || (obj_type && obj_type != type))
         return -ENOENT;
     while (m < n && props[m] != prop)
         m++;
@@ -1728,7 +1763,7 @@ static int add_fb(struct fake_fd *f, struct drm_mode_fb_cmd *c)
 static int fb_handle(struct fake_fd *f, const struct fb *fb, uint32_t *handle)
 {
     *handle = 0;
-    if (g_master != f && card_caller_uid() != 0)
+    if (!is_master(f) && card_caller_uid() != 0)
         return 0;
     uint32_t h = 1;
     for (int i = 0; i < f->nhandles; i++)
@@ -1870,9 +1905,9 @@ static int wait_vblank(struct fake_fd *f, union drm_wait_vblank *v)
     return (int32_t)(seq - req) >= 0 ? 0 : ret;
 }
 
-static int get_sequence(struct drm_crtc_get_sequence *g)
+static int get_sequence(const struct fake_fd *f, struct drm_crtc_get_sequence *g)
 {
-    if (g->crtc_id != ID_CRTC)
+    if (g->crtc_id != ID_CRTC || !held(f, ID_CRTC))
         return -ENOENT;
     if (!vblank_on())
         return -EINVAL;
@@ -1887,7 +1922,7 @@ static int get_sequence(struct drm_crtc_get_sequence *g)
 
 static int queue_sequence(struct fake_fd *f, struct drm_crtc_queue_sequence *q)
 {
-    if (q->crtc_id != ID_CRTC)
+    if (q->crtc_id != ID_CRTC || !held(f, ID_CRTC))
         return -ENOENT;
     if (q->flags & ~(uint32_t)(DRM_CRTC_SEQUENCE_RELATIVE | DRM_CRTC_SEQUENCE_NEXT_ON_MISS))
         return -EINVAL;
@@ -1910,16 +1945,16 @@ static int queue_sequence(struct fake_fd *f, struct drm_crtc_queue_sequence *q)
 }
 
 /* A CRTC without a gamma table: its size is 0, and there is nothing to set. */
-static int get_gamma(const struct drm_mode_crtc_lut *l)
+static int get_gamma(const struct fake_fd *f, const struct drm_mode_crtc_lut *l)
 {
-    if (l->crtc_id != ID_CRTC)
+    if (l->crtc_id != ID_CRTC || !held(f, ID_CRTC))
         return -ENOENT;
     return l->gamma_size ? -EINVAL : 0;
 }
 
-static int set_gamma(const struct drm_mode_crtc_lut *l)
+static int set_gamma(const struct fake_fd *f, const struct drm_mode_crtc_lut *l)
 {
-    return l->crtc_id != ID_CRTC ? -ENOENT : -ENOSYS;
+    return l->crtc_id != ID_CRTC || !held(f, ID_CRTC) ? -ENOENT : -ENOSYS;
 }
 
 /* ---- misc ---- */
@@ -2024,6 +2059,9 @@ void kms_file_close(struct fake_fd *f)
     }
     if (g_master == f)
         g_master = NULL; /* nobody inherits it; the next opener takes it */
+    for (struct fake_fd *l = g_files; l; l = l->kms_next) /* its leases end with it */
+        if (l->lessor == f)
+            l->lessor = NULL, l->nlease = 0;
     link_cancel_flip_locked(f->event_wfd);
     for (struct fb *fb = g_fbs; fb; fb = fb->next) { /* drm_fb_release */
         if (fb->owner == f) {
@@ -2053,10 +2091,12 @@ static int master_perm(const struct fake_fd *f)
 static int set_master(struct fake_fd *f)
 {
     int ret = master_perm(f);
-    if (ret || g_master == f)
+    if (ret || is_master(f))
         return ret;
     if (g_master)
         return -EBUSY;
+    if (f->lessee)
+        return -EINVAL; /* a lessee is master only through its lessor */
     g_master = f;
     f->master = f->was_master = f->authenticated = 1; /* drm_new_set_master */
     return 0;
@@ -2067,7 +2107,7 @@ static int drop_master(struct fake_fd *f)
     int ret = master_perm(f);
     if (ret)
         return ret;
-    if (g_master != f)
+    if (!is_master(f) || f->lessee)
         return -EINVAL;
     g_master = NULL;
     f->master = 0;
@@ -2140,10 +2180,10 @@ static int op_get_unique(struct fake_fd *f, void *d)
 }
 static int op_get_resources(struct fake_fd *f, void *d) { return get_resources(f, d); }
 static int op_get_connector(struct fake_fd *f, void *d) { return get_connector(f, d); }
-static int op_get_encoder(struct fake_fd *f, void *d) { (void)f; return get_encoder(d); }
-static int op_get_crtc(struct fake_fd *f, void *d) { (void)f; return get_crtc(d); }
+static int op_get_encoder(struct fake_fd *f, void *d) { return get_encoder(f, d); }
+static int op_get_crtc(struct fake_fd *f, void *d) { return get_crtc(f, d); }
 static int op_get_plane_resources(struct fake_fd *f, void *d) { return get_plane_resources(f, d); }
-static int op_get_plane(struct fake_fd *f, void *d) { (void)f; return get_plane(d); }
+static int op_get_plane(struct fake_fd *f, void *d) { return get_plane(f, d); }
 static int op_obj_get_properties(struct fake_fd *f, void *d) { return obj_get_properties(f, d); }
 static int op_get_property(struct fake_fd *f, void *d) { (void)f; return get_property(d); }
 static int op_get_blob(struct fake_fd *f, void *d) { (void)f; return get_blob(d); }
@@ -2181,19 +2221,201 @@ static int op_get_fb(struct fake_fd *f, void *d) { return get_fb(f, d); }
 static int op_get_fb2(struct fake_fd *f, void *d) { return get_fb2(f, d); }
 static int op_dirty_fb(struct fake_fd *f, void *d) { (void)f; return dirty_fb(d); }
 static int op_wait_vblank(struct fake_fd *f, void *d) { return wait_vblank(f, d); }
-static int op_get_sequence(struct fake_fd *f, void *d) { (void)f; return get_sequence(d); }
+static int op_get_sequence(struct fake_fd *f, void *d) { return get_sequence(f, d); }
 static int op_queue_sequence(struct fake_fd *f, void *d) { return queue_sequence(f, d); }
-static int op_get_gamma(struct fake_fd *f, void *d) { (void)f; return get_gamma(d); }
-static int op_set_gamma(struct fake_fd *f, void *d) { (void)f; return set_gamma(d); }
-static int op_list_lessees(struct fake_fd *f, void *d)
+static int op_get_gamma(struct fake_fd *f, void *d) { return get_gamma(f, d); }
+static int op_set_gamma(struct fake_fd *f, void *d) { return set_gamma(f, d); }
+/* ---- leases (drm_lease.c) ---- */
+
+/* drm_mode_object_find of the lessor (who sees everything): is `id` an object? */
+static int object_exists(uint32_t id)
 {
-    (void)f;
-    struct drm_mode_list_lessees *l = d;
-    if (l->pad)
-        return -EINVAL;
-    l->count_lessees = 0; /* nothing is leased */
+    if ((id >= ID_CONNECTOR && id <= ID_EDID_BLOB) || (id == ID_CURSOR && g_has_cursor) || (id >= 100 && id < P_END))
+        return 1;
+    for (const struct fb *fb = g_fbs; fb; fb = fb->next)
+        if (fb->id == id)
+            return 1;
+    const struct blob *b = blob_find(id);
+    return b && !b->destroyed;
+}
+
+/* A lessee's objects, kept ascending (the kernel's idr order); -ENOSPC if
+ * it is there already (idr_alloc of a taken id). */
+static int lease_add(uint32_t *ids, int *n, uint32_t id)
+{
+    int i = 0;
+    while (i < *n && ids[i] < id)
+        i++;
+    if (i < *n && ids[i] == id)
+        return -ENOSPC;
+    if (*n >= 8)
+        return -ENOMEM;
+    memmove(ids + i + 1, ids + i, (size_t)(*n - i) * sizeof *ids);
+    ids[i] = id;
+    (*n)++;
     return 0;
 }
+
+static int op_create_lease(struct fake_fd *f, void *d)
+{
+    struct drm_mode_create_lease *cl = d;
+    if (cl->flags && (cl->flags & ~(uint32_t)(O_CLOEXEC | O_NONBLOCK)))
+        return -EINVAL;
+    if (f->lessee)
+        return -EINVAL; /* no lease of a lease */
+    uint32_t lease[8];
+    int n = 0;
+    if (cl->object_count) { /* fill_object_idr */
+        if (cl->object_count > 4096)
+            return -ENOMEM;
+        uint32_t *ids = malloc(cl->object_count * sizeof *ids);
+        if (!ids)
+            return -ENOMEM;
+        int ret = copy_from_user(ids, cl->object_ids, cl->object_count * sizeof *ids);
+        int crtc = 0, conn = 0, plane = 0;
+        for (uint32_t i = 0; !ret && i < cl->object_count; i++) {
+            if (!object_exists(ids[i]))
+                ret = -ENOENT;
+            else if (!lease_object(ids[i]))
+                ret = -EINVAL; /* an encoder, a property, a framebuffer... */
+            crtc |= ids[i] == ID_CRTC;
+            conn |= ids[i] == ID_CONNECTOR;
+            plane |= ids[i] == ID_PLANE || ids[i] == ID_CURSOR;
+        }
+        /* validate_lease: a CRTC and a connector, and a plane for a file
+         * that sees planes */
+        if (!ret && (!crtc || !conn || (f->universal_planes && !plane)))
+            ret = -EINVAL;
+        for (uint32_t i = 0; !ret && i < cl->object_count; i++) {
+            ret = lease_add(lease, &n, ids[i]);
+            if (!ret && ids[i] == ID_CRTC && !f->universal_planes) { /* its planes come with it */
+                ret = lease_add(lease, &n, ID_PLANE);
+                if (!ret && g_has_cursor)
+                    ret = lease_add(lease, &n, ID_CURSOR);
+            }
+        }
+        free(ids);
+        if (ret)
+            return ret;
+    }
+    /* drm_lease_create: no object twice among the lessor's leases, and the
+     * lowest free lessee id */
+    uint32_t id = 1;
+    for (const struct fake_fd *l = g_files; l; l = l->kms_next) {
+        if (l->lessor != f)
+            continue;
+        for (int i = 0; i < l->nlease; i++)
+            for (int k = 0; k < n; k++)
+                if (l->lease[i] == lease[k])
+                    return -EBUSY;
+    }
+    for (int taken = 1; taken;) {
+        taken = 0;
+        for (const struct fake_fd *l = g_files; l; l = l->kms_next)
+            if (l->lessor == f && l->lessee_id == id)
+                taken = 1;
+        id += taken;
+    }
+    int read_end = -1;
+    struct fake_fd *l = card_file_new(&read_end);
+    if (!l)
+        return -ENOMEM;
+    l->lessee = 1;
+    l->lessee_id = id;
+    l->lessor = f;
+    memcpy(l->lease, lease, sizeof lease);
+    l->nlease = n;
+    l->master = l->authenticated = 1; /* a master of its own (not was_master) */
+    l->kms_next = g_files;
+    g_files = l;
+    pthread_mutex_unlock(&g_lock); /* the caller takes it */
+    int fd = card_fd_install(read_end, (cl->flags & O_CLOEXEC) != 0);
+    pthread_mutex_lock(&g_lock);
+    close(read_end); /* the program's now; without it the file goes as if closed */
+    if (fd < 0)
+        return fd;
+    cl->lessee_id = id;
+    cl->fd = (uint32_t)fd;
+    return 0;
+}
+
+static int op_list_lessees(struct fake_fd *f, void *d)
+{
+    struct drm_mode_list_lessees *ll = d;
+    if (ll->pad)
+        return -EINVAL;
+    /* The lessees whose leases aren't revoked, oldest first (our list is
+     * newest first). */
+    uint32_t count = 0, total = 0;
+    for (const struct fake_fd *l = g_files; l; l = l->kms_next)
+        total += l->lessor == f && l->nlease;
+    for (uint32_t k = total; k-- > 0;) {
+        const struct fake_fd *l = g_files;
+        for (uint32_t seen = 0; l; l = l->kms_next)
+            if (l->lessor == f && l->nlease && seen++ == k)
+                break;
+        if (ll->count_lessees > count &&
+            copy_to_user(ll->lessees_ptr + count * sizeof l->lessee_id, &l->lessee_id, sizeof l->lessee_id))
+            return -EFAULT;
+        count++;
+    }
+    ll->count_lessees = count;
+    return 0;
+}
+
+static int op_get_lease(struct fake_fd *f, void *d)
+{
+    struct drm_mode_get_lease *g = d;
+    if (g->pad)
+        return -EINVAL;
+    uint32_t count = 0;
+    if (f->lessee) { /* its own objects */
+        for (int i = 0; i < f->nlease; i++, count++)
+            if (g->count_objects > count &&
+                copy_to_user(g->objects_ptr + count * sizeof f->lease[i], &f->lease[i], sizeof f->lease[i]))
+                return -EFAULT;
+    } else { /* the owner: every object of the card, in id order */
+        for (uint32_t id = 1, next; id; id = next) {
+            next = 0;
+            if (object_exists(id)) {
+                if (g->count_objects > count && copy_to_user(g->objects_ptr + count * sizeof id, &id, sizeof id))
+                    return -EFAULT;
+                count++;
+            }
+            /* the next id there is: the fixed ones, then framebuffers and blobs */
+            for (uint32_t c = id + 1; c < P_END; c++)
+                if (object_exists(c)) {
+                    next = c;
+                    break;
+                }
+            for (const struct fb *fb = g_fbs; fb; fb = fb->next)
+                if (fb->id > id && (!next || fb->id < next))
+                    next = fb->id;
+            for (const struct blob *b = g_blobs; b; b = b->next)
+                if (!b->destroyed && b->id > id && (!next || b->id < next))
+                    next = b->id;
+        }
+    }
+    g->count_objects = count;
+    return 0;
+}
+
+static int op_revoke_lease(struct fake_fd *f, void *d)
+{
+    struct drm_mode_revoke_lease *r = d;
+    /* _drm_find_lessee looks among the leases of the lessor at the top */
+    const struct fake_fd *owner = f->lessee && f->lessor ? f->lessor : f;
+    for (struct fake_fd *l = g_files; l; l = l->kms_next) {
+        if (!l->lessee || l->lessee_id != r->lessee_id || l->lessor != owner)
+            continue;
+        if (l->lessor != f)
+            return -EACCES; /* not this file's lease */
+        l->nlease = 0;
+        return 0;
+    }
+    return -ENOENT;
+}
+
 static int op_noop(struct fake_fd *f, void *d) { (void)f; (void)d; return 0; }
 /* The syncobj ioctls of a driver without DRIVER_SYNCOBJ. */
 static int op_no_syncobj(struct fake_fd *f, void *d) { (void)f; (void)d; return -EOPNOTSUPP; }
@@ -2338,10 +2560,10 @@ static const struct ioctl_def k_ioctls[DRM_CORE_IOCTL_COUNT] = {
     DEF(DRM_IOCTL_SYNCOBJ_QUERY, op_no_syncobj, RENDER),
     DEF(DRM_IOCTL_CRTC_GET_SEQUENCE, op_get_sequence, 0),
     DEF(DRM_IOCTL_CRTC_QUEUE_SEQUENCE, op_queue_sequence, 0),
-    DEF(DRM_IOCTL_MODE_CREATE_LEASE, NULL, MASTER),
+    DEF(DRM_IOCTL_MODE_CREATE_LEASE, op_create_lease, MASTER),
     DEF(DRM_IOCTL_MODE_LIST_LESSEES, op_list_lessees, MASTER),
-    DEF(DRM_IOCTL_MODE_GET_LEASE, NULL, MASTER),
-    DEF(DRM_IOCTL_MODE_REVOKE_LEASE, NULL, MASTER),
+    DEF(DRM_IOCTL_MODE_GET_LEASE, op_get_lease, MASTER),
+    DEF(DRM_IOCTL_MODE_REVOKE_LEASE, op_revoke_lease, MASTER),
 };
 
 /* drm_ioctl_permit, in its order. */
@@ -2351,7 +2573,7 @@ static int permit(const struct fake_fd *f, int flags)
         return -EACCES;
     if ((flags & AUTH) && !f->render && !f->authenticated)
         return -EACCES;
-    if ((flags & MASTER) && g_master != f)
+    if ((flags & MASTER) && !is_master(f))
         return -EACCES;
     if (!(flags & RENDER) && f->render)
         return -EACCES;

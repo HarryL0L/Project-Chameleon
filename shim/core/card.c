@@ -185,13 +185,13 @@ static void reap_closed(void)
     pthread_mutex_unlock(&g_reap_lock);
 }
 
-static int64_t file_open(struct caller *c, int render, int *read_end)
+/* A file's pipe and record, in the list; kms.c doesn't know it yet. */
+static struct fake_fd *file_make(pid_t pid, int render, int *read_end)
 {
-    kms_init_once(); /* the first open waits for the app, as the card's driver probing a panel */
     int p[2];
     struct stat st;
     if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0)
-        return -errno;
+        return NULL;
     if (fcntl(p[0], F_SETPIPE_SZ, CHAM_CARD_PIPE_SIZE) != CHAM_CARD_PIPE_SIZE)
         cham_log("card: cannot make the event pipe one page: passed copies won't be recognised");
     struct fake_fd *f = calloc(1, sizeof *f);
@@ -199,15 +199,14 @@ static int64_t file_open(struct caller *c, int render, int *read_end)
         free(f);
         close(p[0]);
         close(p[1]);
-        return -ENOMEM;
+        return NULL;
     }
     f->dev = st.st_dev;
     f->ino = st.st_ino;
     f->event_wfd = p[1];
-    f->pid = c->pid;
+    f->pid = pid;
     f->render = render;
     f->refs = 1;
-    kms_file_open(f);
     pthread_mutex_lock(&g_card_lock);
     f->id = ++g_next_file_id;
     f->next = g_card_files;
@@ -215,6 +214,23 @@ static int64_t file_open(struct caller *c, int render, int *read_end)
     pthread_mutex_unlock(&g_card_lock);
     if (write(g_wake[1], "", 1) < 0 && errno != EAGAIN)
         cham_log("card: cannot wake the server thread: %s", strerror(errno));
+    *read_end = p[0];
+    return f;
+}
+
+struct fake_fd *card_file_new(int *read_end)
+{
+    struct caller *c = current();
+    return file_make(c ? c->pid : 0, 0, read_end);
+}
+
+static int64_t file_open(struct caller *c, int render, int *read_end)
+{
+    kms_init_once(); /* the first open waits for the app, as the card's driver probing a panel */
+    struct fake_fd *f = file_make(c->pid, render, read_end);
+    if (!f)
+        return -ENOMEM;
+    kms_file_open(f);
 
     char comm[32] = "?", path[64];
     snprintf(path, sizeof path, "/proc/%d/comm", (int)c->pid);
@@ -226,7 +242,6 @@ static int64_t file_open(struct caller *c, int render, int *read_end)
     }
     cham_log("%s (pid %d) opened the %s%s", comm, (int)c->pid, render ? "render node" : "card",
              f->master ? ", DRM master" : "");
-    *read_end = p[0];
     return CARD_FILE(f->id, render);
 }
 
