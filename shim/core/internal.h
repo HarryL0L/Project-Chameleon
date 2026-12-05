@@ -189,6 +189,13 @@ struct fake_fd {
     uint32_t magic;   /* 0 until GET_MAGIC */
     int magic_used;   /* AUTH_MAGIC took it */
     int universal_planes, atomic, writeback;
+    /* A lessee (DRM_IOCTL_MODE_CREATE_LEASE): it sees only the objects of
+     * its lease (none once revoked) and is master while its lessor is. */
+    int lessee;
+    uint32_t lessee_id;      /* in its lessor's numbering, from 1 */
+    struct fake_fd *lessor;  /* NULL once the lessor's file is closed */
+    uint32_t lease[8];       /* object ids, ascending */
+    int nlease;
     struct gem_handle *handles; /* under g_lock */
     int nhandles;
     struct fake_fd *next;     /* card.c's list */
@@ -266,6 +273,10 @@ int card_copy_to(uint64_t to, const void *from, size_t n);
 int card_fd_get(int n);
 /* fd_install: `fd` (still ours) as a new fd of the caller; its number, or -errno. */
 int card_fd_install(int fd, int cloexec);
+/* A new file of the card for the caller (a lease's), not yet known to
+ * kms.c (the caller adds it): *read_end is the program's end of it, to hand
+ * over with card_fd_install and then close. NULL if none could be made. */
+struct fake_fd *card_file_new(int *read_end);
 /* The session's buffer whose dmabuf `fd` is (any process's gbm buffer, an
  * app's registered one), with a reference for the caller, or NULL. */
 struct cham_bo *card_session_buffer(int fd);
