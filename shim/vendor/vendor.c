@@ -22,7 +22,8 @@
  *    (off-screen rendering on the GPU).
  *  - EGL_PLATFORM_WAYLAND_KHR: when the app's compositor runs on Chameleon
  *    (wayland.c): windows render on the GPU and reach the compositor as
- *    AHardwareBuffers, without copies.
+ *    AHardwareBuffers, without copies. EGL_DEFAULT_DISPLAY there is the
+ *    default Wayland display, which the vendor connects to itself.
  * X11 windows are not handled.
  *
  * Only __egl_Main is exported (see vendor.map).

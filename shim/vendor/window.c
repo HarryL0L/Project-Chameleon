@@ -169,6 +169,7 @@ static struct {
     int (*dispatch_queue)(struct wl_display *, struct wl_event_queue *);
     int (*flush)(struct wl_display *);
     int (*get_error)(struct wl_display *);
+    struct wl_display *(*display_connect)(const char *);
     const struct wl_interface *registry_iface, *buffer_iface, *callback_iface;
 } wl;
 
@@ -208,6 +209,7 @@ static int load_wayland(void)
     W(dispatch_queue, "wl_display_dispatch_queue");
     W(flush, "wl_display_flush");
     W(get_error, "wl_display_get_error");
+    W(display_connect, "wl_display_connect");
     W(registry_iface, "wl_registry_interface");
     W(buffer_iface, "wl_buffer_interface");
     W(callback_iface, "wl_callback_interface");
@@ -409,6 +411,9 @@ struct display {
 
 static pthread_mutex_t g_displays_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct display *g_displays;
+/* The default display's connection, if the vendor made one (an EGLDisplay
+ * asked for with EGL_DEFAULT_DISPLAY): never the program's own. */
+static struct wl_display *_Atomic g_default;
 
 /* Buffers can be shared with the session and Android draws on readers. */
 static int base_available(void)
@@ -486,6 +491,23 @@ static struct display *display_for(struct wl_display *wd)
 int cham_window_connect(void *wl_display)
 {
     return wl_display && cham_window_available() && display_for(wl_display) ? 0 : -1;
+}
+
+/* EGL_DEFAULT_DISPLAY on the Wayland platform: the driver connects to the
+ * default display itself (EGL_KHR_platform_wayland), as wgpu asks before it
+ * names its own connection. Kept for the process's life, like the EGLDisplay
+ * made on it; windows find their connection from their wl_surface. */
+void *cham_window_default_display(void)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (!cham_window_available() || !wl.display_connect)
+        return NULL;
+    pthread_mutex_lock(&lock);
+    if (!g_default)
+        g_default = wl.display_connect(NULL);
+    struct wl_display *def = g_default;
+    pthread_mutex_unlock(&lock);
+    return def;
 }
 
 /* Shares an AHardwareBuffer (the reader's) with the session: a GEM handle on
@@ -613,8 +635,12 @@ struct cham_window *cham_window_create(void *wl_display, void *wl_surface, int w
     if (wl_display || wl.proxy_get_display) {
         d = display_for(wl_display ? wl_display : wl.proxy_get_display(wl_surface));
     } else {
+        /* ...seen from the program: the vendor's own default connection
+         * only if it is the one there is. */
         pthread_mutex_lock(&g_displays_lock);
         d = g_displays;
+        while (d && d->wl == g_default && d->next)
+            d = d->next;
         pthread_mutex_unlock(&g_displays_lock);
     }
     struct cham_window *s = d ? calloc(1, sizeof *s) : NULL;

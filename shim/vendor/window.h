@@ -14,6 +14,8 @@ struct cham_window;
 int cham_window_available(void);
 /* 0 if the compositor behind this wl_display takes the windows' buffers. */
 int cham_window_connect(void *wl_display);
+/* The default Wayland display (WAYLAND_DISPLAY), connected once; NULL if none. */
+void *cham_window_default_display(void);
 /* A window on a wl_surface (wl_display NULL: the surface's own connection).
  * opaque: its buffers have no alpha. NULL on failure. */
 struct cham_window *cham_window_create(void *wl_display, void *wl_surface, int width, int height, int opaque);

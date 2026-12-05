@@ -651,6 +651,11 @@ int main(void)
     EGLDisplay dpy = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display, NULL);
     CHECK(dpy != EGL_NO_DISPLAY, "Wayland EGLDisplay from the Chameleon vendor");
     CHECK(eglInitialize(dpy, NULL, NULL), "eglInitialize");
+    /* wgpu asks first with no connection named: the driver connects to the
+     * default one (WAYLAND_DISPLAY) itself. */
+    EGLDisplay def = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, EGL_DEFAULT_DISPLAY, NULL);
+    CHECK(def != EGL_NO_DISPLAY && eglInitialize(def, NULL, NULL),
+          "Wayland EGLDisplay with no connection named (the default one, as wgpu asks)");
     EGLConfig config;
     EGLint n = 0;
     const EGLint config_attribs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE};
