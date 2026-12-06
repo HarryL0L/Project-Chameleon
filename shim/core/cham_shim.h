@@ -103,6 +103,8 @@ CHAM_EXPORT struct cham_bo *cham_bo_from_fd(int fd);
 /* New fd (dup) of the buffer's dmabuf, caller owns it. */
 CHAM_EXPORT int cham_bo_export_fd(struct cham_bo *bo);
 CHAM_EXPORT int cham_format_supported(uint32_t format);
+/* Bytes a pixel of a format takes. */
+CHAM_EXPORT uint32_t cham_format_cpp(uint32_t format);
 /* CPU access for gbm_bo_map(); returns NULL if the allocation forbids it. */
 CHAM_EXPORT void *cham_bo_lock(struct cham_bo *bo);
 CHAM_EXPORT void cham_bo_unlock(struct cham_bo *bo);

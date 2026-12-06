@@ -58,8 +58,9 @@ for want in '^chameleon report: ' '^frames: [1-9][0-9]* commits' '^card requests
 done
 # The same card where the phone's allocator gives no row length for a buffer
 # only the GPU touches (as Samsung's does): framebuffers must still be made.
+# And where it has no deep formats: gbm then has none.
 (
-    export FAKE_AHB_NO_STRIDE=1
+    export FAKE_AHB_NO_STRIDE=1 FAKE_AHB_NO_DEEP=1
     start_kernel "$OUT/runtime-kms2" "$OUT/presenter2" 5
     CHAMELEON_DRM_PATH="$OUT/card13" CHAMELEON_SOCKET="$OUT/presenter2" XDG_RUNTIME_DIR="$OUT/runtime-kms2" \
         LD_LIBRARY_PATH="$OUT/names" LD_PRELOAD="$OUT/libchameleon.so" "$OUT/kms_test"
