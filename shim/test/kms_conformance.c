@@ -838,7 +838,10 @@ static void lease_checks(int fd)
     lease(l, "  a lease by the lessee", cc, 3, 0);
     struct drm_auth a = {0};
     result("  lessee GET_MAGIC", ioctl(l, DRM_IOCTL_GET_MAGIC, &a));
-    result("  lessee SET_MASTER (it is master)", ioctl(l, DRM_IOCTL_SET_MASTER, 0));
+    /* No SET_MASTER on the lessee: a lease file was never made master by
+     * SET_MASTER, so the kernel answers EACCES without CAP_SYS_ADMIN and 0
+     * with it (drm_master_check_perm): the answer depends on who runs the
+     * test, not on the card. */
     result("  lessor GETPLANE cursor still", cursor ? ioctl(fd, DRM_IOCTL_MODE_GETPLANE,
                                                               &(struct drm_mode_get_plane){.plane_id = cursor}) : 0);
 
