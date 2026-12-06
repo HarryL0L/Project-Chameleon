@@ -257,11 +257,12 @@ static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static void kms_init(void)
 {
     uint32_t w = 0, h = 0, mhz = 0, win_w = 0, win_h = 0;
+    uint64_t win_dpi = 0;
     link_start();
     const char *wait = getenv("CHAMELEON_WAIT");
     int timeout_ms = (wait ? atoi(wait) : 30) * 1000;
     cham_log("waiting up to %d s for the Chameleon app to report its screen", timeout_ms / 1000);
-    if (link_wait_config(&w, &h, &mhz, &win_w, &win_h, timeout_ms)) {
+    if (link_wait_config(&w, &h, &mhz, &win_w, &win_h, &win_dpi, timeout_ms)) {
         cham_log("screen %ux%u @ %.2f Hz (window %ux%u)", w, h, mhz / 1000.0, win_w, win_h);
     } else {
         const char *mode = getenv("CHAMELEON_MODE");
@@ -280,15 +281,28 @@ static void kms_init(void)
     if (win_w && win_h)
         w = win_w, h = win_h;
 
-    /* Physical size decides KWin's default scale; phones are ~400 dpi. */
+    /* The screen's physical size, as a panel's EDID gives it (compositors
+     * pick their default scale from it): the display's own pixels per inch
+     * as Android reports them, CHAMELEON_DPI if set, else 400 (a phone's). */
     const char *dpi_env = getenv("CHAMELEON_DPI");
-    double dpi = dpi_env ? atof(dpi_env) : 400.0;
-    if (dpi < 50)
-        dpi = 400.0;
+    double dpi_x = dpi_env ? atof(dpi_env) : 0, dpi_y = dpi_x;
+    const char *from = "CHAMELEON_DPI";
+    if (dpi_x < 50) {
+        dpi_x = (uint32_t)win_dpi / 1000.0;
+        dpi_y = (uint32_t)(win_dpi >> 32) / 1000.0;
+        from = "from Android";
+        if (dpi_x < 100 || dpi_x > 1000 || dpi_y < 100 || dpi_y > 1000) {
+            if (win_dpi)
+                cham_log("the app reports %.1f x %.1f dpi, which no screen has; 400 is assumed", dpi_x, dpi_y);
+            dpi_x = dpi_y = 400;
+            from = "assumed";
+        }
+    }
     g_screen_width = w;
     g_screen_height = h;
-    g_mm_width = (uint32_t)(w * 25.4 / dpi + 0.5);
-    g_mm_height = (uint32_t)(h * 25.4 / dpi + 0.5);
+    g_mm_width = (uint32_t)(w * 25.4 / dpi_x + 0.5);
+    g_mm_height = (uint32_t)(h * 25.4 / dpi_y + 0.5);
+    cham_log("the screen is %ux%u mm (%.0f x %.0f dpi, %s)", g_mm_width, g_mm_height, dpi_x, dpi_y, from);
     make_edid(g_mm_width, g_mm_height);
 }
 

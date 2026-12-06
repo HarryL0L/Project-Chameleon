@@ -62,9 +62,9 @@ struct cham_bo *bo_dumb_for_fd(int fd);
 /* ---- link.c: connection to the presenter app ---- */
 void link_start(void);
 /* Blocks until the presenter reported a surface size, or the timeout; the
- * window's size is 0x0 from an app that doesn't report it. */
+ * window's size is 0x0, and its dpi 0, from an app that doesn't report them. */
 int link_wait_config(uint32_t *width, uint32_t *height, uint32_t *refresh_mhz, uint32_t *win_width,
-                     uint32_t *win_height, int timeout_ms);
+                     uint32_t *win_height, uint64_t *win_dpi, int timeout_ms);
 /* Shows `bo` (acquire fence borrowed, may be -1); NULL leaves the frame on
  * screen as it is (only the cursor changed). Returns 1 if the presenter will
  * answer with FRAME_DONE for `frame`, 0 if nothing is on screen. */

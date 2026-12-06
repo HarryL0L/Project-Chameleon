@@ -16,6 +16,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/sync_file.h>
 #include <poll.h>
 #include <stdlib.h>
@@ -42,6 +43,7 @@ static uint64_t g_surface_gone_ns;  /* when the app's surface went away (0: it h
 static int g_returned;              /* it is back: the next PING's answer from the compositor is logged */
 static uint32_t g_first_w, g_first_h, g_first_mhz, g_first_flags; /* ...and what it said */
 static uint32_t g_win_w, g_win_h, g_first_win_w, g_first_win_h; /* the app's whole window (CHAM_WINDOW) */
+static uint64_t g_win_dpi, g_first_win_dpi; /* its display's pixels per inch (CHAM_WINDOW's b) */
 static pthread_cond_t g_cond;
 static int g_replaced;              /* another producer took the app over */
 static uint64_t g_app_version;      /* the app speaks another protocol version (CHAM_BYE_VERSION) */
@@ -840,6 +842,7 @@ static void handle_msg_locked(const struct cham_msg *m, int *fd)
             g_first_flags = m->id;
             g_first_win_w = g_win_w;
             g_first_win_h = g_win_h;
+            g_first_win_dpi = g_win_dpi;
         }
         pthread_cond_broadcast(&g_cond);
         if (g_cfg_w && g_cfg_h)
@@ -902,12 +905,30 @@ static void handle_msg_locked(const struct cham_msg *m, int *fd)
     case CHAM_WINDOW:
         g_win_w = CHAM_CONFIG_WIDTH(m);
         g_win_h = CHAM_CONFIG_HEIGHT(m);
+        g_win_dpi = m->b;
         input_post(m); /* the touchpad's positions are fractions of it (evdev.c) */
         break;
     case CHAM_PRESENTED:
         if (*fd >= 0) {
             add_present_fence_locked(*fd);
             *fd = -1;
+        }
+        break;
+    case CHAM_NOTE:
+        if (*fd >= 0) {
+            /* Written whole before it was sent: reading can't wait. */
+            char text[1024];
+            int flags = fcntl(*fd, F_GETFL);
+            if (flags >= 0)
+                fcntl(*fd, F_SETFL, flags | O_NONBLOCK);
+            ssize_t n = read(*fd, text, sizeof text - 1);
+            if (n > 0) {
+                for (ssize_t i = 0; i < n; i++)
+                    if ((unsigned char)text[i] < 0x20)
+                        text[i] = ' ';
+                text[n] = 0;
+                cham_log("the app's window: %s", text);
+            }
         }
         break;
     case CHAM_PING: {
@@ -1038,7 +1059,7 @@ void link_clipboard(uint32_t type, uint64_t a, int fd)
 
 
 int link_wait_config(uint32_t *width, uint32_t *height, uint32_t *refresh_mhz, uint32_t *win_width,
-                     uint32_t *win_height, int timeout_ms)
+                     uint32_t *win_height, uint64_t *win_dpi, int timeout_ms)
 {
     struct timespec ts;
     timespec_at(&ts, now_ns() + (uint64_t)timeout_ms * 1000000ull);
@@ -1054,6 +1075,7 @@ int link_wait_config(uint32_t *width, uint32_t *height, uint32_t *refresh_mhz, u
         *refresh_mhz = g_first_mhz ? g_first_mhz : 60000;
         *win_width = g_first_win_w;
         *win_height = g_first_win_h;
+        *win_dpi = g_first_win_dpi;
     }
     pthread_mutex_unlock(&g_lock);
     return ok;

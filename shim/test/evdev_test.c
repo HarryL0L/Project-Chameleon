@@ -198,12 +198,29 @@ int main(void)
     int c = accept(l, NULL, NULL);
     if (getenv("EVDEV_TEST_LATE_APP"))
         return late_app(c, &opener);
-    /* The app's first report, with the keyboard up: its whole window, then
-     * the surface the keyboard leaves for the desktop. */
-    struct cham_msg window = {CHAM_WINDOW, 0, 1080 | (uint64_t)2400 << 32, 0};
+    /* The app's first report, with the keyboard up: its whole window (and
+     * the display's dpi if EVDEV_TEST_DPI gives it: "X,Y" in thousandths),
+     * then the surface the keyboard leaves for the desktop. */
+    unsigned dpi_x = 0, dpi_y = 0, want_mm_w = 69, want_mm_h = 152;
+    if (getenv("EVDEV_TEST_DPI"))
+        sscanf(getenv("EVDEV_TEST_DPI"), "%u,%u", &dpi_x, &dpi_y);
+    if (getenv("EVDEV_TEST_MM"))
+        sscanf(getenv("EVDEV_TEST_MM"), "%ux%u", &want_mm_w, &want_mm_h);
+    struct cham_msg window = {CHAM_WINDOW, 0, 1080 | (uint64_t)2400 << 32, dpi_x | (uint64_t)dpi_y << 32};
     struct cham_msg surface = {CHAM_CONFIG, 0, 1080 | (uint64_t)1443 << 32, 60000};
     cham_send(c, &window, -1);
     cham_send(c, &surface, -1);
+    /* The app's note on its window, for the session's log (EVDEV_TEST_NOTE). */
+    if (getenv("EVDEV_TEST_NOTE")) {
+        int p[2];
+        CHECK(pipe(p) == 0, "a pipe for the app's note");
+        const char *text = getenv("EVDEV_TEST_NOTE");
+        CHECK(write(p[1], text, strlen(text)) == (ssize_t)strlen(text), "the note written");
+        close(p[1]);
+        struct cham_msg note = {CHAM_NOTE, 0, 0, 0};
+        cham_send(c, &note, p[0]);
+        close(p[0]);
+    }
     void *opened;
     pthread_join(opener, &opened);
     int fd = (int)(intptr_t)opened;
@@ -632,9 +649,9 @@ int main(void)
               conn->modes[0].vrefresh == 60 && (conn->modes[0].type & DRM_MODE_TYPE_PREFERRED),
           "the connector's one mode is the window: %dx%d@%d, preferred", conn && conn->count_modes ? conn->modes[0].hdisplay : 0,
           conn && conn->count_modes ? conn->modes[0].vdisplay : 0, conn && conn->count_modes ? conn->modes[0].vrefresh : 0);
-    CHECK(conn && conn->mmWidth == 69 && conn->mmHeight == 152,
-          "the screen's physical size is the whole window's: %ux%u mm (want 69x152)", conn ? conn->mmWidth : 0,
-          conn ? conn->mmHeight : 0);
+    CHECK(conn && conn->mmWidth == want_mm_w && conn->mmHeight == want_mm_h,
+          "the screen's physical size is the whole window's: %ux%u mm (want %ux%u)", conn ? conn->mmWidth : 0,
+          conn ? conn->mmHeight : 0, want_mm_w, want_mm_h);
     drmModeFreeConnector(conn);
     drmModeFreeResources(res);
     drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);

@@ -24,6 +24,7 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
@@ -90,6 +91,7 @@ std::mutex g_lock;
 ASurfaceControl *g_sc = nullptr;
 int32_t g_width = 0, g_height = 0, g_refresh_mhz = 60000;
 int32_t g_window_width = 0, g_window_height = 0;  // the whole window, also under the keyboard
+uint64_t g_window_dpi = 0;  // the display's pixels per inch across | down << 32, in thousandths
 Buffer g_buffers[kMaxBuffers];
 int64_t g_displayed = -1;   // buffer id currently latched on g_sc
 float g_frame_rate_vote = 0; // Hz; applied to g_sc on the next transaction
@@ -193,6 +195,25 @@ void send_locked(uint32_t type, uint32_t id, uint64_t a, uint64_t b, int fd = -1
     send_msg(type, id, a, b, fd);
 }
 
+// How the window lies on the display (PresenterActivity.noteWindow), for
+// the session's log: sent when it changes and to each new producer.
+std::string g_note;
+
+void send_note_locked()
+{
+    if (g_note.empty())
+        return;
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0)
+        return;
+    size_t len = std::min(g_note.size(), (size_t)1000);  // well within a pipe's buffer
+    ssize_t w = write(p[1], g_note.data(), len);
+    close(p[1]);
+    if (w == (ssize_t)len)
+        send_locked(CHAM_NOTE, 0, 0, 0, p[0]);
+    close(p[0]);
+}
+
 void send_config_locked()
 {
     uint64_t size = (uint64_t)(uint32_t)g_width | ((uint64_t)(uint32_t)g_height << 32);
@@ -203,7 +224,7 @@ void send_config_locked()
                      CHAM_CONFIG_PLANE;
     if (size && g_window_width > 0 && g_window_height > 0)
         send_locked(CHAM_WINDOW, 0,
-                    (uint64_t)(uint32_t)g_window_width | ((uint64_t)(uint32_t)g_window_height << 32), 0);
+                    (uint64_t)(uint32_t)g_window_width | ((uint64_t)(uint32_t)g_window_height << 32), g_window_dpi);
     send_locked(CHAM_CONFIG, flags, size, (uint64_t)g_refresh_mhz);
 }
 
@@ -917,6 +938,7 @@ void serve(int client, int arrivals)
         g_compositor_ms = 0;
         g_lost = 0;
         send_config_locked();
+        send_note_locked();
     }
     LOGI("producer connected");
 
@@ -1184,7 +1206,7 @@ Java_io_github_harryl0l_chameleon_PresenterActivity_nativeSurfaceCreated(JNIEnv 
 JNIEXPORT void JNICALL
 Java_io_github_harryl0l_chameleon_PresenterActivity_nativeSurfaceChanged(JNIEnv *, jclass, jint width, jint height,
                                                                           jint window_width, jint window_height,
-                                                                          jint refresh_mhz)
+                                                                          jint refresh_mhz, jint xdpi_milli, jint ydpi_milli)
 {
     std::lock_guard<std::mutex> lock(g_lock);
     if (width != g_width || height != g_height)
@@ -1194,9 +1216,24 @@ Java_io_github_harryl0l_chameleon_PresenterActivity_nativeSurfaceChanged(JNIEnv 
     g_window_width = window_width;
     g_window_height = window_height;
     g_refresh_mhz = refresh_mhz;
-    LOGI("surface %dx%d in a %dx%d window @ %d mHz", width, height, window_width, window_height, refresh_mhz);
+    g_window_dpi = (uint64_t)(uint32_t)std::max(xdpi_milli, 0) | (uint64_t)(uint32_t)std::max(ydpi_milli, 0) << 32;
+    LOGI("surface %dx%d in a %dx%d window @ %d mHz, %d x %d mdpi", width, height, window_width, window_height,
+         refresh_mhz, xdpi_milli, ydpi_milli);
     send_config_locked();
     reshow_last_locked();
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_harryl0l_chameleon_PresenterActivity_nativeWindowNote(JNIEnv *env, jclass, jstring note)
+{
+    const char *text = env->GetStringUTFChars(note, nullptr);
+    if (!text)
+        return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_note = text;
+    env->ReleaseStringUTFChars(note, text);
+    LOGI("window: %s", g_note.c_str());
+    send_note_locked();
 }
 
 JNIEXPORT void JNICALL

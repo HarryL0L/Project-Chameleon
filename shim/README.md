@@ -101,7 +101,8 @@ with the probe: `CHAMELEON_PROBE_GLVND=1 CHAMELEON_EGL_DEFAULT=1 ./ahb_probe`.
 
 Useful variables: `CHAMELEON_WAIT` (seconds to wait for the app, default 30),
 `CHAMELEON_MODE=1080x2400@120` (mode if the app isn't open), `CHAMELEON_DPI`
-(default 400; decides KWin's default scale), `CHAMELEON_RESIZE=0` (KWin's
+(the screen's pixels per inch, for its physical size and so KWin's default
+scale; without it the display's own as the app reports it, else 400), `CHAMELEON_RESIZE=0` (KWin's
 screen keeps its first size instead of following the app's window),
 `CHAMELEON_VULKAN=0` (the session without the card's Vulkan driver) or
 `CHAMELEON_VULKAN=all` (every installed Vulkan driver next to it),

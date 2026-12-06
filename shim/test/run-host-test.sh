@@ -245,6 +245,24 @@ mkdir -p "$OUT/runtime-ev2" && cp -a "$OUT/runtime-ev"/chameleon-sys* "$OUT/runt
 start_kernel "$OUT/runtime-ev2" "$OUT/presenter-evdev2"
 CHAMELEON_DRM_CARD=1 CHAMELEON_DRM_RENDER=129 CHAMELEON_DRM_PATH="$OUT/card10" CHAMELEON_SOCKET="$OUT/presenter-evdev2" \
     XDG_RUNTIME_DIR="$OUT/runtime-ev2" LD_PRELOAD="$OUT/libchameleon.so:$OUT/libchameleon_udev.so" "$OUT/evdev_test"
+# The screen's physical size from the dpi the app reports (409: 67x149 mm),
+# CHAMELEON_DPI before it (300: 91x203 mm), and 400 for a dpi no screen has.
+for case in "409000,409000 67x149" "409000,409000 91x203 300" "50000,50000 69x152"; do
+    set -- $case
+    rt=$(mktemp -d "$OUT/runtime-dpi.XXXX") && chmod 700 "$rt"
+    (CHAMELEON_DPI=${3:-} start_kernel "$rt" "$rt/presenter" 2>"$rt/kernel.log")
+    EVDEV_TEST_DPI=$1 EVDEV_TEST_MM=$2 CHAMELEON_DRM_PATH="$rt/card" CHAMELEON_SOCKET="$rt/presenter" \
+        EVDEV_TEST_NOTE="window 1080x2400 at 0,0; bars still shown: 0 0 0 48" \
+        XDG_RUNTIME_DIR="$rt" LD_PRELOAD="$OUT/libchameleon.so:$OUT/libchameleon_udev.so" "$OUT/evdev_test"
+    cat "$rt/kernel.log" >&2
+done
+# The app's note on its window reaches the session's log as one line.
+if grep -q "the app.s window: window 1080x2400 at 0,0; bars still shown: 0 0 0 48$" "$rt/kernel.log"; then
+    echo "ok: the app's note on its window is in the session's log"
+else
+    echo "FAIL: the app's note on its window is in the session's log"
+    exit 1
+fi
 # The same for a session that started before the app reported its screen.
 start_kernel "$OUT/runtime-late" "$OUT/presenter-late" 1
 EVDEV_TEST_LATE_APP=1 CHAMELEON_DRM_PATH="$OUT/card8" CHAMELEON_SOCKET="$OUT/presenter-late" \

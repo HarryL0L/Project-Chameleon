@@ -72,7 +72,9 @@ enum cham_msg_type {
     CHAM_WINDOW = 107,      /* a = width | height << 32: the app's whole window, with the part
                                the keyboard covers (CONFIG's surface is what it leaves), sent
                                before each CONFIG. The screen's physical size and the touchpad
-                               follow it; touchpad positions are fractions of it. */
+                               follow it; touchpad positions are fractions of it. b = the
+                               display's pixels per inch across | down << 32, in thousandths
+                               (0 = not known: older apps). */
     CHAM_PRESENTED = 108,   /* a = frame number; fd = Android's present fence of the transaction
                                that showed it. It signals as the display starts showing the
                                frame, so its signal time is a vsync; the producer's vblank
@@ -80,6 +82,9 @@ enum cham_msg_type {
     CHAM_PING = 109,        /* is the producer there? Sent every few seconds while the app is in
                                front; a comes back in PONG. Older producers ignore it, so the
                                presenter expects answers only once one has come. */
+    CHAM_NOTE = 110,        /* fd = pipe with a line of text (UTF-8, under 1 KiB) for the
+                               session's log: how the app's window lies on the display and
+                               which of Android's bars cover it. Older producers close it. */
 };
 
 /* Input events, presenter -> producer (chameleon-kernel serves them as evdev

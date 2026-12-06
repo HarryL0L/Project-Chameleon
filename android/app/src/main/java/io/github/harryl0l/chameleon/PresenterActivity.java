@@ -9,6 +9,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -21,6 +22,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.DisplayCutout;
@@ -73,8 +75,9 @@ public class PresenterActivity extends Activity
     private static native void nativeStart();
     private static native void nativeSurfaceCreated(Object surface);
     private static native void nativeSurfaceChanged(int width, int height, int windowWidth, int windowHeight,
-            int refreshMilliHz);
+            int refreshMilliHz, int xdpiMilli, int ydpiMilli);
     private static native void nativeSurfaceDestroyed();
+    private static native void nativeWindowNote(String note);
     private static native void nativeSetFrameRateVote(float hz);
     private static native String nativeStatus();
     private static native boolean nativeLostProducer();
@@ -378,11 +381,48 @@ public class PresenterActivity extends Activity
             mExtraKeys.setLayoutParams(lp);
         }
         mImeBottom = imeBottom;
+        noteWindow(insets);
         updateMenuInsets();
         if (imeVisible != mKeyboardShown)
             setKeyboardShown(imeVisible); // e.g. closed with the keyboard's own button
         else
             updateSurfaceArea();
+    }
+
+    /**
+     * Tells the session's log how the window lies on the display and which
+     * bars cover it, once each time that changes: a cut-off desktop shows
+     * there.
+     */
+    private void noteWindow(WindowInsets insets) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
+            return;
+        Rect now = getWindowManager().getCurrentWindowMetrics().getBounds();
+        Rect most = getWindowManager().getMaximumWindowMetrics().getBounds();
+        View root = (View) mSurface.getParent();
+        String note = "window " + now.width() + "x" + now.height() + " at " + now.left + "," + now.top
+                + " on a " + most.width() + "x" + most.height() + " display"
+                + (isInMultiWindowMode() ? " (split or freeform)" : "")
+                + ", view " + (root != null ? root.getWidth() + "x" + root.getHeight() : "?")
+                + "; bars still shown (left top right bottom): "
+                + sides(insets.getInsets(WindowInsets.Type.systemBars()))
+                + " (status " + sides(insets.getInsets(WindowInsets.Type.statusBars()))
+                + ", navigation " + sides(insets.getInsets(WindowInsets.Type.navigationBars()))
+                + ", caption " + sides(insets.getInsets(WindowInsets.Type.captionBar()))
+                + ", tappable " + sides(insets.getInsets(WindowInsets.Type.tappableElement()))
+                + "); bars when shown " + sides(insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars()))
+                + "; gesture edges " + sides(insets.getInsets(WindowInsets.Type.mandatorySystemGestures()))
+                + "; cutout " + sides(insets.getInsets(WindowInsets.Type.displayCutout()));
+        if (!note.equals(mNote)) {
+            mNote = note;
+            nativeWindowNote(note);
+        }
+    }
+
+    private String mNote = "";
+
+    private static String sides(Insets i) {
+        return i.left + " " + i.top + " " + i.right + " " + i.bottom;
     }
 
     @Override
@@ -829,8 +869,11 @@ public class PresenterActivity extends Activity
     /** The surface's size, and the whole window's: the trackpad spans it, also under the keyboard. */
     private void surfaceChanged() {
         View root = (View) mSurface.getParent();
+        // The display's own pixels per inch (its physical size), as a panel's
+        // EDID tells a Linux compositor; 0 if Android gives none.
+        DisplayMetrics metrics = getResources().getDisplayMetrics();
         nativeSurfaceChanged(mWidth, mHeight, root != null ? root.getWidth() : 0, root != null ? root.getHeight() : 0,
-                refreshMilliHz());
+                refreshMilliHz(), Math.round(metrics.xdpi * 1000f), Math.round(metrics.ydpi * 1000f));
     }
 
     @Override
