@@ -67,6 +67,9 @@ static int stub_locked(void)
     return g_stub >= 0 ? fcntl(g_stub, F_DUPFD_CLOEXEC, 0) : -1;
 }
 
+int fence_stub_locked(void) { return stub_locked(); }
+void fence_retire_locked(int fd) { retire_locked(fd); }
+
 /* One fence for both (sync_file_merge), or -1. */
 static int merge(int a, int b)
 {

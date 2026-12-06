@@ -183,6 +183,11 @@ session running.
   connector and planes to a new file (`CREATE_LEASE`), which then sees and
   drives only those, and `LIST_LESSEES`, `GET_LEASE` and `REVOKE_LEASE` work
   too. Hyprland asks for an empty one, to get a second file for drawing.
+- Sync objects work as the kernel's binary ones do (`DRM_CAP_SYNCOBJ`):
+  create, share between processes, take or give a sync file, wait, reset
+  and signal. Compositors such as Smithay-based ones then hand their render
+  fence to the card instead of waiting for the GPU each frame. Timeline
+  syncobjs are not offered.
 - **Screen size:** rotating the phone, or the keyboard shrinking the
   desktop, changes the connector's mode and sends a hotplug event, exactly
   like a monitor whose modes changed. The compositor re-reads the connector

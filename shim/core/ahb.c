@@ -421,6 +421,8 @@ static int fds_everywhere(dev_t dev, ino_t ino)
     return n;
 }
 
+int fd_holders(dev_t dev, ino_t ino) { return fds_everywhere(dev, ino); }
+
 static int dmabuf_refs(const struct cham_bo *bo)
 {
 #ifdef CHAM_HOST_TEST

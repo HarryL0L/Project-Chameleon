@@ -58,6 +58,8 @@ struct cham_bo *bo_new_dumb(uint64_t size);
  * reference; NULL if none. Such a buffer is kept while its file is open in
  * any process, also with no handle left. Takes g_lock itself. */
 struct cham_bo *bo_dumb_for_fd(int fd);
+/* How many fds of the file (dev, ino) are open in the processes that can be looked into. */
+int fd_holders(dev_t dev, ino_t ino);
 
 /* ---- link.c: connection to the presenter app ---- */
 void link_start(void);
@@ -176,6 +178,10 @@ struct gem_handle {
 };
 /* One open file of the card (struct drm_file): dups, fork and fd passing
  * share it. */
+struct syncobj_handle {
+    uint32_t handle;
+    struct syncobj *so;
+};
 struct fake_fd {
     uint32_t id;      /* card.c's name for it in requests */
     int refs;         /* card.c: the file list's, and each call in progress */
@@ -198,6 +204,8 @@ struct fake_fd {
     int nlease;
     struct gem_handle *handles; /* under g_lock */
     int nhandles;
+    struct syncobj_handle *syncobjs; /* under g_lock (syncobj.c) */
+    int nsyncobjs;
     struct fake_fd *next;     /* card.c's list */
     struct fake_fd *kms_next; /* kms.c's list, under g_lock */
 };
@@ -291,6 +299,20 @@ enum {
 /* Takes over `fence` (-1 if none came); *out gets an fd for the caller, or -1. */
 int64_t dmabuf_sync(dev_t dev, ino_t ino, int op, unsigned arg, int fence, int *out);
 int is_sync_file(int fd); /* kms.c */
+/* Under g_lock: a new fd of a fence that has signalled (-1 if none has
+ * been seen yet), and handing back one we are done with (kept as that). */
+int fence_stub_locked(void);
+void fence_retire_locked(int fd);
+
+/* ---- syncobj.c: the card's sync objects (binary ones), under g_lock ---- */
+int syncobj_create(struct fake_fd *f, void *d);
+int syncobj_destroy(struct fake_fd *f, void *d);
+int syncobj_handle_to_fd(struct fake_fd *f, void *d);
+int syncobj_fd_to_handle(struct fake_fd *f, void *d);
+int syncobj_wait(struct fake_fd *f, void *d);
+int syncobj_reset(struct fake_fd *f, void *d);
+int syncobj_signal(struct fake_fd *f, void *d);
+void syncobj_file_close_locked(struct fake_fd *f);
 
 /* ---- report.c: what the card was asked and answered, for `chameleon --report` ---- */
 void report_start(void);

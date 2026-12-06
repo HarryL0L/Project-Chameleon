@@ -264,7 +264,7 @@ static void read_present_fences_locked(void)
             g_present_fd[keep++] = g_present_fd[i];
             continue;
         }
-        close(g_present_fd[i]);
+        fence_retire_locked(g_present_fd[i]); /* kept if the first seen to signal (dmabuf.c) */
         if (r > 0)
             vsync_seen_locked(t);
     }

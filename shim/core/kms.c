@@ -1976,7 +1976,7 @@ static int get_cap(struct drm_get_cap *c)
     case DRM_CAP_ADDFB2_MODIFIERS: c->value = 0; return 0;
     case DRM_CAP_PAGE_FLIP_TARGET: c->value = 0; return 0;
     case DRM_CAP_CRTC_IN_VBLANK_EVENT: c->value = 1; return 0;
-    case DRM_CAP_SYNCOBJ: c->value = 0; return 0;
+    case DRM_CAP_SYNCOBJ: c->value = 1; return 0; /* binary ones: syncobj.c */
     case DRM_CAP_SYNCOBJ_TIMELINE: c->value = 0; return 0;
     case DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP: c->value = 0; return 0;
     }
@@ -2078,6 +2078,7 @@ void kms_file_close(struct fake_fd *f)
         gem_close(f, f->handles[0].handle);
     free(f->handles);
     f->handles = NULL;
+    syncobj_file_close_locked(f);
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -2417,7 +2418,7 @@ static int op_revoke_lease(struct fake_fd *f, void *d)
 }
 
 static int op_noop(struct fake_fd *f, void *d) { (void)f; (void)d; return 0; }
-/* The syncobj ioctls of a driver without DRIVER_SYNCOBJ. */
+/* The timeline syncobj ioctls of a driver without DRIVER_SYNCOBJ_TIMELINE. */
 static int op_no_syncobj(struct fake_fd *f, void *d) { (void)f; (void)d; return -EOPNOTSUPP; }
 static int op_invalid(struct fake_fd *f, void *d) { (void)f; (void)d; return -EINVAL; }
 static int op_create_dumb(struct fake_fd *f, void *d) { return create_dumb(f, d); }
@@ -2546,16 +2547,16 @@ static const struct ioctl_def k_ioctls[DRM_CORE_IOCTL_COUNT] = {
     DEF(DRM_IOCTL_MODE_ATOMIC, op_atomic, MASTER),
     DEF(DRM_IOCTL_MODE_CREATEPROPBLOB, op_create_blob, 0),
     DEF(DRM_IOCTL_MODE_DESTROYPROPBLOB, op_destroy_blob, 0),
-    DEF(DRM_IOCTL_SYNCOBJ_CREATE, op_no_syncobj, RENDER),
-    DEF(DRM_IOCTL_SYNCOBJ_DESTROY, op_no_syncobj, RENDER),
-    DEF(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, op_no_syncobj, RENDER),
-    DEF(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, op_no_syncobj, RENDER),
+    DEF(DRM_IOCTL_SYNCOBJ_CREATE, syncobj_create, RENDER),
+    DEF(DRM_IOCTL_SYNCOBJ_DESTROY, syncobj_destroy, RENDER),
+    DEF(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, syncobj_handle_to_fd, RENDER),
+    DEF(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, syncobj_fd_to_handle, RENDER),
     DEF(DRM_IOCTL_SYNCOBJ_TRANSFER, op_no_syncobj, RENDER),
-    DEF(DRM_IOCTL_SYNCOBJ_WAIT, op_no_syncobj, RENDER),
+    DEF(DRM_IOCTL_SYNCOBJ_WAIT, syncobj_wait, RENDER),
     DEF(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, op_no_syncobj, RENDER),
     DEF(DRM_IOCTL_SYNCOBJ_EVENTFD, op_no_syncobj, RENDER),
-    DEF(DRM_IOCTL_SYNCOBJ_RESET, op_no_syncobj, RENDER),
-    DEF(DRM_IOCTL_SYNCOBJ_SIGNAL, op_no_syncobj, RENDER),
+    DEF(DRM_IOCTL_SYNCOBJ_RESET, syncobj_reset, RENDER),
+    DEF(DRM_IOCTL_SYNCOBJ_SIGNAL, syncobj_signal, RENDER),
     DEF(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, op_no_syncobj, RENDER),
     DEF(DRM_IOCTL_SYNCOBJ_QUERY, op_no_syncobj, RENDER),
     DEF(DRM_IOCTL_CRTC_GET_SEQUENCE, op_get_sequence, 0),
