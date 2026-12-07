@@ -94,6 +94,8 @@ const char *cham_wl_vendor_string(void)
 /* The EGLDisplay for a wl_display: Android's, once we know we can serve it. */
 EGLDisplay cham_wl_get_display(void *native)
 {
+    if (!native) /* EGL_DEFAULT_DISPLAY: the default Wayland display */
+        native = cham_window_default_display();
     if (!native || !cham_wl_platform_available() || app_needs_desktop_gl() || cham_window_connect(native) != 0)
         return EGL_NO_DISPLAY;
     g_wayland_used = 1;

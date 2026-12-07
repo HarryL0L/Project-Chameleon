@@ -403,12 +403,15 @@ int main(void)
         PFNEGLQUERYDMABUFFORMATSEXTPROC query_formats =
             (PFNEGLQUERYDMABUFFORMATSEXTPROC)eglGetProcAddress("eglQueryDmaBufFormatsEXT");
         EGLint formats[16], n = 0;
-        int listed = 0;
+        int listed = 0, deep = 0;
         if (query_formats && query_formats(dpy, 16, formats, &n))
-            for (EGLint i = 0; i < n; i++)
+            for (EGLint i = 0; i < n; i++) {
+                deep += formats[i] == 0x30334241 || formats[i] == 0x48344241; /* AB30 AB4H */
                 listed += formats[i] == 0x34324258 || formats[i] == 0x34324241 || formats[i] == 0x34325258 ||
                           formats[i] == 0x34325241; /* XB24 AB24 XR24 AR24 */
+            }
         CHECK(listed == 4, "dmabuf import of XBGR/ABGR/XRGB/ARGB8888, gbm's formats (%d of 4)", listed);
+        CHECK(deep == 2 && n == 6, "and of the deep formats the allocator has, ABGR2101010 and ABGR16161616F");
         CHECK(exts && strstr(exts, "EGL_MESA_image_dma_buf_export"), "dmabuf export of textures (Firefox WebGL)");
     } else
         CHECK(exts && !strstr(exts, "dma_buf_import") && !strstr(exts, "dma_buf_export"),

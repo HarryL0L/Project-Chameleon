@@ -58,6 +58,8 @@ struct cham_bo *bo_new_dumb(uint64_t size);
  * reference; NULL if none. Such a buffer is kept while its file is open in
  * any process, also with no handle left. Takes g_lock itself. */
 struct cham_bo *bo_dumb_for_fd(int fd);
+/* How many fds of the file (dev, ino) are open in the processes that can be looked into. */
+int fd_holders(dev_t dev, ino_t ino);
 
 /* ---- link.c: connection to the presenter app ---- */
 void link_start(void);
@@ -176,6 +178,10 @@ struct gem_handle {
 };
 /* One open file of the card (struct drm_file): dups, fork and fd passing
  * share it. */
+struct syncobj_handle {
+    uint32_t handle;
+    struct syncobj *so;
+};
 struct fake_fd {
     uint32_t id;      /* card.c's name for it in requests */
     int refs;         /* card.c: the file list's, and each call in progress */
@@ -189,8 +195,17 @@ struct fake_fd {
     uint32_t magic;   /* 0 until GET_MAGIC */
     int magic_used;   /* AUTH_MAGIC took it */
     int universal_planes, atomic, writeback;
+    /* A lessee (DRM_IOCTL_MODE_CREATE_LEASE): it sees only the objects of
+     * its lease (none once revoked) and is master while its lessor is. */
+    int lessee;
+    uint32_t lessee_id;      /* in its lessor's numbering, from 1 */
+    struct fake_fd *lessor;  /* NULL once the lessor's file is closed */
+    uint32_t lease[8];       /* object ids, ascending */
+    int nlease;
     struct gem_handle *handles; /* under g_lock */
     int nhandles;
+    struct syncobj_handle *syncobjs; /* under g_lock (syncobj.c) */
+    int nsyncobjs;
     struct fake_fd *next;     /* card.c's list */
     struct fake_fd *kms_next; /* kms.c's list, under g_lock */
 };
@@ -266,6 +281,10 @@ int card_copy_to(uint64_t to, const void *from, size_t n);
 int card_fd_get(int n);
 /* fd_install: `fd` (still ours) as a new fd of the caller; its number, or -errno. */
 int card_fd_install(int fd, int cloexec);
+/* A new file of the card for the caller (a lease's), not yet known to
+ * kms.c (the caller adds it): *read_end is the program's end of it, to hand
+ * over with card_fd_install and then close. NULL if none could be made. */
+struct fake_fd *card_file_new(int *read_end);
 /* The session's buffer whose dmabuf `fd` is (any process's gbm buffer, an
  * app's registered one), with a reference for the caller, or NULL. */
 struct cham_bo *card_session_buffer(int fd);
@@ -280,6 +299,20 @@ enum {
 /* Takes over `fence` (-1 if none came); *out gets an fd for the caller, or -1. */
 int64_t dmabuf_sync(dev_t dev, ino_t ino, int op, unsigned arg, int fence, int *out);
 int is_sync_file(int fd); /* kms.c */
+/* Under g_lock: a new fd of a fence that has signalled (-1 if none has
+ * been seen yet), and handing back one we are done with (kept as that). */
+int fence_stub_locked(void);
+void fence_retire_locked(int fd);
+
+/* ---- syncobj.c: the card's sync objects (binary ones), under g_lock ---- */
+int syncobj_create(struct fake_fd *f, void *d);
+int syncobj_destroy(struct fake_fd *f, void *d);
+int syncobj_handle_to_fd(struct fake_fd *f, void *d);
+int syncobj_fd_to_handle(struct fake_fd *f, void *d);
+int syncobj_wait(struct fake_fd *f, void *d);
+int syncobj_reset(struct fake_fd *f, void *d);
+int syncobj_signal(struct fake_fd *f, void *d);
+void syncobj_file_close_locked(struct fake_fd *f);
 
 /* ---- report.c: what the card was asked and answered, for `chameleon --report` ---- */
 void report_start(void);
@@ -287,9 +320,12 @@ int report_debug(void); /* the session records a debug log (chameleon --debug-lo
 /* A card request `nr` (name NULL: not one of the card's) answered `ret` after
  * ns; waits: its caller asked to wait, the time says nothing. */
 void report_request(unsigned nr, const char *name, int waits, int ret, uint64_t ns);
-enum { REPORT_COMMIT, REPORT_TEST, REPORT_LEGACY };
-/* Why a commit (REPORT_*) was refused with err. */
-void report_refusal(int kind, int err, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+enum { REPORT_COMMIT, REPORT_TEST, REPORT_LEGACY, REPORT_FRAMEBUFFER };
+/* Why a commit or framebuffer (REPORT_*) was refused with err; 1 the first
+ * time this reason is seen. */
+int report_refusal(int kind, int err, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+/* The program name of pid, for the lines above ("?" if unknown). */
+void report_comm(pid_t pid, char *out, size_t size);
 enum { REPORT_INPUT_DROPPED, REPORT_COUNTS };
 void report_count(int what);
 void report_write(FILE *out);

@@ -8,7 +8,7 @@ the Chameleon app's screen, rendering with Android's GPU driver.
 | `chameleon-kernel` (started by `chameleon`) | the kernel | fake KMS device: one DSI connector sized to the app (with an EDID), one CRTC, a primary and a cursor plane, atomic commits → PRESENT, FRAME_DONE → page-flip event on the display's vsync; the render node `renderD128`; the input devices, the link to the app and the input thread |
 | `chameleon-init` (the session's first process) | init / `systemd --user` | adopts every program of the session whose parent exits (the bus's services, `chameleon-kernel`, a sound server) and reaps it, so none becomes an orphan of Android's init, which some phones' process cleaners kill; passes SIGTERM/SIGHUP and the exit status through |
 | `libchameleon.so` (LD_PRELOAD, every program of the session) | the device node | `/dev/dri/card0`: open, stat and DRM ioctls go to `chameleon-kernel` as the system call's arguments (`core/interpose.c`, `core/card.c`); apps' GPU buffers for the compositor's dmabuf imports (shared with `chameleon-kernel` as GEM handles on the render node, `vendor/window.c`); crash reporter where Android's driver renders |
-| `libgbm.so` (LD_LIBRARY_PATH, the session) | Mesa's libgbm | `gbm_bo` = `AHardwareBuffer`, fd = the gralloc handle's dmabuf; `gbm_bo_import` takes the dmabufs of the session's buffers |
+| `libgbm.so` (LD_LIBRARY_PATH, the session) | Mesa's libgbm | `gbm_bo` = `AHardwareBuffer`, fd = the gralloc handle's dmabuf; `gbm_bo_import` takes the dmabufs of the session's buffers. Formats: XRGB/ARGB/XBGR/ABGR8888, and ABGR2101010 and ABGR16161616F where the phone's allocator makes them for the GPU (EGL imports them; the card's planes show the 8-bit ones only) |
 | `libEGL_chameleon.so` (glvnd vendor) | Mesa's EGL vendor | EGL/GLES on `/system/lib64/libEGL.so` / `libGLESv2.so` (→ vendor driver); adds the GBM platform, dmabuf import (as `AHardwareBuffer`) and the card as an `EGLDevice` (`EGL_EXT_device_drm`, `EGL_EXT_device_drm_render_node`) in a Chameleon session, and the Mali workarounds: `#if GL_*` → `#if defined(GL_*)` in GLSL, hidden timer-query extension, no robust/priority contexts; window configs only in the window buffers' 8-bit RGBA/RGBX (a 10-bit config stays off-screen) |
 | `libvulkan_chameleon.so` (a driver for the Vulkan loader) | Mesa's Vulkan driver | Vulkan on `/system/lib64/libvulkan.so` (→ vendor driver), up to the version and with the extensions `vulkan/vk_forward.h` has the functions of; names the card's nodes (`VK_EXT_physical_device_drm`); Wayland and X11 windows (`VK_KHR_wayland_surface`, `VK_KHR_xcb_surface`, `VK_KHR_xlib_surface`, `VK_KHR_swapchain`) in a Chameleon session |
 
@@ -152,7 +152,16 @@ over, whoever reads it; see the buffers' fences below).
   describes it as for virtio-gpu, while it exists, and EGL lists it as the
   GPU's device (`EGL_EXT_device_drm` with `_render_node`; wlroots opens its
   display there). Real entries in `/dev/dri` are listed next to them and
-  stay real, except a real `card0` or `renderD128`, which ours hide. Enumerations of other
+  stay real. On a phone whose GPU has DRM nodes of its own (Exynos phones'
+  Xclipse), the card takes the next free numbers, as a second card does
+  (`card2`/`renderD130` next to the phone's `card0`, `card1`, `renderD128`
+  and `renderD129`; the launcher picks them and passes them on in
+  `CHAMELEON_DRM_CARD` and `CHAMELEON_DRM_RENDER`); the phone's nodes then
+  open as themselves for its own driver under Android's EGL and Vulkan and
+  are listed in `/dev/dri` as a second card's are, while udev lists only
+  the card, so compositors take it. A node apps may not open (many
+  phones have a locked `card0`) is no one's here: its number stays the
+  card's. Enumerations of other
   subsystems (`power_supply`, `backlight`, ...) pass through to the real
   libudev, without its monitor events. Any program in the session
   (`libinput debug-events`) sees the same devices while KWin runs.

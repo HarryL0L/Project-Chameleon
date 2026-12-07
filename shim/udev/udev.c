@@ -14,7 +14,8 @@
  *    chameleon-kernel serves (common/chameleon_evdev.h), as devices eventN
  *    with node /dev/input/eventN (evdev.c answers for those nodes), and
  *    the fake KMS card it serves, card0 with its node /dev/dri/card0 and
- *    its render node renderD128 (/dev/dri/renderD128) - all while
+ *    its render node renderD128 (/dev/dri/renderD128; or the numbers
+ *    chameleon_drm.h picks) - all while
  *    chameleon-kernel runs. Enumerations list
  *    them, followed by the real libudev's devices of every other subsystem
  *    (power_supply, backlight, ...), so a program can run with this
@@ -57,8 +58,16 @@ struct udev_list_entry;
 #define MAX_LISTED (CHAM_EVDEV_MAX_DEVICES + 2) /* the input devices and the card's two nodes */
 
 #define DRM_SYSPATH "/sys/devices/platform/chameleon/drm/"
-#define CARD_SYSPATH DRM_SYSPATH CHAM_DRM_NAME
-#define RENDER_SYSPATH DRM_SYSPATH CHAM_RENDER_NAME
+
+/* 1 for the card's primary node's syspath, 2 for its render node's, else 0
+ * (chameleon_drm.h numbers them). */
+static int card_syspath(const char *syspath)
+{
+    size_t n = strlen(DRM_SYSPATH);
+    if (!syspath || strncmp(syspath, DRM_SYSPATH, n) != 0)
+        return 0;
+    return strcmp(syspath + n, CHAM_DRM_NAME) == 0 ? 1 : strcmp(syspath + n, CHAM_RENDER_NAME) == 0 ? 2 : 0;
+}
 
 /* The card's tags, as systemd's rules give a GPU's card node (71-seat,
  * 70-uaccess); its rules tag no render node (distributions open those to
@@ -240,9 +249,9 @@ static void describe_card(struct dev *d, struct udev *udev, int render)
     d->devnum = makedev(226, render ? CHAM_RENDER_MINOR : CHAM_DRM_MINOR);
     const char *node = getenv("CHAMELEON_DRM_PATH");
     snprintf(d->devnode, sizeof d->devnode, "%s", render ? CHAM_RENDER_PATH : node && *node ? node : CHAM_DRM_PATH);
-    snprintf(d->sysname, sizeof d->sysname, "%s", render ? CHAM_RENDER_NAME : CHAM_DRM_NAME);
+    snprintf(d->sysname, sizeof d->sysname, "%.15s", render ? CHAM_RENDER_NAME : CHAM_DRM_NAME);
     d->sysnum = d->sysname + (render ? 7 : 4);
-    snprintf(d->syspath, sizeof d->syspath, "%s", render ? RENDER_SYSPATH : CARD_SYSPATH);
+    snprintf(d->syspath, sizeof d->syspath, DRM_SYSPATH "%.15s", render ? CHAM_RENDER_NAME : CHAM_DRM_NAME);
     snprintf(d->devpath, sizeof d->devpath, "%s", d->syspath + 4); /* without "/sys" */
     snprintf(d->major, sizeof d->major, "%u", major(d->devnum));
     snprintf(d->minor, sizeof d->minor, "%u", minor(d->devnum));
@@ -300,8 +309,8 @@ static const char *prop(const struct dev *d, const char *key)
 
 EXPORT struct udev_device *udev_device_new_from_syspath(struct udev *udev, const char *syspath)
 {
-    if (syspath && (strcmp(syspath, CARD_SYSPATH) == 0 || strcmp(syspath, RENDER_SYSPATH) == 0))
-        return new_card(udev, strcmp(syspath, RENDER_SYSPATH) == 0);
+    if (card_syspath(syspath))
+        return new_card(udev, card_syspath(syspath) == 2);
     int i = index_of_syspath(syspath);
     if (i >= 0)
         return new_dev(udev, i);
@@ -636,8 +645,7 @@ EXPORT int udev_enumerate_add_syspath(struct udev_enumerate *e, const char *sysp
 {
     if (!e)
         return -EINVAL;
-    if (index_of_syspath(syspath) < 0 &&
-        !(syspath && (strcmp(syspath, CARD_SYSPATH) == 0 || strcmp(syspath, RENDER_SYSPATH) == 0)))
+    if (index_of_syspath(syspath) < 0 && !card_syspath(syspath))
         return e->real ? REAL(udev_enumerate_add_syspath, syspath) : -EINVAL;
     if (e->n >= MAX_LISTED)
         return -EINVAL;

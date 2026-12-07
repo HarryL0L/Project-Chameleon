@@ -35,6 +35,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 
+#include "../../common/chameleon_drm.h"
+
 #define STAGE_SECONDS 30
 
 /* Shared with the stages' processes. */
@@ -116,12 +118,13 @@ struct cap {
 
 static void stage_card(void)
 {
-    step("opening /dev/dri/card0");
-    int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-    CHECK(card >= 0, "/dev/dri/card0 opens%s%s", card < 0 ? ": " : "", card < 0 ? strerror(errno) : "");
-    step("opening /dev/dri/renderD128");
-    int render = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
-    CHECK(render >= 0, "/dev/dri/renderD128 opens%s%s", render < 0 ? ": " : "", render < 0 ? strerror(errno) : "");
+    step("opening %s", CHAM_DRM_PATH);
+    int card = open(CHAM_DRM_PATH, O_RDWR | O_CLOEXEC);
+    CHECK(card >= 0, "%s opens%s%s", CHAM_DRM_PATH, card < 0 ? ": " : "", card < 0 ? strerror(errno) : "");
+    step("opening %s", CHAM_RENDER_PATH);
+    int render = open(CHAM_RENDER_PATH, O_RDWR | O_CLOEXEC);
+    CHECK(render >= 0, "%s opens%s%s", CHAM_RENDER_PATH, render < 0 ? ": " : "",
+          render < 0 ? strerror(errno) : "");
     static const struct {
         int n;
         const char *name;
@@ -224,7 +227,7 @@ static void stage_gl(void)
     CHECK(egl != NULL, "EGL's library loads");
     CHECK(gl != NULL, "OpenGL ES's library loads");
     step("opening the render node");
-    int render = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    int render = open(CHAM_RENDER_PATH, O_RDWR | O_CLOEXEC);
     if (!gbm || !egl || !gl || render < 0) {
         CHECK(render >= 0, "the render node opens");
         return;
@@ -714,7 +717,7 @@ static void vulkan_device(VkInstance inst, VkPhysicalDevice phys, int index, int
         }
         step("vkGetPhysicalDeviceProperties2 of %s", props.deviceName);
         vkGetPhysicalDeviceProperties2(phys, &props2);
-        ours = drm.hasRender && drm.renderMajor == 226 && drm.renderMinor == 128;
+        ours = drm.hasRender && drm.renderMajor == 226 && drm.renderMinor == CHAM_RENDER_MINOR;
         snprintf(driver, sizeof driver, ", driver %s (%s)", drv.driverName, drv.driverInfo);
     }
     say("info", "GPU %d: %s, Vulkan %u.%u.%u%s, %u extensions%s", index, props.deviceName,

@@ -45,6 +45,8 @@ int main(int argc, char **argv)
     sigemptyset(&passed);
     sigaddset(&passed, SIGTERM);
     sigaddset(&passed, SIGHUP);
+    sigaddset(&passed, SIGINT); /* and the terminal's, until init ignores them */
+    sigaddset(&passed, SIGQUIT);
     sigprocmask(SIG_BLOCK, &passed, &before);
 
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
@@ -61,7 +63,8 @@ int main(int argc, char **argv)
     struct sigaction pass = {.sa_handler = pass_on};
     sigaction(SIGTERM, &pass, NULL);
     sigaction(SIGHUP, &pass, NULL);
-    /* The terminal's ^C and ^\ reach the command by themselves; init waits for it. */
+    /* The terminal's ^C and ^\ reach the command by themselves; init waits for
+     * it. One that came while they were held is dropped here. */
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
     sigprocmask(SIG_SETMASK, &before, NULL);

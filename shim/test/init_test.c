@@ -121,8 +121,14 @@ int main(int argc, char **argv)
     CHECK(status_of(pid) == 7, "the command's exit status is init's");
 
     pid = start(init, argv[0], "term", &out);
-    char ready[8] = "";
-    CHECK(read(out, ready, 6) == 6 && !strcmp(ready, "ready\n"), "a second command runs");
+    char ready[8] = ""; /* the line may come in more than one piece */
+    for (size_t len = 0; len < 6 && !strchr(ready, '\n');) {
+        ssize_t n = read(out, ready + len, 6 - len);
+        if (n <= 0)
+            break;
+        len += (size_t)n;
+    }
+    CHECK(!strcmp(ready, "ready\n"), "a second command runs");
     kill(pid, SIGINT);
     usleep(100000);
     CHECK(waitpid(pid, NULL, WNOHANG) == 0, "the terminal's interrupt leaves init to the command");

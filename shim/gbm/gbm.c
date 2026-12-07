@@ -206,7 +206,7 @@ void *gbm_bo_map(struct gbm_bo *bo, uint32_t x, uint32_t y, uint32_t width, uint
     }
     *stride = bo->cb->stride;
     *map_data = bo;
-    return base + (size_t)y * bo->cb->stride + (size_t)x * 4;
+    return base + (size_t)y * bo->cb->stride + (size_t)x * cham_format_cpp(bo->cb->format);
 }
 
 void gbm_bo_unmap(struct gbm_bo *bo, void *map_data)
@@ -229,7 +229,7 @@ uint32_t gbm_bo_get_width(struct gbm_bo *bo) { return bo->cb->width; }
 uint32_t gbm_bo_get_height(struct gbm_bo *bo) { return bo->cb->height; }
 uint32_t gbm_bo_get_stride(struct gbm_bo *bo) { return bo->cb->stride; }
 uint32_t gbm_bo_get_format(struct gbm_bo *bo) { return bo->cb->format; }
-uint32_t gbm_bo_get_bpp(struct gbm_bo *bo) { (void)bo; return 32; }
+uint32_t gbm_bo_get_bpp(struct gbm_bo *bo) { return cham_format_cpp(bo->cb->format) * 8; }
 uint64_t gbm_bo_get_modifier(struct gbm_bo *bo) { return bo->modifier; }
 int gbm_bo_get_plane_count(struct gbm_bo *bo) { (void)bo; return 1; }
 struct gbm_device *gbm_bo_get_device(struct gbm_bo *bo) { return bo->device; }

@@ -40,6 +40,8 @@ typedef struct {
 #define AHB_FORMAT_R8G8B8A8 1
 #define AHB_FORMAT_R8G8B8X8 2
 #define HAL_FORMAT_BGRA_8888 5 /* not in the NDK enum, but gralloc takes it */
+#define AHB_FORMAT_R16G16B16A16_FLOAT 0x16
+#define AHB_FORMAT_R10G10B10A2 0x2b
 #define AHB_USAGE_CPU_READ_OFTEN 3ULL
 #define AHB_USAGE_CPU_WRITE_OFTEN (3ULL << 4)
 #define AHB_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
@@ -55,6 +57,7 @@ static struct {
     const native_handle *(*get_native_handle)(const AHardwareBuffer *);
     int (*recv_handle)(int, AHardwareBuffer **);
     int (*send_handle)(const AHardwareBuffer *, int);
+    int (*is_supported)(const ahb_desc *); /* Android 10; asked only for the deep formats */
 } ahb;
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -88,16 +91,22 @@ struct AHardwareBuffer {
     void *map;
     int refs;
 };
+static size_t host_cpp(uint32_t format) { return format == AHB_FORMAT_R16G16B16A16_FLOAT ? 8 : 4; }
+/* A phone whose allocator has no deep formats: FAKE_AHB_NO_DEEP=1. */
+static int host_supported(const ahb_desc *d)
+{
+    return d->format < AHB_FORMAT_R16G16B16A16_FLOAT || !getenv("FAKE_AHB_NO_DEEP");
+}
 static int host_allocate(const ahb_desc *d, AHardwareBuffer **out)
 {
     AHardwareBuffer *b = calloc(1, sizeof *b);
     b->desc = *d;
-    b->desc.stride = d->width;
+    b->desc.stride = getenv("FAKE_AHB_NO_STRIDE") ? 0 : d->width; /* as some phones' allocators answer */
     b->refs = 1;
     b->nh = calloc(1, sizeof(native_handle) + sizeof(int));
     b->nh->numFds = 1;
     b->nh->data[0] = memfd_create("fake-ahb", MFD_CLOEXEC);
-    if (ftruncate(b->nh->data[0], (off_t)d->width * d->height * 4) != 0)
+    if (ftruncate(b->nh->data[0], (off_t)d->width * d->height * host_cpp(d->format)) != 0)
         return -1;
     *out = b;
     return 0;
@@ -108,7 +117,7 @@ static void host_release(AHardwareBuffer *b)
     if (--b->refs > 0)
         return;
     if (b->map)
-        munmap(b->map, (size_t)b->desc.width * b->desc.height * 4);
+        munmap(b->map, (size_t)b->desc.width * b->desc.height * host_cpp(b->desc.format));
     close(b->nh->data[0]);
     free(b->nh);
     free(b);
@@ -169,7 +178,7 @@ static int host_send(const AHardwareBuffer *b, int sock)
 static int host_lock(AHardwareBuffer *b, uint64_t usage, int32_t fence, const void *rect, void **out)
 {
     (void)usage, (void)fence, (void)rect;
-    size_t size = (size_t)b->desc.width * b->desc.height * 4;
+    size_t size = (size_t)b->desc.width * b->desc.height * host_cpp(b->desc.format);
     if (!b->map && (b->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, b->nh->data[0], 0)) == MAP_FAILED)
         b->map = NULL;
     *out = b->map;
@@ -191,6 +200,7 @@ static int ahb_load(void)
     ahb.describe = host_describe;
     ahb.get_native_handle = host_handle;
     ahb.recv_handle = host_recv;
+    ahb.is_supported = host_supported;
     return 1;
 }
 #else
@@ -211,6 +221,7 @@ static int ahb_load(void)
         *(void **)&ahb.get_native_handle = dlsym(lib, "AHardwareBuffer_getNativeHandle");
         *(void **)&ahb.recv_handle = dlsym(lib, "AHardwareBuffer_recvHandleFromUnixSocket");
         *(void **)&ahb.send_handle = dlsym(lib, "AHardwareBuffer_sendHandleToUnixSocket");
+        *(void **)&ahb.is_supported = dlsym(lib, "AHardwareBuffer_isSupported");
     }
     loaded = lib && ahb.allocate && ahb.acquire && ahb.release && ahb.describe && ahb.get_native_handle;
     if (!loaded)
@@ -220,14 +231,41 @@ static int ahb_load(void)
 #endif
 
 /* Every format gbm allocates (ahb_format below); EGL imports them all, as a
- * real driver imports what its gbm allocates. */
-static const uint32_t k_formats[] = {DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XRGB8888,
-                                     DRM_FORMAT_ARGB8888};
+ * real driver imports what its gbm allocates. The first four every phone
+ * has. The two deep ones (10 bits a channel, 16-bit floats) are listed where
+ * the phone's allocator says it makes them for the GPU to draw into and
+ * sample; the card's planes don't take them, like a display engine that
+ * scans out 8 bits only. */
+static uint32_t g_formats[] = {DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XRGB8888,
+                               DRM_FORMAT_ARGB8888, 0, 0};
+static int g_format_count;
+static pthread_once_t g_formats_once = PTHREAD_ONCE_INIT;
+
+static uint32_t deep_format(uint32_t drm_format)
+{
+    return drm_format == DRM_FORMAT_ABGR2101010 ? AHB_FORMAT_R10G10B10A2
+           : drm_format == DRM_FORMAT_ABGR16161616F ? AHB_FORMAT_R16G16B16A16_FLOAT : 0;
+}
+
+static void find_formats(void)
+{
+    static const uint32_t k_deep[] = {DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F};
+    int n = 4;
+    if (ahb_load() && ahb.is_supported)
+        for (size_t i = 0; i < sizeof k_deep / sizeof k_deep[0]; i++) {
+            ahb_desc d = {.width = 64, .height = 64, .layers = 1, .format = deep_format(k_deep[i]),
+                          .usage = AHB_USAGE_GPU_SAMPLED_IMAGE | AHB_USAGE_GPU_COLOR_OUTPUT};
+            if (ahb.is_supported(&d))
+                g_formats[n++] = k_deep[i];
+        }
+    g_format_count = n;
+}
 
 const uint32_t *cham_formats(int *count)
 {
-    *count = (int)(sizeof k_formats / sizeof k_formats[0]);
-    return k_formats;
+    pthread_once(&g_formats_once, find_formats);
+    *count = g_format_count;
+    return g_formats;
 }
 
 static uint32_t ahb_format(uint32_t drm_format)
@@ -241,13 +279,24 @@ static uint32_t ahb_format(uint32_t drm_format)
     case DRM_FORMAT_XRGB8888:
         return HAL_FORMAT_BGRA_8888;
     default:
-        return 0;
+        return deep_format(drm_format);
     }
 }
 
 int cham_format_supported(uint32_t format)
 {
-    return ahb_format(format) != 0;
+    int n;
+    const uint32_t *f = cham_formats(&n);
+    for (int i = 0; i < n; i++)
+        if (f[i] == format)
+            return 1;
+    return 0;
+}
+
+/* Bytes a pixel of a format takes. */
+uint32_t cham_format_cpp(uint32_t format)
+{
+    return format == DRM_FORMAT_ABGR16161616F ? 8 : 4;
 }
 
 /* The DRM format of a buffer gbm could have allocated, from its AHB
@@ -261,6 +310,10 @@ static uint32_t drm_format(uint32_t ahb_fmt)
         return DRM_FORMAT_XBGR8888;
     case HAL_FORMAT_BGRA_8888:
         return DRM_FORMAT_ARGB8888;
+    case AHB_FORMAT_R10G10B10A2:
+        return DRM_FORMAT_ABGR2101010;
+    case AHB_FORMAT_R16G16B16A16_FLOAT:
+        return DRM_FORMAT_ABGR16161616F;
     default:
         return 0;
     }
@@ -294,7 +347,7 @@ int bo_send(const struct cham_bo *bo, int sock)
 #ifdef CHAM_HOST_TEST
     /* Also the test driver's buffers (gbm surfaces), which aren't ours. */
     ahb_desc d = {.width = bo->width, .height = bo->height, .layers = 1, .format = ahb_format(bo->format),
-                  .stride = bo->stride / 4};
+                  .stride = bo->stride / cham_format_cpp(bo->format)};
     return host_send_desc(&d, bo->dmabuf_fd, sock);
 #else
     return ahb_send(bo->ahb, sock);
@@ -421,6 +474,8 @@ static int fds_everywhere(dev_t dev, ino_t ino)
     return n;
 }
 
+int fd_holders(dev_t dev, ino_t ino) { return fds_everywhere(dev, ino); }
+
 static int dmabuf_refs(const struct cham_bo *bo)
 {
 #ifdef CHAM_HOST_TEST
@@ -514,7 +569,7 @@ struct cham_bo *ahb_import(AHardwareBuffer *b, uint32_t format)
     pthread_mutex_unlock(&g_lock);
     ahb_desc d;
     ahb.describe(b, &d);
-    struct cham_bo *bo = bo_new(b, ahb.get_native_handle(b), d.width, d.height, d.stride * 4, format);
+    struct cham_bo *bo = bo_new(b, ahb.get_native_handle(b), d.width, d.height, d.stride * cham_format_cpp(format), format);
     if (!bo) {
         ahb.release(b);
         return NULL;
@@ -577,6 +632,16 @@ static struct cham_bo *bo_new(AHardwareBuffer *buffer, const native_handle *nh, 
         return NULL;
     }
 
+    if (!stride) {
+        /* Some allocators (Samsung's) give no row length for a buffer only
+         * the GPU touches; its rows hold the width, as the kernel's checks
+         * need a framebuffer's pitch to say. */
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            cham_log("buffers: the phone's allocator gives no row length for a %ux%u buffer; "
+                     "%u bytes (the width) are reported", width, height, width * cham_format_cpp(format));
+        stride = width * cham_format_cpp(format);
+    }
     struct cham_bo *bo = calloc(1, sizeof *bo);
     bo->width = width;
     bo->height = height;
@@ -649,7 +714,7 @@ void *cham_gbm_window_get(void *surface, uint32_t *format)
 
 struct cham_bo *cham_bo_create(uint32_t width, uint32_t height, uint32_t format, uint32_t usage)
 {
-    uint32_t afmt = ahb_format(format);
+    uint32_t afmt = cham_format_supported(format) ? ahb_format(format) : 0;
     if (!afmt || !width || !height || !ahb_load()) {
         errno = EINVAL;
         return NULL;
@@ -670,7 +735,7 @@ struct cham_bo *cham_bo_create(uint32_t width, uint32_t height, uint32_t format,
     }
     ahb.describe(buffer, &desc);
 
-    struct cham_bo *bo = bo_new(buffer, ahb.get_native_handle(buffer), width, height, desc.stride * 4, format);
+    struct cham_bo *bo = bo_new(buffer, ahb.get_native_handle(buffer), width, height, desc.stride * cham_format_cpp(format), format);
     if (!bo)
         ahb.release(buffer);
     else

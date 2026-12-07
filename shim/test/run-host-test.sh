@@ -17,7 +17,7 @@ mkdir -p "$OUT"
 CFLAGS="-O1 -g -Wall -Wextra -Wno-missing-field-initializers -fPIC -DCHAM_HOST_TEST $(pkg-config --cflags libdrm)"
 LIB_SRC="shim/core/interpose.c shim/core/crash.c shim/core/ahb.c shim/core/wlsync.c"
 KERNEL_SRC="shim/core/main.c shim/core/card.c shim/core/kms.c shim/core/link.c shim/core/evdev.c shim/core/input.c \
-    shim/core/keymap.c shim/core/clipboard.c shim/core/text.c shim/core/ahb.c shim/core/wlpath.c shim/core/dmabuf.c shim/core/report.c"
+    shim/core/keymap.c shim/core/clipboard.c shim/core/text.c shim/core/ahb.c shim/core/wlpath.c shim/core/dmabuf.c shim/core/syncobj.c shim/core/report.c"
 cc $CFLAGS -shared -fvisibility=hidden -Ishim/include/libdrm -o "$OUT/libchameleon.so" $LIB_SRC -ldl -lpthread \
     -Wl,-soname,libchameleon.so
 cc $CFLAGS -Ishim/include/libdrm -o "$OUT/chameleon-kernel" $KERNEL_SRC -ldl -lpthread
@@ -44,7 +44,10 @@ CHAMELEON_DRM_PATH="$OUT/card0" CHAMELEON_SOCKET="$OUT/presenter" XDG_RUNTIME_DI
 # the refusals kms_test provoked and the card's reasons.
 for want in '^chameleon report: ' '^frames: [1-9][0-9]* commits' '^card requests: [1-9][0-9]*, [1-9][0-9]* refused' \
     '^  MODE_ATOMIC  *[1-9]' ' x MODE_ATOMIC: Invalid argument (kms_test)' ' x commit, .*: ' ' x test commit, .*: ' \
-    ' x ioctl 0x.* (not one of the card.s): Invalid argument'; do
+    ' x ioctl 0x.* (not one of the card.s): Invalid argument' \
+    ' x framebuffer, Invalid argument: kms_test: a format no plane shows$' \
+    ' x framebuffer, Invalid argument: kms_test: a row shorter than the width$' \
+    ' x framebuffer, Invalid argument: kms_test: bigger than its buffer$'; do
     if grep -q -- "$want" "$OUT/report.txt"; then
         echo "ok: the report has: $want"
     else
@@ -53,6 +56,15 @@ for want in '^chameleon report: ' '^frames: [1-9][0-9]* commits' '^card requests
         exit 1
     fi
 done
+# The same card where the phone's allocator gives no row length for a buffer
+# only the GPU touches (as Samsung's does): framebuffers must still be made.
+# And where it has no deep formats: gbm then has none.
+(
+    export FAKE_AHB_NO_STRIDE=1 FAKE_AHB_NO_DEEP=1
+    start_kernel "$OUT/runtime-kms2" "$OUT/presenter2" 5
+    CHAMELEON_DRM_PATH="$OUT/card13" CHAMELEON_SOCKET="$OUT/presenter2" XDG_RUNTIME_DIR="$OUT/runtime-kms2" \
+        LD_LIBRARY_PATH="$OUT/names" LD_PRELOAD="$OUT/libchameleon.so" "$OUT/kms_test"
+)
 if XDG_RUNTIME_DIR="$OUT/nowhere" "$OUT/chameleon-kernel" --report 2>/dev/null; then
     echo "FAIL: a report without a session"
     exit 1
@@ -82,6 +94,36 @@ log_check "its lines are whole and in order" \
 log_check "the working files are gone" '[ ! -e "$OUT/log.txt.0" ] && [ ! -e "$OUT/log.txt.1" ]'
 printf 'short\nno newline at the end' | "$OUT/chameleon-log" "$OUT/log2.txt" > /dev/null
 log_check "a short session whole" '[ "$(sed "s/^\[[^]]*\] //" "$OUT/log2.txt" | tr "\n" "|")" = "short|no newline at the end|" ]'
+# The launcher's pick of the card's node numbers, against a stand-in
+# /dev/dri: a node apps may open is the phone's (its GPU driver's) and is
+# passed over; a locked one (many phones' card0) is no one's, so its number
+# is the card's. As the launcher runs, never as root (root opens anything).
+PICK=$(mktemp -d) && chmod 755 "$PICK" # where the launcher's user can reach it
+sed -n '/^if \[ -z "\${CHAMELEON_DRM_CARD:-}" \]/,/export CHAMELEON_DRM_RENDER=/p' shim/chameleon |
+    sed "s|/dev/dri/|$PICK/dri/|g" > "$PICK/pick.sh"
+printf 'fi\necho "$CHAMELEON_DRM_CARD $CHAMELEON_DRM_RENDER"\n' >> "$PICK/pick.sh"
+pick() {
+    rm -rf "$PICK/dri" && mkdir -m 755 "$PICK/dri"
+    for node in $2; do
+        touch "$PICK/dri/${node%:*}" && chmod "${node#*:}" "$PICK/dri/${node%:*}"
+    done
+    if [ "$(id -u)" = 0 ]; then
+        got=$(env -u CHAMELEON_DRM_CARD -u CHAMELEON_DRM_RENDER setpriv --reuid=65534 --regid=65534 --clear-groups sh < "$PICK/pick.sh")
+    else
+        got=$(env -u CHAMELEON_DRM_CARD -u CHAMELEON_DRM_RENDER sh < "$PICK/pick.sh")
+    fi
+    if [ "$got" = "$3" ]; then
+        echo "ok: the card's numbers: $1 ($got)"
+    else
+        echo "FAIL: the card's numbers: $1: $got, not $3"
+        exit 1
+    fi
+}
+pick "no DRM nodes" "" "0 128"
+pick "a locked card0, as many phones have" "card0:000" "0 128"
+pick "the phone's own nodes" "card0:666 card1:666 renderD128:666 renderD129:666" "2 130"
+pick "the phone's own nodes and a locked one after them" "card0:666 card1:000 renderD128:666" "1 129"
+rm -rf "$PICK"
 # The launcher's part: the session's output and exit status through the
 # recorder, which doesn't wait for a program that outlives the session.
 mkdir -p "$OUT/dl/home"
@@ -154,6 +196,36 @@ log_check "the probe's exit status says something failed" '[ "$status" = 1 ]'
 cc $CFLAGS -shared -fvisibility=hidden -o "$OUT/libchameleon_udev.so" shim/udev/*.c -Wl,-soname,libchameleon_udev.so
 cc -O1 -g -Wall -Wextra -o "$OUT/udev_test" shim/test/udev_test.c $(pkg-config --cflags --libs libinput libudev)
 LD_PRELOAD="$OUT/libchameleon_udev.so" "$OUT/udev_test"
+# A program says so when its view of the card can't be the session's: the
+# numbers aren't the launcher's, or the device tree can't be made. A
+# program with everything right says nothing.
+tree_check() {
+    if eval "$2"; then
+        echo "ok: the card's device tree: $1"
+    else
+        echo "FAIL: the card's device tree: $1"
+        exit 1
+    fi
+}
+mkdir -p "$OUT/tree-alone" && chmod 700 "$OUT/tree-alone"
+CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR="$OUT/tree-alone" LD_PRELOAD="$OUT/libchameleon_udev.so" \
+    readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-alone.txt"
+tree_check "without chameleon-kernel it says the paths are the system's" \
+    'grep -q "readlink: sysfs: chameleon-kernel.s devices don.t answer here (.*), so /sys/dev/char/226:0 and the like are the system.s" "$OUT/tree-alone.txt"'
+start_kernel "$OUT/tree-run" "$OUT/presenter-tree" 1
+CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR="$OUT/tree-run" LD_PRELOAD="$OUT/libchameleon_udev.so" \
+    readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-quiet.txt"
+tree_check "nothing to say when it is right" '[ ! -s "$OUT/tree-quiet.txt" ]'
+env -u CHAMELEON_DRM_CARD -u CHAMELEON_DRM_RENDER XDG_RUNTIME_DIR="$OUT/tree-run" LD_PRELOAD="$OUT/libchameleon_udev.so" \
+    readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-numbers.txt"
+tree_check "a program without the session's numbers says so" \
+    'grep -q "readlink: sysfs: CHAMELEON_DRM_CARD=(not set), CHAMELEON_DRM_RENDER=(not set) here, so this program names the card card0 and renderD128" "$OUT/tree-numbers.txt"'
+CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR=/proc/self/nowhere LD_PRELOAD="$OUT/libchameleon_udev.so" \
+    readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-fail.txt"
+tree_check "a tree that can't be made says where and why" \
+    'grep -q "readlink: sysfs: cannot make the card.s device tree (/proc/self/nowhere.*: .*); libdrm won.t find the card here" "$OUT/tree-fail.txt"'
+cc -O1 -Wall -Wextra -o "$OUT/drm_nodes_test" shim/test/drm_nodes_test.c -lpthread
+"$OUT/drm_nodes_test"
 cc -O1 -Wall -Wextra -o "$OUT/glsl_fix_test" shim/test/glsl_fix_test.c shim/gles/glsl_fix.c
 "$OUT/glsl_fix_test"
 cc -O1 -g -Wall -Wextra -o "$OUT/input_test" shim/test/input_test.c $(pkg-config --cflags --libs wayland-server)
@@ -166,6 +238,14 @@ cc -O1 -g -Wall -Wextra -o "$OUT/evdev_test" shim/test/evdev_test.c -lpthread $(
 start_kernel "$OUT/runtime-ev" "$OUT/presenter-evdev"
 CHAMELEON_DRM_PATH="$OUT/card7" CHAMELEON_SOCKET="$OUT/presenter-evdev" XDG_RUNTIME_DIR="$OUT/runtime-ev" \
     LD_PRELOAD="$OUT/libchameleon.so:$OUT/libchameleon_udev.so" "$OUT/evdev_test"
+# The same for a card on the next free numbers, as on a phone whose GPU has
+# DRM nodes of its own (card0, renderD128): those stay the system's. It
+# starts with the first run's tree left in its runtime directory, as a
+# phone keeps the tree of an earlier session with other numbers.
+mkdir -p "$OUT/runtime-ev2" && cp -a "$OUT/runtime-ev"/chameleon-sys* "$OUT/runtime-ev2/"
+start_kernel "$OUT/runtime-ev2" "$OUT/presenter-evdev2"
+CHAMELEON_DRM_CARD=1 CHAMELEON_DRM_RENDER=129 CHAMELEON_DRM_PATH="$OUT/card10" CHAMELEON_SOCKET="$OUT/presenter-evdev2" \
+    XDG_RUNTIME_DIR="$OUT/runtime-ev2" LD_PRELOAD="$OUT/libchameleon.so:$OUT/libchameleon_udev.so" "$OUT/evdev_test"
 # The same for a session that started before the app reported its screen.
 start_kernel "$OUT/runtime-late" "$OUT/presenter-late" 1
 EVDEV_TEST_LATE_APP=1 CHAMELEON_DRM_PATH="$OUT/card8" CHAMELEON_SOCKET="$OUT/presenter-late" \

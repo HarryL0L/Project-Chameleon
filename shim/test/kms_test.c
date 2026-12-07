@@ -679,14 +679,70 @@ int main(int argc, char **argv)
         CHECK(drmModeAddFB2(fd, 1080, 1800, DRM_FORMAT_RGB565, handles, pitches, offsets, &fb, 0) != 0 &&
                   errno == EINVAL,
               "a framebuffer in a format no plane shows is refused (EINVAL)");
+        pitches[0] = 1000;
+        CHECK(drmModeAddFB2(fd, 1080, 1800, DRM_FORMAT_XBGR8888, handles, pitches, offsets, &fb, 0) != 0 &&
+                  errno == EINVAL,
+              "a framebuffer whose rows are shorter than its width is refused (EINVAL)");
         struct gbm_bo *xrgb = gbm_bo_create(gbm, 640, 480, DRM_FORMAT_XRGB8888, GBM_BO_USE_SCANOUT);
         handles[0] = xrgb ? gbm_bo_get_handle(xrgb).u32 : 0;
         pitches[0] = xrgb ? gbm_bo_get_stride(xrgb) : 0;
         CHECK(xrgb && drmModeAddFB2(fd, 640, 480, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0) == 0 &&
                   drmModeRmFB(fd, fb) == 0,
               "an XRGB8888 framebuffer is accepted");
+        CHECK(xrgb && drmModeAddFB2(fd, 640, 500, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &fb, 0) != 0 &&
+                  errno == EINVAL,
+              "a framebuffer bigger than its buffer is refused (EINVAL)");
         if (xrgb)
             gbm_bo_destroy(xrgb);
+    }
+    /* The deep formats (10 bits a channel, 16-bit floats): buffers for the
+     * GPU where the phone's allocator makes them, never framebuffers. */
+    if (getenv("FAKE_AHB_NO_DEEP")) {
+        CHECK(!gbm_device_is_format_supported(gbm, DRM_FORMAT_ABGR16161616F, GBM_BO_USE_RENDERING) &&
+                  !gbm_device_is_format_supported(gbm, DRM_FORMAT_ABGR2101010, GBM_BO_USE_RENDERING) &&
+                  !gbm_bo_create(gbm, 64, 64, DRM_FORMAT_ABGR16161616F, GBM_BO_USE_RENDERING) &&
+                  gbm_device_is_format_supported(gbm, DRM_FORMAT_ABGR8888, GBM_BO_USE_RENDERING),
+              "an allocator without the deep formats: gbm has none of them");
+    } else {
+        struct gbm_bo *f16 = gbm_bo_create(gbm, 640, 480, DRM_FORMAT_ABGR16161616F, GBM_BO_USE_RENDERING);
+        struct gbm_bo *b30 = gbm_bo_create(gbm, 640, 480, DRM_FORMAT_ABGR2101010, GBM_BO_USE_RENDERING);
+        CHECK(gbm_device_is_format_supported(gbm, DRM_FORMAT_ABGR16161616F, GBM_BO_USE_RENDERING) && f16 &&
+                  gbm_bo_get_format(f16) == DRM_FORMAT_ABGR16161616F && gbm_bo_get_bpp(f16) == 64 &&
+                  gbm_bo_get_stride(f16) >= 640 * 8,
+              "a 16-bit float buffer: 8 bytes a pixel (stride %u)", f16 ? gbm_bo_get_stride(f16) : 0);
+        CHECK(gbm_device_is_format_supported(gbm, DRM_FORMAT_ABGR2101010, GBM_BO_USE_RENDERING) && b30 &&
+                  gbm_bo_get_format(b30) == DRM_FORMAT_ABGR2101010 && gbm_bo_get_bpp(b30) == 32 &&
+                  gbm_bo_get_stride(b30) >= 640 * 4,
+              "a 10-bit buffer: 4 bytes a pixel");
+        CHECK(!gbm_device_is_format_supported(gbm, DRM_FORMAT_XBGR16161616F, GBM_BO_USE_RENDERING),
+              "a format the allocator has no buffers for stays unsupported");
+        if (f16) {
+            uint32_t stride = 0, handle = 0, fb = 0;
+            void *data = NULL;
+            uint64_t *m = gbm_bo_map(f16, 639, 479, 1, 1, GBM_BO_TRANSFER_WRITE, &stride, &data);
+            if (m) {
+                *m = 0x3c003c003c003c00ull; /* the last pixel: past the buffer's end if rows held 4 bytes a pixel */
+                gbm_bo_unmap(f16, data);
+            }
+            uint64_t *r = gbm_bo_map(f16, 0, 0, 640, 480, GBM_BO_TRANSFER_READ, &stride, &data);
+            CHECK(m && r && stride == gbm_bo_get_stride(f16) &&
+                      *(uint64_t *)(void *)((char *)r + 479 * (size_t)stride + 639 * 8) == 0x3c003c003c003c00ull,
+                  "its last pixel is written and read back through gbm_bo_map");
+            if (r)
+                gbm_bo_unmap(f16, data);
+            int dmabuf = gbm_bo_get_fd(f16);
+            int imported = drmPrimeFDToHandle(fd, dmabuf, &handle) == 0 && handle == gbm_bo_get_handle(f16).u32;
+            close(dmabuf);
+            uint32_t handles[4] = {handle}, pitches[4] = {gbm_bo_get_stride(f16)}, offsets[4] = {0};
+            CHECK(imported && drmModeAddFB2(fd, 640, 480, DRM_FORMAT_ABGR16161616F, handles, pitches, offsets, &fb,
+                                            0) != 0 && errno == EINVAL,
+                  "the card knows it by its dmabuf, and no plane shows it (EINVAL)");
+            if (imported)
+                drmCloseBufferHandle(fd, handle);
+            gbm_bo_destroy(f16);
+        }
+        if (b30)
+            gbm_bo_destroy(b30);
     }
     int foreign = memfd_create("not-ours", 0);
     uint32_t h;
@@ -1354,14 +1410,26 @@ int main(int argc, char **argv)
         for (int i = 0; i < 3; i++)
             ok = ok && drmModePageFlip(fd, lcrtc, lfb[i & 1], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0 && wait_flip(fd, 1000);
         usleep(50000);
+        /* A flip stays pending while Android hasn't shown the frame before
+         * it (the app holds its frames): the busy checks don't depend on how
+         * soon this thread runs again. The first flip below completes (the
+         * frame before it was shown); the second waits until the app lets go. */
+        g_hold_latch = 1;
+        ok = ok && drmModePageFlip(fd, lcrtc, lfb[1], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0 && wait_flip(fd, 1000);
         presents = g_presents;
-        ok = ok && drmModePageFlip(fd, lcrtc, lfb[1], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0;
-        int busy = drmModePageFlip(fd, lcrtc, lfb[0], DRM_MODE_PAGE_FLIP_EVENT, NULL) != 0 && errno == EBUSY;
+        ok = ok && drmModePageFlip(fd, lcrtc, lfb[0], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0;
+        int busy = drmModePageFlip(fd, lcrtc, lfb[1], DRM_MODE_PAGE_FLIP_EVENT, NULL) != 0 && errno == EBUSY;
+        g_hold_latch = 0;
         ok = ok && wait_flip(fd, 1000);
         CHECK(ok && busy && g_presents == presents + 1, "...PAGE_FLIP shows the next, one at a time, and its event comes");
+        usleep(50000);
+        g_hold_latch = 1;
+        ok = drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) == 0;
+        usleep(100000);
         presents = g_presents;
-        ok = drmModePageFlip(fd, lcrtc, lfb[0], 0, NULL) == 0;
+        ok = ok && drmModePageFlip(fd, lcrtc, lfb[0], 0, NULL) == 0;
         busy = drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) != 0 && errno == EBUSY;
+        g_hold_latch = 0;
         usleep(100000);
         struct pollfd lp = {fd, POLLIN, 0};
         ok = ok && poll(&lp, 1, 0) == 0 && drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) == 0;

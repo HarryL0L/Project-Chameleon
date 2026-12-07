@@ -54,6 +54,14 @@ typedef struct {
     uint32_t stride, rfu0;
     uint64_t rfu1;
 } ahb_desc;
+
+/* A buffer's row length in bytes. Some allocators (Samsung's) give none for
+ * a buffer only the GPU touches; its rows then hold the width, which is what
+ * the compositor and the kernel's checks are told (as libchameleon.so does). */
+static uint32_t pitch_of(const ahb_desc *d)
+{
+    return (d->stride ? d->stride : d->width) * 4;
+}
 typedef struct {
     int version, numFds, numInts;
     int data[];
@@ -172,6 +180,7 @@ static struct {
     void (*cancel_read)(struct wl_display *);
     int (*get_fd)(struct wl_display *);
     int (*dispatch_queue_pending)(struct wl_display *, struct wl_event_queue *);
+    struct wl_display *(*display_connect)(const char *);
     const struct wl_interface *registry_iface, *buffer_iface, *callback_iface;
 } wl;
 
@@ -216,6 +225,7 @@ static int load_wayland(void)
     W(cancel_read, "wl_display_cancel_read");
     W(get_fd, "wl_display_get_fd");
     W(dispatch_queue_pending, "wl_display_dispatch_queue_pending");
+    W(display_connect, "wl_display_connect");
     W(registry_iface, "wl_registry_interface");
     W(buffer_iface, "wl_buffer_interface");
     W(callback_iface, "wl_callback_interface");
@@ -419,6 +429,9 @@ struct display {
 
 static pthread_mutex_t g_displays_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct display *g_displays;
+/* The default display's connection, if the vendor made one (an EGLDisplay
+ * asked for with EGL_DEFAULT_DISPLAY): never the program's own. */
+static struct wl_display *_Atomic g_default;
 
 /* Buffers can be shared with the session and Android draws on readers. */
 static int base_available(void)
@@ -498,6 +511,23 @@ int cham_window_connect(void *wl_display)
     return wl_display && cham_window_available() && display_for(wl_display) ? 0 : -1;
 }
 
+/* EGL_DEFAULT_DISPLAY on the Wayland platform: the driver connects to the
+ * default display itself (EGL_KHR_platform_wayland), as wgpu asks before it
+ * names its own connection. Kept for the process's life, like the EGLDisplay
+ * made on it; windows find their connection from their wl_surface. */
+void *cham_window_default_display(void)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (!cham_window_available() || !wl.display_connect)
+        return NULL;
+    pthread_mutex_lock(&lock);
+    if (!g_default)
+        g_default = wl.display_connect(NULL);
+    struct wl_display *def = g_default;
+    pthread_mutex_unlock(&lock);
+    return def;
+}
+
 /* Shares an AHardwareBuffer (the reader's) with the session: a GEM handle on
  * this process's render node file, so the compositor's dmabuf import finds
  * it, as a driver's buffers are kernel objects. chameleon-kernel keeps it
@@ -509,7 +539,7 @@ static struct cham_bo *share_buffer(AHardwareBuffer *ahb, const native_handle *n
     if (fd < 0)
         return NULL;
     android.acquire(ahb); /* the bo's reference */
-    struct cham_bo *bo = cham_bo_wrap(ahb, nh, desc->width, desc->height, desc->stride * 4, format, android.release);
+    struct cham_bo *bo = cham_bo_wrap(ahb, nh, desc->width, desc->height, pitch_of(desc), format, android.release);
     if (!bo) {
         android.release(ahb);
         return NULL;
@@ -625,8 +655,12 @@ struct cham_window *cham_window_create(void *wl_display, void *wl_surface, int w
     if (wl_display || wl.proxy_get_display) {
         d = display_for(wl_display ? wl_display : wl.proxy_get_display(wl_surface));
     } else {
+        /* ...seen from the program: the vendor's own default connection
+         * only if it is the one there is. */
         pthread_mutex_lock(&g_displays_lock);
         d = g_displays;
+        while (d && d->wl == g_default && d->next)
+            d = d->next;
         pthread_mutex_unlock(&g_displays_lock);
     }
     struct cham_window *s = d ? calloc(1, sizeof *s) : NULL;
@@ -872,7 +906,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
         struct wl_proxy *params = wl.marshal_flags(s->dmabuf, 1 /* create_params */, &k_params_iface,
                                                    wl.get_version(s->dmabuf), 0, NULL);
         /* implicit layout: DRM_FORMAT_MOD_INVALID */
-        wl.marshal_flags(params, PARAMS_ADD, NULL, wl.get_version(params), 0, dmabuf, 0u, 0u, desc.stride * 4,
+        wl.marshal_flags(params, PARAMS_ADD, NULL, wl.get_version(params), 0, dmabuf, 0u, 0u, pitch_of(&desc),
                          (uint32_t)(DRM_FORMAT_MOD_INVALID >> 32),
                          (uint32_t)(DRM_FORMAT_MOD_INVALID & 0xffffffff));
         wl_buffer = wl.marshal_flags(params, PARAMS_CREATE_IMMED, wl.buffer_iface, wl.get_version(params), 0, NULL,
@@ -882,7 +916,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
         /* DRI3 1.0: one plane in the driver's own layout, which the X
          * server's gbm (ours, in Xwayland) finds by the dmabuf. The fd is
          * libxcb's to close. */
-        uint32_t stride = desc.stride * 4;
+        uint32_t stride = pitch_of(&desc);
         int fd = stride <= UINT16_MAX ? fcntl(dmabuf, F_DUPFD_CLOEXEC, 0) : -1;
         xcb_generic_error_t *e = NULL;
         if (fd >= 0) {

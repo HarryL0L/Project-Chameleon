@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <drm/drm.h>
@@ -259,5 +260,134 @@ int main(void)
     close(done);
     close(theirs);
     close(fd3);
+
+    /* Binary syncobjs (DRIVER_SYNCOBJ); the timeline calls are left out:
+     * virtio-gpu has them, Chameleon's card doesn't. */
+    printf("== syncobjs\n");
+    fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    result("open the render node again", fd < 0 ? -1 : 0);
+    cap = (struct drm_get_cap){.capability = DRM_CAP_SYNCOBJ};
+    result("GET_CAP SYNCOBJ", ioctl(fd, DRM_IOCTL_GET_CAP, &cap));
+    printf("%-60s %llu\n", "  value", (unsigned long long)cap.value);
+    struct drm_syncobj_create c1 = {0}, c2 = {.flags = DRM_SYNCOBJ_CREATE_SIGNALED}, cbad = {.flags = 2};
+    result("CREATE", ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &c1));
+    result("CREATE signalled", ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &c2));
+    printf("%-60s %u, %u\n", "  handles", c1.handle, c2.handle);
+    result("CREATE with an unknown flag", ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &cbad));
+    uint32_t hs[3] = {c1.handle, c2.handle, 99};
+    struct drm_syncobj_wait w = {.handles = (uintptr_t)hs, .count_handles = 1};
+    result("WAIT for one without a fence", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)&hs[1], .count_handles = 1, .first_signaled = 77};
+    result("WAIT for the signalled one", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    printf("%-60s %u\n", "  first signalled", w.first_signaled);
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)hs, .count_handles = 2,
+                                  .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT};
+    result("WAIT for either, for submit too", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    printf("%-60s %u\n", "  first signalled", w.first_signaled);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t soon = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec + 50000000;
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)hs, .count_handles = 2, .timeout_nsec = soon,
+                                  .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL};
+    result("WAIT for both, for submit, 50 ms", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)hs, .count_handles = 2, .flags = 0x10};
+    result("WAIT with an unknown flag", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)hs, .count_handles = 0};
+    result("WAIT for none", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)hs, .count_handles = 3};
+    result("WAIT naming an unknown handle", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    w = (struct drm_syncobj_wait){.handles = 16, .count_handles = 1};
+    result("WAIT with a bad pointer", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+
+    struct drm_syncobj_handle sh = {.handle = c2.handle, .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, .fd = -1};
+    result("HANDLE_TO_FD of the signalled one as a sync file", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
+    int sync = sh.fd;
+    struct pollfd sp = {sync, POLLIN, 0};
+    printf("%-60s %s\n", "  the fence has signalled", yes(poll(&sp, 1, 0) == 1));
+    printf("%-60s %s\n", "  close-on-exec", yes(fcntl(sync, F_GETFD) == FD_CLOEXEC));
+    sh = (struct drm_syncobj_handle){.handle = c1.handle, .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, .fd = -1};
+    result("...of one without a fence", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
+    sh.handle = 99;
+    result("...of an unknown handle", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
+    sh.flags = 0;
+    result("HANDLE_TO_FD of an unknown handle", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
+    sh = (struct drm_syncobj_handle){.handle = c2.handle, .flags = 3};
+    result("...with unknown flags", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
+    sh = (struct drm_syncobj_handle){.handle = c2.handle, .pad = 1};
+    result("...with padding set", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
+
+    sh = (struct drm_syncobj_handle){.handle = c1.handle, .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, .fd = sync};
+    result("FD_TO_HANDLE: that sync file into the other", ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh));
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)hs, .count_handles = 2, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL};
+    result("  WAIT for both now", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    sh.handle = 99;
+    result("...into an unknown handle", ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh));
+    sh.handle = c1.handle;
+    sh.fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    result("...of a file that is no fence", ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh));
+    sh.flags = 0;
+    result("FD_TO_HANDLE of a file that is no syncobj", ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh));
+    close(sh.fd);
+    sh.fd = 999;
+    result("...of a closed fd", ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh));
+    sh.flags = 2;
+    result("...with unknown flags", ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh));
+    close(sync);
+
+    sh = (struct drm_syncobj_handle){.handle = c2.handle, .fd = -1};
+    result("HANDLE_TO_FD of the signalled one", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
+    int sofile = sh.fd;
+    printf("%-60s %s\n", "  close-on-exec", yes(fcntl(sofile, F_GETFD) == FD_CLOEXEC));
+    struct drm_syncobj_destroy de = {.handle = c2.handle};
+    result("DESTROY it", ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &de));
+    result("DESTROY it again", ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &de));
+    sh = (struct drm_syncobj_handle){.fd = sofile};
+    result("FD_TO_HANDLE of its file", ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh));
+    printf("%-60s %u\n", "  handle (the lowest free)", sh.handle);
+    uint32_t back = sh.handle;
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)&back, .count_handles = 1};
+    result("  WAIT for it: still signalled", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    de = (struct drm_syncobj_destroy){.handle = back, .pad = 1};
+    result("DESTROY with padding set", ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &de));
+
+    struct drm_syncobj_array ar = {.handles = (uintptr_t)hs, .count_handles = 1};
+    result("RESET", ioctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &ar));
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)hs, .count_handles = 1};
+    result("  WAIT for it: no fence", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    result("SIGNAL", ioctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &ar));
+    result("  WAIT for it", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    ar.count_handles = 0;
+    result("RESET of none", ioctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &ar));
+    result("SIGNAL of none", ioctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &ar));
+    ar = (struct drm_syncobj_array){.handles = (uintptr_t)hs, .count_handles = 3};
+    result("RESET naming an unknown handle", ioctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &ar));
+    ar = (struct drm_syncobj_array){.handles = (uintptr_t)hs, .count_handles = 1, .pad = 1};
+    result("SIGNAL with padding set", ioctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &ar));
+
+    /* Another process takes the syncobj by its file and signals it while
+     * this one waits for a fence to be submitted. */
+    ar = (struct drm_syncobj_array){.handles = (uintptr_t)hs, .count_handles = 1};
+    ioctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &ar);
+    sh = (struct drm_syncobj_handle){.handle = c1.handle, .fd = -1};
+    ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh);
+    int shared = sh.fd;
+    pid_t kid = fork();
+    if (kid == 0) {
+        usleep(100000);
+        int other = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+        struct drm_syncobj_handle k = {.fd = shared};
+        int ok = other >= 0 && ioctl(other, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &k) == 0;
+        struct drm_syncobj_array ka = {.handles = (uintptr_t)&k.handle, .count_handles = 1};
+        _exit(ok && ioctl(other, DRM_IOCTL_SYNCOBJ_SIGNAL, &ka) == 0 ? 0 : 1);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)hs, .count_handles = 1,
+                                  .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                                  .timeout_nsec = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec + 3000000000};
+    result("WAIT for submit while another process signals it", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    status = 1;
+    waitpid(kid, &status, 0);
+    printf("%-60s %s\n", "  the other process took it and signalled it", yes(WIFEXITED(status) && WEXITSTATUS(status) == 0));
+    close(shared);
     return 0;
 }

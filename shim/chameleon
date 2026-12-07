@@ -120,6 +120,25 @@ if XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-$PREFIX/tmp/runtime-$(id -u)} "$SHIM_DIR/c
     exit 2
 fi
 
+# The card's node numbers: those of a first card (card0, renderD128), or,
+# on a phone with DRM nodes of its own that apps can open (a GPU driven
+# through DRM, as on Exynos phones), the first ones after them, as the
+# kernel numbers a second card: that GPU's driver, under Android's EGL and
+# Vulkan, must keep reaching its own nodes. A node no app may open (many
+# phones have a locked card0) is no one's here, so its number is taken.
+# Picked once, before the preloads take /dev/dri over, so every program of
+# the session names the same nodes (common/chameleon_drm.h).
+if [ -z "${CHAMELEON_DRM_CARD:-}" ]; then
+    n=0
+    while [ -r "/dev/dri/card$n" ] && [ -w "/dev/dri/card$n" ]; do n=$((n + 1)); done
+    export CHAMELEON_DRM_CARD=$n
+fi
+if [ -z "${CHAMELEON_DRM_RENDER:-}" ]; then
+    n=128
+    while [ -r "/dev/dri/renderD$n" ] && [ -w "/dev/dri/renderD$n" ]; do n=$((n + 1)); done
+    export CHAMELEON_DRM_RENDER=$n
+fi
+
 # The device layer for every program in the session (the bus's services
 # too), as a device node is there for every program: the card, Chameleon's
 # input devices and working udev monitors, and gbm on the card.
