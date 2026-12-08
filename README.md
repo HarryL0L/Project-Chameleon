@@ -403,6 +403,8 @@ one. If it can't be loaded, Chameleon says why and uses the phone's driver.
 
 More switches and the details of each piece are in
 [`shim/README.md`](shim/README.md).
+Questions people ask often (phones, GPUs, proot, other desktops) are
+answered in [`docs/FAQ.md`](docs/FAQ.md).
 
 ## Repository layout
 
