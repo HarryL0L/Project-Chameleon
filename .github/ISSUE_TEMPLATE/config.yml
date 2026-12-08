@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions people ask often
+    url: https://github.com/HarryL0L/Project-Chameleon/blob/main/docs/FAQ.md
+    about: Does it run on my phone, which GPUs, proot, other desktops. Answered here first.
+  - name: Latest release
+    url: https://github.com/HarryL0L/Project-Chameleon/releases/latest
+    about: The app, the package, the KDE packages and how to install them.

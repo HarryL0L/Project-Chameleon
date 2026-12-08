@@ -1,0 +1,23 @@
+name: Triage
+
+# Answers new and edited issues with fixed rules (.github/triage/triage.js):
+# asks a bug report for what it lacks, links FAQ answers. No AI.
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/triage
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const triage = require(process.env.GITHUB_WORKSPACE + '/.github/triage/triage.js')
+            await triage.run({ github, context })

@@ -1,0 +1,83 @@
+name: It doesn't work
+description: Something fails, crashes or looks wrong on your phone.
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing. With the details below a problem can usually be found without a long back and forth.
+        Many questions are answered in the [FAQ](https://github.com/HarryL0L/Project-Chameleon/blob/main/docs/FAQ.md).
+  - type: input
+    id: phone
+    attributes:
+      label: Phone
+      description: Maker and model.
+      placeholder: realme 8 Pro, Galaxy Tab S9 FE+, ...
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU
+      description: "`chameleon --probe` prints it near the top if you aren't sure."
+      placeholder: Mali-G77, Adreno 618, Xclipse 920, ...
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android version and ROM
+      placeholder: Android 13, stock; Android 15, LineageOS 22; ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Chameleon version
+      description: "In Termux: `dpkg -s chameleon | grep Version`"
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: packages
+    attributes:
+      label: KDE packages
+      options:
+        - The ones from the release page
+        - Built myself
+        - Not using KDE
+    validations:
+      required: true
+  - type: textarea
+    id: started
+    attributes:
+      label: What you started
+      description: The command, and anything you set in front of it.
+      placeholder: chameleon startplasma-wayland
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: happens
+    attributes:
+      label: What happens
+      description: What you expected, what you saw instead. Screenshots help.
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: Output of chameleon --probe
+      description: "Run `chameleon --probe` in Termux (no session needed) and paste everything it prints."
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Debug log
+      description: |
+        Start the session with `chameleon --debug-log` in front, for example `chameleon --debug-log startplasma-wayland`, make the problem happen, end the session. Termux then names the file it wrote (in your home folder). Attach that file here by dragging it into this box.
+        Read it before you share it: it holds program names and their messages, not what you typed.
+    validations:
+      required: true
