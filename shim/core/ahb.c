@@ -237,13 +237,13 @@ static int ahb_load(void)
  * sample; the card's planes don't take them, like a display engine that
  * scans out 8 bits only. */
 static uint32_t g_formats[] = {DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XRGB8888,
-                               DRM_FORMAT_ARGB8888, 0, 0};
+                               DRM_FORMAT_ARGB8888, 0, 0, 0};
 static int g_format_count;
 static pthread_once_t g_formats_once = PTHREAD_ONCE_INIT;
 
 static uint32_t deep_format(uint32_t drm_format)
 {
-    return drm_format == DRM_FORMAT_ABGR2101010 ? AHB_FORMAT_R10G10B10A2
+    return drm_format == DRM_FORMAT_ABGR2101010 || drm_format == DRM_FORMAT_XBGR2101010 ? AHB_FORMAT_R10G10B10A2
            : drm_format == DRM_FORMAT_ABGR16161616F ? AHB_FORMAT_R16G16B16A16_FLOAT : 0;
 }
 
@@ -255,8 +255,14 @@ static void find_formats(void)
         for (size_t i = 0; i < sizeof k_deep / sizeof k_deep[0]; i++) {
             ahb_desc d = {.width = 64, .height = 64, .layers = 1, .format = deep_format(k_deep[i]),
                           .usage = AHB_USAGE_GPU_SAMPLED_IMAGE | AHB_USAGE_GPU_COLOR_OUTPUT};
-            if (ahb.is_supported(&d))
+            if (ahb.is_supported(&d)) {
                 g_formats[n++] = k_deep[i];
+                /* Without alpha: the same buffers, whose alpha EGL's
+                 * images of them read as 1 (as XRGB8888's, on Android's
+                 * BGRA buffers). */
+                if (k_deep[i] == DRM_FORMAT_ABGR2101010)
+                    g_formats[n++] = DRM_FORMAT_XBGR2101010;
+            }
         }
     g_format_count = n;
 }

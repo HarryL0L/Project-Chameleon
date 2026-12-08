@@ -707,7 +707,7 @@ static EGLImageKHR ahb_image(EGLDisplay dpy, AHardwareBuffer *ahb)
     return create_image(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, get_client_buffer(ahb), image_attribs);
 }
 
-/* Images of dmabufs declared without alpha (XRGB/XBGR). The driver only
+/* Images of dmabufs declared without alpha (XRGB/XBGR, 8 or 10 bits). The driver only
  * sees the AHardwareBuffer, whose format may have alpha all the same:
  * Android gives a Vulkan swapchain RGBA buffers whatever the window's alpha
  * means, and an opaque window's program leaves anything there (vkcube: 0.2).
@@ -772,7 +772,8 @@ static EGLImageKHR import_dmabuf(EGLDisplay dpy, const EGLint *attribs)
     }
     EGLImageKHR image = ahb_image(dpy, ahb);
     cham_buffer_ahb_release(session); /* the image holds its own */
-    if (image != EGL_NO_IMAGE_KHR && (fourcc == DRM_FORMAT_XRGB8888 || fourcc == DRM_FORMAT_XBGR8888))
+    if (image != EGL_NO_IMAGE_KHR &&
+        (fourcc == DRM_FORMAT_XRGB8888 || fourcc == DRM_FORMAT_XBGR8888 || fourcc == DRM_FORMAT_XBGR2101010))
         opaque_add(image);
     return image;
 }

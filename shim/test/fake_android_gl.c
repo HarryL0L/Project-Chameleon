@@ -198,6 +198,12 @@ API int AHardwareBuffer_allocate(const ahb_desc *d, AHardwareBuffer **out)
     return 0;
 }
 API void AHardwareBuffer_describe(const AHardwareBuffer *b, ahb_desc *d) { *d = b->desc; }
+/* 8-bit RGBA/RGBX always; 10-bit RGBA and 16-bit floats unless the test
+ * plays a phone without them. */
+API int AHardwareBuffer_isSupported(const ahb_desc *d)
+{
+    return d->format == 1 || d->format == 2 || ((d->format == 0x2b || d->format == 0x16) && !getenv("FAKE_AHB_NO_DEEP"));
+}
 API const void *AHardwareBuffer_getNativeHandle(const AHardwareBuffer *b) { return &b->nh; }
 API void AHardwareBuffer_acquire(AHardwareBuffer *b) { b->refs++; }
 API void AHardwareBuffer_release(AHardwareBuffer *b)

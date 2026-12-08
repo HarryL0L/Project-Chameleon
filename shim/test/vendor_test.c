@@ -207,6 +207,18 @@ static void export_checks(EGLDisplay dpy, EGLContext ctx, struct fake_state *st)
     target_texture(GL_TEXTURE_2D, opaque);
     CHECK(st->swizzle_a_one == without, "a texture of an XBGR dmabuf reads alpha as 1 (texture %u)",
           st->swizzle_a_one);
+    /* The same for 10 bits a channel (an opaque 10-bit Vulkan window). */
+    const EGLint import_x30[] = {EGL_WIDTH, 64, EGL_HEIGHT, 32, EGL_LINUX_DRM_FOURCC_EXT, 0x30334258 /* XB30 */,
+                                 EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+                                 EGL_DMA_BUF_PLANE0_PITCH_EXT, 256, EGL_NONE};
+    EGLImageKHR opaque30 = fd >= 0 ? create_khr(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, import_x30) : NULL;
+    GLuint without30 = texture(GL_RGBA, GL_RGBA, 8, 8);
+    glBindTexture(GL_TEXTURE_2D, without30);
+    target_texture(GL_TEXTURE_2D, opaque30);
+    CHECK(opaque30 != EGL_NO_IMAGE_KHR && st->swizzle_a_one == without30,
+          "a texture of an XBGR2101010 dmabuf reads alpha as 1 too (texture %u)", st->swizzle_a_one);
+    if (opaque30)
+        eglDestroyImage(dpy, opaque30);
     if (opaque)
         eglDestroyImage(dpy, opaque);
     if (imported)
@@ -406,12 +418,13 @@ int main(void)
         int listed = 0, deep = 0;
         if (query_formats && query_formats(dpy, 16, formats, &n))
             for (EGLint i = 0; i < n; i++) {
-                deep += formats[i] == 0x30334241 || formats[i] == 0x48344241; /* AB30 AB4H */
+                deep += formats[i] == 0x30334241 || formats[i] == 0x30334258 || formats[i] == 0x48344241; /* AB30 XB30 AB4H */
                 listed += formats[i] == 0x34324258 || formats[i] == 0x34324241 || formats[i] == 0x34325258 ||
                           formats[i] == 0x34325241; /* XB24 AB24 XR24 AR24 */
             }
         CHECK(listed == 4, "dmabuf import of XBGR/ABGR/XRGB/ARGB8888, gbm's formats (%d of 4)", listed);
-        CHECK(deep == 2 && n == 6, "and of the deep formats the allocator has, ABGR2101010 and ABGR16161616F");
+        CHECK(deep == 3 && n == 7,
+              "and of the deep formats the allocator has, ABGR2101010 (and XBGR2101010) and ABGR16161616F");
         CHECK(exts && strstr(exts, "EGL_MESA_image_dma_buf_export"), "dmabuf export of textures (Firefox WebGL)");
     } else
         CHECK(exts && !strstr(exts, "dma_buf_import") && !strstr(exts, "dma_buf_export"),

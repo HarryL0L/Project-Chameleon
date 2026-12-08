@@ -60,7 +60,7 @@ typedef struct {
  * the compositor and the kernel's checks are told (as libchameleon.so does). */
 static uint32_t pitch_of(const ahb_desc *d)
 {
-    return (d->stride ? d->stride : d->width) * 4;
+    return (d->stride ? d->stride : d->width) * 4; /* 8-bit RGBA and 10-bit RGBA: 4 bytes a pixel */
 }
 typedef struct {
     int version, numFds, numInts;
@@ -72,6 +72,7 @@ typedef struct ANativeWindow ANativeWindow;
 
 #define AHB_FORMAT_R8G8B8A8 1
 #define AHB_FORMAT_R8G8B8X8 2
+#define AHB_FORMAT_R10G10B10A2 0x2b
 #define AHB_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
 #define AHB_USAGE_GPU_COLOR_OUTPUT (1ULL << 9)
 #define AHB_USAGE_CPU_READ_RARELY 2ULL
@@ -83,6 +84,7 @@ typedef struct ANativeWindow ANativeWindow;
 static struct {
     int (*allocate)(const ahb_desc *, AHardwareBuffer **); /* only for buffers of a caller's own */
     void (*describe)(const AHardwareBuffer *, ahb_desc *);
+    int (*is_supported)(const ahb_desc *);
     const native_handle *(*get_native_handle)(const AHardwareBuffer *);
     void (*acquire)(AHardwareBuffer *);
     void (*release)(AHardwareBuffer *);
@@ -116,6 +118,7 @@ static int load_android(void)
 #define A(lib, field, name) (*(void **)&android.field = lib ? dlsym(lib, name) : NULL)
     A(nw, allocate, "AHardwareBuffer_allocate");
     A(nw, describe, "AHardwareBuffer_describe");
+    A(nw, is_supported, "AHardwareBuffer_isSupported");
     A(nw, get_native_handle, "AHardwareBuffer_getNativeHandle");
     A(nw, acquire, "AHardwareBuffer_acquire");
     A(nw, release, "AHardwareBuffer_release");
@@ -875,11 +878,16 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
     struct stat st;
     if (dmabuf < 0 || fstat(dmabuf, &st) != 0)
         return NULL;
+    /* A 10-bit buffer (a 10-bit swapchain's) is told as one, with or
+     * without alpha as the window's 8-bit ones are. */
+    uint32_t format = s->drm_format;
+    if (desc.format == AHB_FORMAT_R10G10B10A2)
+        format = format == DRM_FORMAT_XBGR8888 ? DRM_FORMAT_XBGR2101010 : DRM_FORMAT_ABGR2101010;
     struct buffer *free_slot = NULL;
     for (int i = 0; i < MAX_BUFFERS; i++) {
         struct buffer *b = &s->buffers[i];
         if (b->ahb && b->dev == st.st_dev && b->ino == st.st_ino) {
-            if (b->drm_format == s->drm_format) {
+            if (b->drm_format == format) {
                 b->serial = s->serial; /* one of the set in use */
                 return b;
             }
@@ -893,7 +901,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
         return NULL;
     }
     uint32_t handle = 0;
-    struct cham_bo *bo = share_buffer(ahb, nh, &desc, s->drm_format, &handle);
+    struct cham_bo *bo = share_buffer(ahb, nh, &desc, format, &handle);
     if (!bo) {
         cham_log("wayland: cannot share a buffer with the session");
         return NULL;
@@ -910,7 +918,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
                          (uint32_t)(DRM_FORMAT_MOD_INVALID >> 32),
                          (uint32_t)(DRM_FORMAT_MOD_INVALID & 0xffffffff));
         wl_buffer = wl.marshal_flags(params, PARAMS_CREATE_IMMED, wl.buffer_iface, wl.get_version(params), 0, NULL,
-                                     (int32_t)width, (int32_t)height, s->drm_format, 0u);
+                                     (int32_t)width, (int32_t)height, format, 0u);
         wl.marshal_flags(params, PARAMS_DESTROY, NULL, wl.get_version(params), WL_MARSHAL_FLAG_DESTROY);
     } else {
         /* DRI3 1.0: one plane in the driver's own layout, which the X
@@ -941,7 +949,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
     b->width = width;
     b->height = height;
     b->serial = s->serial;
-    b->drm_format = s->drm_format;
+    b->drm_format = format;
     b->bo = bo;
     b->handle = handle;
     b->wl_buffer = wl_buffer;
@@ -1139,17 +1147,30 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
 
 /* ---- buffers of a caller's own (a Vulkan swapchain's images) ---- */
 
-void *cham_window_new_buffer(int width, int height)
+/* Rare CPU use makes gralloc keep plain rows of pixels: a driver loaded
+ * below ours (a Mesa build) can't read the GPU-only layout gralloc would
+ * pick otherwise. */
+static ahb_desc own_desc(int width, int height, int deep)
+{
+    return (ahb_desc){.width = (uint32_t)width, .height = (uint32_t)height, .layers = 1,
+                      .format = deep ? AHB_FORMAT_R10G10B10A2 : AHB_FORMAT_R8G8B8A8,
+                      .usage = AHB_USAGE_GPU_SAMPLED_IMAGE | AHB_USAGE_GPU_COLOR_OUTPUT |
+                               AHB_USAGE_CPU_READ_RARELY | AHB_USAGE_CPU_WRITE_RARELY};
+}
+
+int cham_window_deep_buffers(void)
+{
+    if (!cham_window_available() || !android.is_supported)
+        return 0;
+    ahb_desc desc = own_desc(64, 64, 1);
+    return android.is_supported(&desc) != 0;
+}
+
+void *cham_window_new_buffer(int width, int height, int deep)
 {
     if (!cham_window_available() || !android.allocate)
         return NULL;
-    ahb_desc desc = {.width = (uint32_t)width, .height = (uint32_t)height, .layers = 1,
-                     .format = AHB_FORMAT_R8G8B8A8,
-                     /* Rare CPU use makes gralloc keep plain rows of pixels: a
-                      * driver loaded below ours (a Mesa build) can't read the
-                      * GPU-only layout gralloc would pick otherwise. */
-                     .usage = AHB_USAGE_GPU_SAMPLED_IMAGE | AHB_USAGE_GPU_COLOR_OUTPUT |
-                              AHB_USAGE_CPU_READ_RARELY | AHB_USAGE_CPU_WRITE_RARELY};
+    ahb_desc desc = own_desc(width, height, deep);
     AHardwareBuffer *ahb = NULL;
     if (android.allocate(&desc, &ahb) != 0) {
         cham_log("wayland: cannot allocate a %dx%d buffer", width, height);

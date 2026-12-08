@@ -463,9 +463,15 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
     VkSurfaceFormatKHR formats[16];
     n = 16;
     r = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, vk_surface, &n, formats);
-    CHECK(r == VK_SUCCESS && n == 2 && formats[0].format == VK_FORMAT_R8G8B8A8_UNORM &&
-              formats[1].format == VK_FORMAT_R8G8B8A8_SRGB,
-          "formats: 8-bit RGBA, plain and sRGB (%u)", n);
+    /* 10-bit too where the phone makes such buffers and the driver's own
+     * swapchain may show them. */
+    const char *wsi_env = getenv("CHAMELEON_VULKAN_WSI");
+    int deep = !getenv("FAKE_AHB_NO_DEEP") && !(wsi_env && strcmp(wsi_env, "android") == 0);
+    CHECK(r == VK_SUCCESS && n == 2u + deep && formats[0].format == VK_FORMAT_R8G8B8A8_UNORM &&
+              formats[1].format == VK_FORMAT_R8G8B8A8_SRGB &&
+              (!deep || formats[2].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+          deep ? "formats: 8-bit RGBA, plain and sRGB, and 10-bit RGBA (%u)"
+               : "formats: 8-bit RGBA, plain and sRGB; no 10-bit (%u)", n);
     n = 1;
     r = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, vk_surface, &n, formats);
     CHECK(r == VK_INCOMPLETE && n == 1, "...a list that doesn't fit is cut and says so");
@@ -630,6 +636,40 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
         CHECK(back == VK_SUCCESS && vkWaitForFences(vk_dev, 1, &fence, VK_TRUE, 1000000000) == VK_SUCCESS,
               "buffers given back: an image acquired, its fence signalled (%d)", back);
         vkDestroyFence(vk_dev, fence, NULL);
+    }
+
+    /* 10-bit, which zink asks for (a 10-bit EGL config) whether listed or
+     * not: the driver's own buffers of that kind, or refused with a reason -
+     * Android's swapchain would make buffers the window's reader doesn't
+     * take, and nothing would show. */
+    old = swapchain;
+    scci.imageFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    scci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    scci.oldSwapchain = old;
+    created = srv.buffers_created;
+    int commits = srv.commits;
+    r = vkCreateSwapchainKHR(vk_dev, &scci, NULL, &swapchain);
+    vkDestroySwapchainKHR(vk_dev, old, NULL);
+    if (deep && !no_linear) {
+        image_count = 16;
+        vkGetSwapchainImagesKHR(vk_dev, swapchain, &image_count, images);
+        right = 0;
+        for (int i = 0; i < 3 && r == VK_SUCCESS; i++) {
+            r = vk_frame(swapchain, images, k_colours[i][0], k_colours[i][1], k_colours[i][2]);
+            wl_display_roundtrip(display);
+            /* A2B10G10R10: red in the low 10 bits, green in the next 10 */
+            static const int k_bytes[3][3] = {{0xff, 0x03, 0x00}, {0x00, 0xfc, 0x0f}, {0x00, 0x00, 0xf0}};
+            right += shown(k_bytes[i][0], k_bytes[i][1], k_bytes[i][2]);
+        }
+        CHECK(r == VK_SUCCESS && srv.commits == commits + 3 && right == 3,
+              "a 10-bit swapchain: 3 frames shown in their colours (%d, %d right)", r, right);
+        CHECK(srv.buffers_created > created && srv.last_format == DRM_FORMAT_XBGR2101010 && srv.last_stride == 320 &&
+                  srv.buffers_unknown == 0,
+              "its buffers reach KWin as XBGR2101010 (opaque), %dx%d stride %d", srv.last_width, srv.last_height,
+              srv.last_stride);
+    } else {
+        CHECK(r == VK_ERROR_INITIALIZATION_FAILED, "a 10-bit swapchain this can't show: refused (%d)", r);
+        swapchain = VK_NULL_HANDLE;
     }
 
     vkDestroySwapchainKHR(vk_dev, swapchain, NULL);
