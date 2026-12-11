@@ -49,6 +49,10 @@ HAND = {
     "vkQueuePresentKHR",
     # ...and a swapchain of this driver's own images answers these itself.
     "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
+    # ...and its sRGB images, viewed as sRGB but plain RGBA themselves, get
+    # these commands' colours put right (wsi.c).
+    "vkCmdClearColorImage", "vkCmdBlitImage", "vkCmdBlitImage2", "vkCmdBlitImage2KHR",
+    "vkCmdResolveImage", "vkCmdResolveImage2", "vkCmdResolveImage2KHR",
 }
 # Functions of this driver alone, from a platform's header (their prototypes
 # are in vulkan.h): Android has none by these names.

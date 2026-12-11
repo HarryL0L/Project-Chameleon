@@ -28,7 +28,7 @@ KERNEL_SRC="shim/core/main.c shim/core/card.c shim/core/kms.c shim/core/link.c s
 # is generated: shim/vulkan/gen_vk.py), with the windows' code of the EGL
 # vendor and, like it, not linked to libchameleon.so.
 "$CC" $CFLAGS -shared -o "$OUT/libvulkan_chameleon.so" shim/vulkan/vulkan.c shim/vulkan/wsi.c shim/vendor/window.c \
-    shim/vendor/bridge.c -ldl -Wl,--version-script=shim/vulkan/vulkan.map -Wl,-soname,libvulkan_chameleon.so
+    shim/vendor/bridge.c -ldl -lm -Wl,--version-script=shim/vulkan/vulkan.map -Wl,-soname,libvulkan_chameleon.so
 # Chameleon's input method, started by the compositor (packaging/kwinrc).
 "$CC" $CFLAGS -o "$OUT/chameleon-ime" shim/ime/ime.c -ldl
 # The session's init: adopts and reaps the programs that detach in it.

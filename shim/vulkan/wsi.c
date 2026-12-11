@@ -44,9 +44,15 @@
  *    fence (core/dmabuf.c: the GPU isn't waited for here when the
  *    compositor asks for the fence), and shows the buffer.
  * Android's buffers are plain 8-bit RGBA, which Android's drivers don't
- * bring in as sRGB: an sRGB swapchain (or one used in ways a buffer can't
- * be) draws into images of the program's format, and presenting copies
- * each into its buffer on the GPU first. CHAMELEON_VULKAN_WSI=android keeps
+ * bring in as sRGB. An sRGB swapchain's images are those plain images made
+ * to be viewed as sRGB too (a mutable format), so what the program draws
+ * through its views is encoded as it expects; what acts on an image itself
+ * sees plain RGBA, so a clear is given its colour encoded, and a blit or
+ * resolve into or out of one goes through an sRGB image of the swapchain's,
+ * copied to or from (copies move bits, as they do between sRGB images). A
+ * driver that can't view the buffers as sRGB, or a swapchain used in ways a
+ * buffer can't be, draws into images of the program's format, and
+ * presenting copies each into its buffer on the GPU first. CHAMELEON_VULKAN_WSI=android keeps
  * to Android's swapchain; so does anything this can't set up, for 8-bit
  * RGBA (the window's reader takes nothing else: any other format is
  * refused, with the reason said, rather than shown as nothing).
@@ -54,6 +60,7 @@
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 
 #include "vulkan.h"
@@ -93,6 +100,9 @@ struct swapchain {
     int fifo;
     /* A swapchain of the driver's own images: */
     int own, copy, deep; /* deep: 10-bit buffers */
+    int srgb_view;       /* sRGB: plain images viewed as sRGB, no copy */
+    VkImage temp[2];     /* sRGB images for blits and resolves (srgb_view), made when needed */
+    VkDeviceMemory temp_memory[2];
     VkFormat format;
     uint32_t width, height, count, turn; /* turn: the image to try first */
     struct image images[OWN_IMAGES_MAX];
@@ -459,6 +469,14 @@ static void own_free(struct device *dev, struct swapchain *sc)
         /* The window keeps its own reference while the compositor holds it. */
         cham_window_put_buffer(im->ahb);
     }
+    for (int t = 0; t < 2; t++) {
+        if (sc->temp[t])
+            DEV_FN(&dev->o, vkDestroyImage)(d, sc->temp[t], NULL);
+        if (sc->temp_memory[t])
+            DEV_FN(&dev->o, vkFreeMemory)(d, sc->temp_memory[t], NULL);
+        sc->temp[t] = VK_NULL_HANDLE;
+        sc->temp_memory[t] = VK_NULL_HANDLE;
+    }
     if (sc->pool)
         DEV_FN(&dev->o, vkDestroyCommandPool)(d, sc->pool, NULL);
     if (sc->ready)
@@ -469,11 +487,14 @@ static void own_free(struct device *dev, struct swapchain *sc)
 }
 
 /* The format of the images on the buffers: 8-bit RGBA (also under an
- * sRGB swapchain, which is copied), or 10-bit. */
+ * sRGB swapchain), or 10-bit. */
 static VkFormat shown_format(const struct swapchain *sc)
 {
     return sc->deep ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
 }
+
+/* The formats an sRGB swapchain's plain images are viewed as. */
+static const VkFormat k_both[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
 
 /* One image: its buffer, brought into the driver, and when copying, an
  * image of the program's own to draw into. */
@@ -487,7 +508,12 @@ static VkResult own_image(struct device *dev, struct swapchain *sc, const VkSwap
     VkExternalMemoryImageCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
                                                 .handleTypes =
                                                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+    VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                        .viewFormatCount = 2, .pViewFormats = k_both};
+    if (sc->srgb_view)
+        external.pNext = &list;
     VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &external,
+                             .flags = sc->srgb_view ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
                              .imageType = VK_IMAGE_TYPE_2D, .format = shown_format(sc),
                              .extent = {sc->width, sc->height, 1}, .mipLevels = 1, .arrayLayers = 1,
                              .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
@@ -542,19 +568,23 @@ static VkResult own_image(struct device *dev, struct swapchain *sc, const VkSwap
 /* Why not, or NULL: the swapchain is made of the driver's own images. */
 /* The buffers are plain rows of pixels (see cham_window_new_buffer), so the
  * images on them are linear; ask the driver whether it draws into those. */
-static int own_linear_ok(struct device *dev, VkFormat format, VkImageUsageFlags usage)
+static int own_linear_ok(struct device *dev, VkFormat format, VkImageUsageFlags usage, int srgb_view)
 {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 query =
         INST_FN(&dev->physical->o, vkGetPhysicalDeviceImageFormatProperties2);
     if (!query)
         return 0;
+    VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                        .viewFormatCount = 2, .pViewFormats = k_both};
     VkPhysicalDeviceExternalImageFormatInfo external = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .pNext = srgb_view ? &list : NULL,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
     VkPhysicalDeviceImageFormatInfo2 fi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
                                            .pNext = &external, .format = format,
                                            .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_LINEAR,
-                                           .usage = usage};
+                                           .usage = usage,
+                                           .flags = srgb_view ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0};
     VkExternalImageFormatProperties ext_props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
     VkImageFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext_props};
     if (query(dev->physical->o.real, &fi, &props) != VK_SUCCESS)
@@ -579,7 +609,9 @@ static const char *own_create(struct device *dev, struct swapchain *sc, const Vk
     sc->format = info->imageFormat;
     sc->width = info->imageExtent.width;
     sc->height = info->imageExtent.height;
-    sc->copy = info->imageFormat != shown_format(sc) || (info->imageUsage & ~OWN_DIRECT_USAGE);
+    /* sRGB on the plain images themselves, viewed as sRGB (see the top). */
+    sc->srgb_view = info->imageFormat == VK_FORMAT_R8G8B8A8_SRGB && !(info->imageUsage & ~OWN_DIRECT_USAGE);
+    sc->copy = !sc->srgb_view && (info->imageFormat != shown_format(sc) || (info->imageUsage & ~OWN_DIRECT_USAGE));
     /* Enough for a program that draws faster than the compositor takes
      * frames never to wait for one (mailbox), as a Linux driver has. */
     uint32_t count = sc->fifo ? 3 : 5;
@@ -588,7 +620,11 @@ static const char *own_create(struct device *dev, struct swapchain *sc, const Vk
     if (count > OWN_IMAGES_MAX)
         return "too many images";
 
-    if (!own_linear_ok(dev, shown_format(sc), sc->copy ? OWN_SHOWN_USAGE : info->imageUsage))
+    if (sc->srgb_view && !own_linear_ok(dev, shown_format(sc), info->imageUsage, 1)) {
+        sc->srgb_view = 0; /* the driver can't view them as sRGB: copied */
+        sc->copy = 1;
+    }
+    if (!own_linear_ok(dev, shown_format(sc), sc->copy ? OWN_SHOWN_USAGE : info->imageUsage, 0))
         return "Android's driver can't draw into plain buffers";
 
     VkDevice d = dev->o.real;
@@ -822,7 +858,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateSwapchainKHR(VkDevice device, const 
         static int said;
         if (!said++)
             cham_log("vulkan: windows get this driver's own swapchains (%u images%s)", sc->count,
-                     sc->copy ? ", each copied into its buffer" : "");
+                     sc->copy ? ", each copied into its buffer" : sc->srgb_view ? ", sRGB through views" : "");
+        static int told;
+        if (pCreateInfo->imageFormat == VK_FORMAT_R8G8B8A8_SRGB && !told++)
+            cham_log("vulkan: an sRGB swapchain (image use 0x%x): %s", (unsigned)pCreateInfo->imageUsage,
+                     sc->srgb_view ? "drawn without a copy" : "each frame copied");
         sc->own = 1;
         sc->real = (VkSwapchainKHR)(uintptr_t)sc;
     } else if (s && pCreateInfo->imageFormat != VK_FORMAT_R8G8B8A8_UNORM &&
@@ -1035,4 +1075,290 @@ done:
         free(scs), free(android), free(android_index), free(android_results);
     }
     return result;
+}
+
+/* ---- the commands that act on an sRGB swapchain's plain images ----
+ *
+ * Drawing through views is sRGB already. What acts on an image itself sees
+ * plain RGBA: a clear would store its colour unencoded, a blit or resolve
+ * would neither decode the image as a source nor encode it as a target.
+ * Copies move bits, which is what they do with sRGB images too. */
+
+/* The sRGB swapchain whose plain image `image` is, or NULL. */
+static struct swapchain *srgb_owner(struct device *dev, VkImage image)
+{
+    struct swapchain *found = NULL;
+    pthread_mutex_lock(&dev->lock);
+    for (struct swapchain *sc = dev->swapchains; sc && !found; sc = sc->next)
+        if (sc->own && sc->srgb_view)
+            for (uint32_t i = 0; i < sc->count && !found; i++)
+                if (sc->images[i].shown == image)
+                    found = sc;
+    pthread_mutex_unlock(&dev->lock);
+    return found;
+}
+
+static float srgb_encode(float linear)
+{
+    if (!(linear > 0)) /* also NaN */
+        return 0;
+    if (linear >= 1)
+        return 1;
+    return linear <= 0.0031308f ? 12.92f * linear : 1.055f * powf(linear, 1 / 2.4f) - 0.055f;
+}
+
+/* The swapchain's sRGB image number `t` (0 for a source, 1 for a target),
+ * the size of its images, made the first time. */
+static VkImage srgb_temp(struct device *dev, struct swapchain *sc, int t)
+{
+    pthread_mutex_lock(&dev->lock);
+    VkImage image = sc->temp[t];
+    if (!image) {
+        VkDevice d = dev->o.real;
+        VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                 .format = VK_FORMAT_R8G8B8A8_SRGB, .extent = {sc->width, sc->height, 1},
+                                 .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                 .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                 .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        VkPhysicalDeviceMemoryProperties mem;
+        INST_FN(&dev->physical->o, vkGetPhysicalDeviceMemoryProperties)(dev->physical->o.real, &mem);
+        VkMemoryRequirements need;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (DEV_FN(&dev->o, vkCreateImage)(d, &ici, NULL, &image) == VK_SUCCESS) {
+            DEV_FN(&dev->o, vkGetImageMemoryRequirements)(d, image, &need);
+            VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                        .allocationSize = need.size,
+                                        .memoryTypeIndex = memory_type(&mem, need.memoryTypeBits)};
+            if (DEV_FN(&dev->o, vkAllocateMemory)(d, &mai, NULL, &memory) != VK_SUCCESS ||
+                DEV_FN(&dev->o, vkBindImageMemory)(d, image, memory, 0) != VK_SUCCESS) {
+                if (memory)
+                    DEV_FN(&dev->o, vkFreeMemory)(d, memory, NULL);
+                DEV_FN(&dev->o, vkDestroyImage)(d, image, NULL);
+                image = VK_NULL_HANDLE;
+                memory = VK_NULL_HANDLE;
+            }
+        } else {
+            image = VK_NULL_HANDLE;
+        }
+        sc->temp[t] = image;
+        sc->temp_memory[t] = memory;
+        if (!image)
+            cham_log("vulkan: no sRGB image for a blit on an sRGB window: its colours come out wrong");
+    }
+    pthread_mutex_unlock(&dev->lock);
+    return image;
+}
+
+/* A sRGB image of ours, its earlier use done, becomes a transfer target
+ * (its contents dropped), or the target it was becomes a source. */
+static void temp_barrier(struct cmd *c, VkImage image, int to_source)
+{
+    VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                              .srcAccessMask = to_source ? VK_ACCESS_TRANSFER_WRITE_BIT
+                                                         : VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                              .dstAccessMask = to_source ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT,
+                              .oldLayout = to_source ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                              .newLayout = to_source ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                                     : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image,
+                              .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    DEV_FN(&c->o, vkCmdPipelineBarrier)(c->o.real, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                        0, NULL, 0, NULL, 1, &b);
+}
+
+/* The rectangle two corners of a blit span, as a copy region between the
+ * same place of two images of one size. */
+static VkImageCopy rect_copy(const VkOffset3D corner[2], VkImageSubresourceLayers layers)
+{
+    int32_t x0 = corner[0].x < corner[1].x ? corner[0].x : corner[1].x;
+    int32_t x1 = corner[0].x < corner[1].x ? corner[1].x : corner[0].x;
+    int32_t y0 = corner[0].y < corner[1].y ? corner[0].y : corner[1].y;
+    int32_t y1 = corner[0].y < corner[1].y ? corner[1].y : corner[0].y;
+    layers.mipLevel = 0;
+    VkImageCopy copy = {.srcSubresource = layers, .srcOffset = {x0, y0, 0}, .dstSubresource = layers,
+                        .dstOffset = {x0, y0, 0}, .extent = {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0), 1}};
+    return copy;
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image,
+                                                    VkImageLayout imageLayout, const VkClearColorValue *pColor,
+                                                    uint32_t rangeCount, const VkImageSubresourceRange *pRanges)
+{
+    struct cmd *c = (struct cmd *)commandBuffer;
+    VkClearColorValue encoded;
+    if (pColor && srgb_owner(c->device, image)) {
+        encoded = *pColor;
+        for (int k = 0; k < 3; k++)
+            encoded.float32[k] = srgb_encode(pColor->float32[k]);
+        pColor = &encoded;
+    }
+    DEV_FN(&c->o, vkCmdClearColorImage)(c->o.real, image, imageLayout, pColor, rangeCount, pRanges);
+}
+
+/* A blit (resolve: filter < 0, regions are VkImageResolve) with sRGB images
+ * of ours standing in for the swapchain's plain ones: a source is copied
+ * into one first, a target is blitted into one and copied out of it. */
+static void blit(struct cmd *c, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout,
+                 uint32_t n, const VkImageBlit *blits, const VkImageResolve *resolves, int filter)
+{
+    struct device *dev = c->device;
+    struct swapchain *from = filter >= 0 ? srgb_owner(dev, src) : NULL; /* a resolve's source is multisampled */
+    struct swapchain *to = srgb_owner(dev, dst);
+    VkImage src_temp = from ? srgb_temp(dev, from, 0) : VK_NULL_HANDLE;
+    VkImage dst_temp = to ? srgb_temp(dev, to, 1) : VK_NULL_HANDLE;
+    VkImage s = src_temp ? src_temp : src, t = dst_temp ? dst_temp : dst;
+    VkImageLayout sl = src_temp ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : src_layout;
+    VkImageLayout tl = dst_temp ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : dst_layout;
+    VkImageSubresourceLayers one = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+
+    if (src_temp) {
+        temp_barrier(c, src_temp, 0);
+        for (uint32_t i = 0; i < n; i++) {
+            VkImageCopy copy = rect_copy(blits[i].srcOffsets, one);
+            if (copy.extent.width && copy.extent.height)
+                DEV_FN(&c->o, vkCmdCopyImage)(c->o.real, src, src_layout, src_temp,
+                                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        }
+        temp_barrier(c, src_temp, 1);
+    }
+    if (dst_temp)
+        temp_barrier(c, dst_temp, 0);
+    if (filter >= 0) {
+        VkImageBlit *b = malloc(n * sizeof *b);
+        if (!b)
+            return;
+        for (uint32_t i = 0; i < n; i++) {
+            b[i] = blits[i];
+            if (src_temp)
+                b[i].srcSubresource = one;
+            if (dst_temp)
+                b[i].dstSubresource = one;
+        }
+        DEV_FN(&c->o, vkCmdBlitImage)(c->o.real, s, sl, t, tl, n, b, (VkFilter)filter);
+        free(b);
+    } else {
+        VkImageResolve *r = malloc(n * sizeof *r);
+        if (!r)
+            return;
+        for (uint32_t i = 0; i < n; i++) {
+            r[i] = resolves[i];
+            if (dst_temp)
+                r[i].dstSubresource = one;
+        }
+        DEV_FN(&c->o, vkCmdResolveImage)(c->o.real, s, sl, t, tl, n, r);
+        free(r);
+    }
+    if (dst_temp) {
+        temp_barrier(c, dst_temp, 1);
+        for (uint32_t i = 0; i < n; i++) {
+            VkOffset3D corner[2];
+            if (filter >= 0) {
+                corner[0] = blits[i].dstOffsets[0];
+                corner[1] = blits[i].dstOffsets[1];
+            } else {
+                corner[0] = resolves[i].dstOffset;
+                corner[1] = (VkOffset3D){resolves[i].dstOffset.x + (int32_t)resolves[i].extent.width,
+                                         resolves[i].dstOffset.y + (int32_t)resolves[i].extent.height, 1};
+            }
+            VkImageCopy copy = rect_copy(corner, one);
+            copy.dstSubresource = filter >= 0 ? blits[i].dstSubresource : resolves[i].dstSubresource;
+            if (copy.extent.width && copy.extent.height)
+                DEV_FN(&c->o, vkCmdCopyImage)(c->o.real, dst_temp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                                              dst_layout, 1, &copy);
+        }
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage srcImage,
+                                              VkImageLayout srcImageLayout, VkImage dstImage,
+                                              VkImageLayout dstImageLayout, uint32_t regionCount,
+                                              const VkImageBlit *pRegions, VkFilter filter)
+{
+    struct cmd *c = (struct cmd *)commandBuffer;
+    if (!srgb_owner(c->device, srcImage) && !srgb_owner(c->device, dstImage)) {
+        DEV_FN(&c->o, vkCmdBlitImage)(c->o.real, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount,
+                                      pRegions, filter);
+        return;
+    }
+    blit(c, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, NULL, (int)filter);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage(VkCommandBuffer commandBuffer, VkImage srcImage,
+                                                 VkImageLayout srcImageLayout, VkImage dstImage,
+                                                 VkImageLayout dstImageLayout, uint32_t regionCount,
+                                                 const VkImageResolve *pRegions)
+{
+    struct cmd *c = (struct cmd *)commandBuffer;
+    if (!srgb_owner(c->device, dstImage)) {
+        DEV_FN(&c->o, vkCmdResolveImage)(c->o.real, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount,
+                                         pRegions);
+        return;
+    }
+    blit(c, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, NULL, pRegions, -1);
+}
+
+/* The same in Vulkan 1.3's form: put into 1.0's when it concerns ours. */
+static void blit2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *info, PFN_vkCmdBlitImage2 real)
+{
+    struct cmd *c = (struct cmd *)commandBuffer;
+    if (!srgb_owner(c->device, info->srcImage) && !srgb_owner(c->device, info->dstImage)) {
+        real(c->o.real, info);
+        return;
+    }
+    VkImageBlit *b = malloc(info->regionCount * sizeof *b);
+    if (!b)
+        return;
+    for (uint32_t i = 0; i < info->regionCount; i++) {
+        const VkImageBlit2 *r = &info->pRegions[i];
+        b[i] = (VkImageBlit){r->srcSubresource, {r->srcOffsets[0], r->srcOffsets[1]}, r->dstSubresource,
+                             {r->dstOffsets[0], r->dstOffsets[1]}};
+    }
+    blit(c, info->srcImage, info->srcImageLayout, info->dstImage, info->dstImageLayout, info->regionCount, b, NULL,
+         (int)info->filter);
+    free(b);
+}
+
+static void resolve2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *info, PFN_vkCmdResolveImage2 real)
+{
+    struct cmd *c = (struct cmd *)commandBuffer;
+    if (!srgb_owner(c->device, info->dstImage)) {
+        real(c->o.real, info);
+        return;
+    }
+    VkImageResolve *r = malloc(info->regionCount * sizeof *r);
+    if (!r)
+        return;
+    for (uint32_t i = 0; i < info->regionCount; i++) {
+        const VkImageResolve2 *q = &info->pRegions[i];
+        r[i] = (VkImageResolve){q->srcSubresource, q->srcOffset, q->dstSubresource, q->dstOffset, q->extent};
+    }
+    blit(c, info->srcImage, info->srcImageLayout, info->dstImage, info->dstImageLayout, info->regionCount, NULL, r,
+         -1);
+    free(r);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pBlitImageInfo)
+{
+    blit2(commandBuffer, pBlitImageInfo, DEV_FN(&((struct cmd *)commandBuffer)->o, vkCmdBlitImage2));
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage2KHR(VkCommandBuffer commandBuffer,
+                                                  const VkBlitImageInfo2 *pBlitImageInfo)
+{
+    blit2(commandBuffer, pBlitImageInfo, DEV_FN(&((struct cmd *)commandBuffer)->o, vkCmdBlitImage2KHR));
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage2(VkCommandBuffer commandBuffer,
+                                                  const VkResolveImageInfo2 *pResolveImageInfo)
+{
+    resolve2(commandBuffer, pResolveImageInfo, DEV_FN(&((struct cmd *)commandBuffer)->o, vkCmdResolveImage2));
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage2KHR(VkCommandBuffer commandBuffer,
+                                                     const VkResolveImageInfo2 *pResolveImageInfo)
+{
+    resolve2(commandBuffer, pResolveImageInfo, DEV_FN(&((struct cmd *)commandBuffer)->o, vkCmdResolveImage2KHR));
 }

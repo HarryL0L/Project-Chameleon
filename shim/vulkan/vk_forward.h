@@ -750,6 +750,9 @@ VKAPI_ATTR void VKAPI_CALL cham_vkDestroyCommandPool(VkDevice device, VkCommandP
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkAllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo, VkCommandBuffer* pCommandBuffers);
 VKAPI_ATTR void VKAPI_CALL cham_vkFreeCommandBuffers(VkDevice device, VkCommandPool commandPool, uint32_t commandBufferCount, const VkCommandBuffer* pCommandBuffers);
 VKAPI_ATTR void VKAPI_CALL cham_vkCmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCount, const VkCommandBuffer* pCommandBuffers);
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearColorValue* pColor, uint32_t rangeCount, const VkImageSubresourceRange* pRanges);
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageBlit* pRegions, VkFilter filter);
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageResolve* pRegions);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumerateInstanceVersion(uint32_t* pApiVersion);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumeratePhysicalDeviceGroups(VkInstance instance, uint32_t* pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties);
@@ -757,6 +760,8 @@ VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceQueue2(VkDevice device, const VkDevic
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkSetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t data);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t* pData);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence);
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo);
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2* pResolveImageInfo);
 VKAPI_ATTR void VKAPI_CALL cham_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* pSurfaceCapabilities);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, uint32_t* pSurfaceFormatCount, VkSurfaceFormatKHR* pSurfaceFormats);
@@ -770,6 +775,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImage2KHR(VkDevice device, cons
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance, uint32_t* pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence);
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage2KHR(VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo);
+VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage2KHR(VkCommandBuffer commandBuffer, const VkResolveImageInfo2* pResolveImageInfo);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkSetPrivateDataEXT(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t data);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPrivateDataEXT(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t* pData);
 VKAPI_ATTR void VKAPI_CALL cham_vkCmdPreprocessGeneratedCommandsEXT(VkCommandBuffer commandBuffer, const VkGeneratedCommandsInfoEXT* pGeneratedCommandsInfo, VkCommandBuffer stateCommandBuffer);
@@ -1196,11 +1203,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkCmdBindDescriptorSets(VkCommandBuffer c
     struct dev_obj *o = (struct dev_obj *)commandBuffer;
     ((PFN_vkCmdBindDescriptorSets)o->t->fn[D_vkCmdBindDescriptorSets])((VkCommandBuffer)o->real, pipelineBindPoint, layout, firstSet, descriptorSetCount, pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
 }
-static VKAPI_ATTR void VKAPI_CALL cham_vkCmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearColorValue* pColor, uint32_t rangeCount, const VkImageSubresourceRange* pRanges)
-{
-    struct dev_obj *o = (struct dev_obj *)commandBuffer;
-    ((PFN_vkCmdClearColorImage)o->t->fn[D_vkCmdClearColorImage])((VkCommandBuffer)o->real, image, imageLayout, pColor, rangeCount, pRanges);
-}
 static VKAPI_ATTR void VKAPI_CALL cham_vkCmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
     struct dev_obj *o = (struct dev_obj *)commandBuffer;
@@ -1336,11 +1338,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkCmdDrawIndexedIndirect(VkCommandBuffer 
     struct dev_obj *o = (struct dev_obj *)commandBuffer;
     ((PFN_vkCmdDrawIndexedIndirect)o->t->fn[D_vkCmdDrawIndexedIndirect])((VkCommandBuffer)o->real, buffer, offset, drawCount, stride);
 }
-static VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageBlit* pRegions, VkFilter filter)
-{
-    struct dev_obj *o = (struct dev_obj *)commandBuffer;
-    ((PFN_vkCmdBlitImage)o->t->fn[D_vkCmdBlitImage])((VkCommandBuffer)o->real, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, filter);
-}
 static VKAPI_ATTR void VKAPI_CALL cham_vkCmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearDepthStencilValue* pDepthStencil, uint32_t rangeCount, const VkImageSubresourceRange* pRanges)
 {
     struct dev_obj *o = (struct dev_obj *)commandBuffer;
@@ -1350,11 +1347,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkCmdClearAttachments(VkCommandBuffer com
 {
     struct dev_obj *o = (struct dev_obj *)commandBuffer;
     ((PFN_vkCmdClearAttachments)o->t->fn[D_vkCmdClearAttachments])((VkCommandBuffer)o->real, attachmentCount, pAttachments, rectCount, pRects);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageResolve* pRegions)
-{
-    struct dev_obj *o = (struct dev_obj *)commandBuffer;
-    ((PFN_vkCmdResolveImage)o->t->fn[D_vkCmdResolveImage])((VkCommandBuffer)o->real, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkCmdBeginRenderPass(VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin, VkSubpassContents contents)
 {
@@ -1630,16 +1622,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkCmdWaitEvents2(VkCommandBuffer commandB
 {
     struct dev_obj *o = (struct dev_obj *)commandBuffer;
     ((PFN_vkCmdWaitEvents2)o->t->fn[D_vkCmdWaitEvents2])((VkCommandBuffer)o->real, eventCount, pEvents, pDependencyInfos);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo)
-{
-    struct dev_obj *o = (struct dev_obj *)commandBuffer;
-    ((PFN_vkCmdBlitImage2)o->t->fn[D_vkCmdBlitImage2])((VkCommandBuffer)o->real, pBlitImageInfo);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2* pResolveImageInfo)
-{
-    struct dev_obj *o = (struct dev_obj *)commandBuffer;
-    ((PFN_vkCmdResolveImage2)o->t->fn[D_vkCmdResolveImage2])((VkCommandBuffer)o->real, pResolveImageInfo);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkCmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo* pRenderingInfo)
 {
@@ -2395,16 +2377,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkCmdCopyImageToBuffer2KHR(VkCommandBuffe
 {
     struct dev_obj *o = (struct dev_obj *)commandBuffer;
     ((PFN_vkCmdCopyImageToBuffer2KHR)o->t->fn[D_vkCmdCopyImageToBuffer2KHR])((VkCommandBuffer)o->real, pCopyImageToBufferInfo);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage2KHR(VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo)
-{
-    struct dev_obj *o = (struct dev_obj *)commandBuffer;
-    ((PFN_vkCmdBlitImage2KHR)o->t->fn[D_vkCmdBlitImage2KHR])((VkCommandBuffer)o->real, pBlitImageInfo);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage2KHR(VkCommandBuffer commandBuffer, const VkResolveImageInfo2* pResolveImageInfo)
-{
-    struct dev_obj *o = (struct dev_obj *)commandBuffer;
-    ((PFN_vkCmdResolveImage2KHR)o->t->fn[D_vkCmdResolveImage2KHR])((VkCommandBuffer)o->real, pResolveImageInfo);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkCmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer, VkDeviceAddress indirectDeviceAddress)
 {

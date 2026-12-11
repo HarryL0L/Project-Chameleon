@@ -66,6 +66,7 @@ static struct {
 /* What the tests read: buffers brought in, Android swapchains made. */
 struct fake_vulkan_state {
     int buffers_imported, android_swapchains, sync_files;
+    int srgb_viewable; /* Android buffers' images that may be viewed as sRGB */
 } fake_vulkan_state;
 
 static void load(void)
@@ -570,6 +571,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device, const VkImag
     VkImageCreateInfo mine = *info;
     mine.pNext = external->pNext;
     mine.tiling = VK_IMAGE_TILING_LINEAR; /* memory this file reads */
+    const VkImageFormatListCreateInfo *list = in_chain(external->pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
+    if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && list)
+        for (uint32_t i = 0; i < list->viewFormatCount; i++)
+            if (list->pViewFormats[i] == VK_FORMAT_R8G8B8A8_SRGB)
+                fake_vulkan_state.srgb_viewable++;
     VkResult r = DEVICE_FN(device, vkCreateImage)(device, &mine, allocator, image);
     if (r != VK_SUCCESS)
         return r;

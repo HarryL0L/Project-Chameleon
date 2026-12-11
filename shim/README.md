@@ -238,8 +238,13 @@ over, whoever reads it; see the buffers' fences below).
   semaphores and a semaphore whose sync file goes with the buffer as its
   fence, and the buffer goes to the compositor as it is, shared through the
   render node (`vendor/window.c`). Android's buffers aren't sRGB, so an sRGB
-  swapchain (or one used as a storage image) draws into images of its own
-  format, each copied into its buffer on the GPU when presented. Where
+  swapchain's images are the plain ones made to be viewed as sRGB too: what
+  is drawn through views is encoded, a clear of an image itself gets its
+  colour encoded, and a blit or resolve into or out of one goes through an
+  sRGB image of the driver's (copies move bits, as between sRGB images).
+  Where the driver can't view the buffers as sRGB, or a swapchain is used
+  as a storage image, the program draws into images of its own format,
+  each copied into its buffer on the GPU when presented. Where
   Android's driver can't bring buffers in or give sync files, and with
   `CHAMELEON_VULKAN_WSI=android`, the swapchain is Android's own on the same
   kind of window an EGL surface has (an `AImageReader`), each presented

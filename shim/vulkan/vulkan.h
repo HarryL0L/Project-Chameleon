@@ -137,6 +137,7 @@ struct queue {
 
 struct cmd {
     struct dev_obj o;
+    struct device *device;
     VkCommandPool pool;
     struct cmd *prev, *next;
 };

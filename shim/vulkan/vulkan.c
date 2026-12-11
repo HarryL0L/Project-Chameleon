@@ -920,6 +920,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkAllocateCommandBuffers(VkDevice device,
         c->o.loader = ICD_LOADER_MAGIC;
         c->o.real = pCommandBuffers[i];
         c->o.t = &dev->table;
+        c->device = dev;
         c->pool = pAllocateInfo->commandPool;
         c->prev = NULL;
         c->next = dev->cmds;
