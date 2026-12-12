@@ -314,7 +314,7 @@ wayland_test "$OUT/runtime-wl4" "" CHAMELEON_SYNC_WAIT=1 FENCE_TEST_FORCE_WAIT=1
 # everything there is to ask.
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fPIC -fvisibility=hidden -Ishim/include \
     -Ishim/include/libdrm $(pkg-config --cflags libdrm) -shared -o "$OUT/libvulkan_chameleon.so" \
-    shim/vulkan/vulkan.c shim/vulkan/wsi.c shim/vendor/window.c shim/vendor/bridge.c -ldl -lpthread \
+    shim/vulkan/vulkan.c shim/vulkan/wsi.c shim/vendor/window.c shim/vendor/bridge.c -ldl -lm -lpthread \
     -Wl,--version-script=shim/vulkan/vulkan.map
 cc -O1 -g -Wall -Wextra -fPIC -shared -o "$OUT/fake_android_vulkan.so" shim/test/fake_android_vulkan.c -ldl
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -o "$OUT/vulkan_test" shim/test/vulkan_test.c -lvulkan -ldl
@@ -426,6 +426,13 @@ if ! vulkan_window "$OUT/runtime-vkw2" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_valid
     exit 1
 fi
 grep "PASSED" "$OUT/vulkan-window-validation.log" | sed 's/^/  (validation layer) /'
+# ...and on Android's own swapchain, as CHAMELEON_VULKAN_WSI=android keeps to.
+vulkan_window "$OUT/runtime-vkw3" CHAMELEON_VULKAN_WSI=android
+# ...and when the driver can't draw into the plain buffers the own swapchain
+# has, Android's swapchain again.
+vulkan_window "$OUT/runtime-vkw4" FAKE_NO_LINEAR=1
+# ...and on a phone that makes no 10-bit buffers: none offered, none made.
+vulkan_window "$OUT/runtime-vkw5" FAKE_AHB_NO_DEEP=1
 # ...and on X11: the frames go to an X server (a stand-in with DRI3 and
 # Present) as pixmaps of the session's buffers.
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -o "$OUT/x11_window_test" shim/test/x11_window_test.c \
@@ -447,6 +454,7 @@ if ! x11_window "$OUT/runtime-x112" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validati
     exit 1
 fi
 grep "PASSED" "$OUT/x11-window-validation.log" | sed 's/^/  (validation layer) /'
+x11_window "$OUT/runtime-x113" CHAMELEON_VULKAN_WSI=android
 # Android's own libraries are opened through Termux's namespace helper where
 # $PREFIX has one (a stand-in here, which writes down what it is asked for):
 # those of the EGL vendor, of gbm and the windows, the Vulkan driver's, and

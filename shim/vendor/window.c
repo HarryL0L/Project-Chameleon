@@ -60,7 +60,7 @@ typedef struct {
  * the compositor and the kernel's checks are told (as libchameleon.so does). */
 static uint32_t pitch_of(const ahb_desc *d)
 {
-    return (d->stride ? d->stride : d->width) * 4;
+    return (d->stride ? d->stride : d->width) * 4; /* 8-bit RGBA and 10-bit RGBA: 4 bytes a pixel */
 }
 typedef struct {
     int version, numFds, numInts;
@@ -72,13 +72,19 @@ typedef struct ANativeWindow ANativeWindow;
 
 #define AHB_FORMAT_R8G8B8A8 1
 #define AHB_FORMAT_R8G8B8X8 2
+#define AHB_FORMAT_R10G10B10A2 0x2b
 #define AHB_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
+#define AHB_USAGE_GPU_COLOR_OUTPUT (1ULL << 9)
+#define AHB_USAGE_CPU_READ_RARELY 2ULL
+#define AHB_USAGE_CPU_WRITE_RARELY (2ULL << 4)
 #define AMEDIA_OK 0
 #define AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE (-30001)
 #define AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED (-30002)
 
 static struct {
+    int (*allocate)(const ahb_desc *, AHardwareBuffer **); /* only for buffers of a caller's own */
     void (*describe)(const AHardwareBuffer *, ahb_desc *);
+    int (*is_supported)(const ahb_desc *);
     const native_handle *(*get_native_handle)(const AHardwareBuffer *);
     void (*acquire)(AHardwareBuffer *);
     void (*release)(AHardwareBuffer *);
@@ -110,7 +116,9 @@ static int load_android(void)
     void *nw = open_system_lib("CHAMELEON_ANDROID_NATIVEWINDOW", "libnativewindow.so");
     void *media = open_system_lib("CHAMELEON_ANDROID_MEDIANDK", "libmediandk.so");
 #define A(lib, field, name) (*(void **)&android.field = lib ? dlsym(lib, name) : NULL)
+    A(nw, allocate, "AHardwareBuffer_allocate");
     A(nw, describe, "AHardwareBuffer_describe");
+    A(nw, is_supported, "AHardwareBuffer_isSupported");
     A(nw, get_native_handle, "AHardwareBuffer_getNativeHandle");
     A(nw, acquire, "AHardwareBuffer_acquire");
     A(nw, release, "AHardwareBuffer_release");
@@ -169,6 +177,12 @@ static struct {
     int (*dispatch_queue)(struct wl_display *, struct wl_event_queue *);
     int (*flush)(struct wl_display *);
     int (*get_error)(struct wl_display *);
+    /* For waiting with a time limit: optional (without them, a wait has none). */
+    int (*prepare_read_queue)(struct wl_display *, struct wl_event_queue *);
+    int (*read_events)(struct wl_display *);
+    void (*cancel_read)(struct wl_display *);
+    int (*get_fd)(struct wl_display *);
+    int (*dispatch_queue_pending)(struct wl_display *, struct wl_event_queue *);
     struct wl_display *(*display_connect)(const char *);
     const struct wl_interface *registry_iface, *buffer_iface, *callback_iface;
 } wl;
@@ -209,6 +223,11 @@ static int load_wayland(void)
     W(dispatch_queue, "wl_display_dispatch_queue");
     W(flush, "wl_display_flush");
     W(get_error, "wl_display_get_error");
+    W(prepare_read_queue, "wl_display_prepare_read_queue");
+    W(read_events, "wl_display_read_events");
+    W(cancel_read, "wl_display_cancel_read");
+    W(get_fd, "wl_display_get_fd");
+    W(dispatch_queue_pending, "wl_display_dispatch_queue_pending");
     W(display_connect, "wl_display_connect");
     W(registry_iface, "wl_registry_interface");
     W(buffer_iface, "wl_buffer_interface");
@@ -282,6 +301,7 @@ static struct {
     void *(*poll_special)(xcb_connection_t *, xcb_special_event_t *);
     xcb_generic_error_t *(*request_check)(xcb_connection_t *, xcb_cookie_t);
     void (*discard_reply)(xcb_connection_t *, unsigned int);
+    int (*get_fd)(xcb_connection_t *); /* optional, as Wayland's above */
     xcb_extension_t *dri3_id;
     xcb_cookie_t (*dri3_query_version)(xcb_connection_t *, uint32_t, uint32_t);
     xcb_version_reply_t *(*dri3_query_version_reply)(xcb_connection_t *, xcb_cookie_t, xcb_generic_error_t **);
@@ -337,6 +357,7 @@ static int load_xcb(void)
     X(core, poll_special, "xcb_poll_for_special_event");
     X(core, request_check, "xcb_request_check");
     X(core, discard_reply, "xcb_discard_reply");
+    X(core, get_fd, "xcb_get_file_descriptor");
     X(dri3, dri3_id, "xcb_dri3_id");
     X(dri3, dri3_query_version, "xcb_dri3_query_version");
     X(dri3, dri3_query_version_reply, "xcb_dri3_query_version_reply");
@@ -545,7 +566,7 @@ static struct cham_bo *share_buffer(AHardwareBuffer *ahb, const native_handle *n
 #define MAX_BUFFERS (64 + READER_IMAGES)
 
 struct buffer {
-    AHardwareBuffer *ahb; /* the reader owns it */
+    AHardwareBuffer *ahb; /* the reader's, or the caller's own (the bo holds a reference) */
     dev_t dev;
     ino_t ino;            /* its dmabuf: what tells buffers apart */
     int width, height;
@@ -555,7 +576,8 @@ struct buffer {
     uint32_t pixmap;      /* an X11 window's: the buffer as a DRI3 pixmap */
     struct cham_bo *bo;   /* shared with the session... */
     uint32_t handle;      /* ...as this GEM handle on the render node */
-    AImage *image;        /* held while the compositor uses the buffer */
+    AImage *image;        /* the reader's: held while the compositor uses the buffer */
+    int out;              /* with the compositor (or X server): not released yet */
 };
 
 struct cham_window {
@@ -610,6 +632,7 @@ static void buffer_release(void *data, struct wl_proxy *wl_buffer)
         android.image_delete(b->image);
         b->image = NULL;
     }
+    b->out = 0;
 }
 
 static void (*k_buffer_listener[])(void) = {(void (*)(void))buffer_release};
@@ -669,7 +692,7 @@ struct cham_window *cham_window_create(void *wl_display, void *wl_surface, int w
 
 /* ---- X11 windows ---- */
 
-static void x11_poll(struct cham_window *s);
+static int x11_poll(struct cham_window *s);
 
 /* The X server behind a connection shows its clients' buffers (DRI3 1.0 to
  * make them pixmaps, Present 1.0 to show those): asked once per connection. */
@@ -855,11 +878,16 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
     struct stat st;
     if (dmabuf < 0 || fstat(dmabuf, &st) != 0)
         return NULL;
+    /* A 10-bit buffer (a 10-bit swapchain's) is told as one, with or
+     * without alpha as the window's 8-bit ones are. */
+    uint32_t format = s->drm_format;
+    if (desc.format == AHB_FORMAT_R10G10B10A2)
+        format = format == DRM_FORMAT_XBGR8888 ? DRM_FORMAT_XBGR2101010 : DRM_FORMAT_ABGR2101010;
     struct buffer *free_slot = NULL;
     for (int i = 0; i < MAX_BUFFERS; i++) {
         struct buffer *b = &s->buffers[i];
         if (b->ahb && b->dev == st.st_dev && b->ino == st.st_ino) {
-            if (b->drm_format == s->drm_format) {
+            if (b->drm_format == format) {
                 b->serial = s->serial; /* one of the set in use */
                 return b;
             }
@@ -873,7 +901,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
         return NULL;
     }
     uint32_t handle = 0;
-    struct cham_bo *bo = share_buffer(ahb, nh, &desc, s->drm_format, &handle);
+    struct cham_bo *bo = share_buffer(ahb, nh, &desc, format, &handle);
     if (!bo) {
         cham_log("wayland: cannot share a buffer with the session");
         return NULL;
@@ -890,7 +918,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
                          (uint32_t)(DRM_FORMAT_MOD_INVALID >> 32),
                          (uint32_t)(DRM_FORMAT_MOD_INVALID & 0xffffffff));
         wl_buffer = wl.marshal_flags(params, PARAMS_CREATE_IMMED, wl.buffer_iface, wl.get_version(params), 0, NULL,
-                                     (int32_t)width, (int32_t)height, s->drm_format, 0u);
+                                     (int32_t)width, (int32_t)height, format, 0u);
         wl.marshal_flags(params, PARAMS_DESTROY, NULL, wl.get_version(params), WL_MARSHAL_FLAG_DESTROY);
     } else {
         /* DRI3 1.0: one plane in the driver's own layout, which the X
@@ -921,7 +949,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
     b->width = width;
     b->height = height;
     b->serial = s->serial;
-    b->drm_format = s->drm_format;
+    b->drm_format = format;
     b->bo = bo;
     b->handle = handle;
     b->wl_buffer = wl_buffer;
@@ -937,7 +965,7 @@ static void reap_old_sets(struct cham_window *s)
 {
     for (int i = 0; i < MAX_BUFFERS; i++) {
         struct buffer *b = &s->buffers[i];
-        if (b->ahb && !b->image && b->serial != s->serial)
+        if (b->ahb && !b->out && b->serial != s->serial)
             buffer_free(s, b);
     }
 }
@@ -963,22 +991,27 @@ static void x11_event(struct cham_window *s, const uint8_t *ev)
         memcpy(&pixmap, ev + 24, 4);
         for (int i = 0; i < MAX_BUFFERS; i++) {
             struct buffer *b = &s->buffers[i];
-            if (b->pixmap == pixmap && b->image) { /* the server is done with it: back to the reader */
-                android.image_delete(b->image);
+            if (b->pixmap == pixmap) { /* the server is done with it: back to the reader, or the caller */
+                if (b->image)
+                    android.image_delete(b->image);
                 b->image = NULL;
+                b->out = 0;
             }
         }
     }
 }
 
 /* The events already here, without waiting. */
-static void x11_poll(struct cham_window *s)
+static int x11_poll(struct cham_window *s)
 {
     void *ev;
+    int n = 0;
     while ((ev = xcb.poll_special(s->x.c, s->x.events))) {
         x11_event(s, ev);
         free(ev);
+        n++;
     }
+    return n;
 }
 
 /* Waits for the next of the window's events and handles it. */
@@ -1010,6 +1043,9 @@ int cham_window_wait_frame(struct cham_window *s)
     return 0;
 }
 
+static int show(struct cham_window *s, struct buffer *b, int fence, int callback, int dx, int dy, const int *rects,
+                int n, int bottom_left, int *width, int *height);
+
 int cham_window_commit(struct cham_window *s, int callback, int dx, int dy, const int *rects, int n,
                        int bottom_left, int *width, int *height)
 {
@@ -1040,6 +1076,15 @@ int cham_window_commit(struct cham_window *s, int callback, int dx, int dy, cons
     if (b->image) /* can't happen: the reader hands out a buffer once */
         android.image_delete(b->image);
     b->image = image;
+    return show(s, b, fence, callback, dx, dy, rects, n, bottom_left, width, height);
+}
+
+/* Shows buffer `b` as the window's next frame. fence: the end of its GPU
+ * work (taken over), or -1. */
+static int show(struct cham_window *s, struct buffer *b, int fence, int callback, int dx, int dy, const int *rects,
+                int n, int bottom_left, int *width, int *height)
+{
+    b->out = 1;
     /* The fence of the frame's GPU work goes with the buffer, as a driver's
      * does on Linux, for a compositor that asks for it (core/dmabuf.c).
      * Nothing makes a reader wait that doesn't ask, so for those, and for
@@ -1097,6 +1142,114 @@ int cham_window_commit(struct cham_window *s, int callback, int dx, int dy, cons
     wl.marshal_flags(s->wl_surface, SURFACE_COMMIT, NULL, s->surface_version, 0);
     wl.flush(s->d->wl);
     reap_old_sets(s);
+    return 0;
+}
+
+/* ---- buffers of a caller's own (a Vulkan swapchain's images) ---- */
+
+/* Rare CPU use makes gralloc keep plain rows of pixels: a driver loaded
+ * below ours (a Mesa build) can't read the GPU-only layout gralloc would
+ * pick otherwise. */
+static ahb_desc own_desc(int width, int height, int deep)
+{
+    return (ahb_desc){.width = (uint32_t)width, .height = (uint32_t)height, .layers = 1,
+                      .format = deep ? AHB_FORMAT_R10G10B10A2 : AHB_FORMAT_R8G8B8A8,
+                      .usage = AHB_USAGE_GPU_SAMPLED_IMAGE | AHB_USAGE_GPU_COLOR_OUTPUT |
+                               AHB_USAGE_CPU_READ_RARELY | AHB_USAGE_CPU_WRITE_RARELY};
+}
+
+int cham_window_deep_buffers(void)
+{
+    if (!cham_window_available() || !android.is_supported)
+        return 0;
+    ahb_desc desc = own_desc(64, 64, 1);
+    return android.is_supported(&desc) != 0;
+}
+
+void *cham_window_new_buffer(int width, int height, int deep)
+{
+    if (!cham_window_available() || !android.allocate)
+        return NULL;
+    ahb_desc desc = own_desc(width, height, deep);
+    AHardwareBuffer *ahb = NULL;
+    if (android.allocate(&desc, &ahb) != 0) {
+        cham_log("wayland: cannot allocate a %dx%d buffer", width, height);
+        return NULL;
+    }
+    return ahb;
+}
+
+void cham_window_put_buffer(void *ahb)
+{
+    if (ahb)
+        android.release(ahb);
+}
+
+int cham_window_show(struct cham_window *s, void *ahb, int fence, int callback, int *width, int *height)
+{
+    struct buffer *b = buffer_for(s, ahb);
+    if (!b) {
+        if (fence >= 0)
+            close(fence);
+        return -1;
+    }
+    return show(s, b, fence, callback, 0, 0, NULL, 0, 0, width, height);
+}
+
+int cham_window_held(struct cham_window *s, void *ahb)
+{
+    for (int i = 0; i < MAX_BUFFERS; i++)
+        if (s->buffers[i].ahb == ahb)
+            return s->buffers[i].out;
+    return 0;
+}
+
+int cham_window_events(struct cham_window *s, int timeout_ms)
+{
+    if (!s->d) {
+        /* Events already here are the ones waited for. */
+        if (x11_poll(s) > 0 || timeout_ms == 0 || xcb.has_error(s->x.c))
+            return xcb.has_error(s->x.c) ? -1 : 0;
+        if (timeout_ms < 0 || !xcb.get_fd)
+            return dispatch(s);
+        struct pollfd p = {.fd = xcb.get_fd(s->x.c), .events = POLLIN};
+        if (poll(&p, 1, timeout_ms) > 0)
+            x11_poll(s);
+        return xcb.has_error(s->x.c) ? -1 : 0;
+    }
+    if (!wl.prepare_read_queue || !wl.read_events || !wl.cancel_read || !wl.get_fd || !wl.dispatch_queue_pending)
+        return timeout_ms == 0 ? 0 : dispatch(s);
+    /* Libwayland's way of reading with a time limit: events already read
+     * (by whoever read the connection) first - those are the ones waited
+     * for - then the socket. */
+    int handled = 0;
+    while (wl.prepare_read_queue(s->d->wl, s->queue) != 0) {
+        int n = wl.dispatch_queue_pending(s->d->wl, s->queue);
+        if (n < 0)
+            return -1;
+        handled += n;
+    }
+    if (handled > 0) {
+        wl.cancel_read(s->d->wl);
+        return 0;
+    }
+    wl.flush(s->d->wl);
+    struct pollfd p = {.fd = wl.get_fd(s->d->wl), .events = POLLIN};
+    int ready;
+    while ((ready = poll(&p, 1, timeout_ms)) < 0 && errno == EINTR)
+        ;
+    if (ready > 0) {
+        if (wl.read_events(s->d->wl) < 0) {
+            cham_log("wayland: lost the connection (error %d)", wl.get_error(s->d->wl));
+            return -1;
+        }
+    } else {
+        wl.cancel_read(s->d->wl);
+    }
+    if (wl.dispatch_queue_pending(s->d->wl, s->queue) < 0) {
+        cham_log("wayland: lost the connection (error %d)", wl.get_error(s->d->wl));
+        return -1;
+    }
     return 0;
 }
 

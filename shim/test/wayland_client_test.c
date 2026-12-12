@@ -89,6 +89,9 @@ static struct {
     uint64_t last_modifier;
     int last_fd, last_ready; /* the buffer of the last commit, and whether poll() called it readable then */
     volatile int stop;
+    volatile int hold; /* a compositor still using every buffer it was given: none released */
+    struct wl_resource *held[16];
+    int held_count;
 } srv;
 
 static void *(*buffer_ahb_acquire)(int); /* libchameleon: AHardwareBuffer * or NULL */
@@ -242,7 +245,9 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r)
     (void)c;
     struct surface *s = wl_resource_get_user_data(r);
     if (s->pending && s->pending != s->current) {
-        if (s->current) {
+        if (s->current && srv.hold && srv.held_count < 16) {
+            srv.held[srv.held_count++] = s->current;
+        } else if (s->current) {
             wl_resource_post_event(s->current, 0 /* release */);
             srv.releases++;
         }
@@ -323,6 +328,10 @@ static void *server_main(void *arg)
     struct wl_event_loop *loop = wl_display_get_event_loop(display);
     while (!srv.stop) {
         wl_event_loop_dispatch(loop, 10);
+        while (!srv.hold && srv.held_count > 0) { /* done with them now */
+            wl_resource_post_event(srv.held[--srv.held_count], 0 /* release */);
+            srv.releases++;
+        }
         wl_display_flush_clients(display);
     }
     return NULL;
@@ -397,6 +406,203 @@ static VkResult vk_frame(VkSwapchainKHR swapchain, VkImage *images, float r, flo
     return result;
 }
 
+/* One frame drawn the way most programs do: a render pass on a view of the
+ * image in the swapchain's format, cleared to one grey. */
+static VkResult vk_frame_view(VkSwapchainKHR swapchain, VkImage *images, VkFormat format, uint32_t w, uint32_t h,
+                              float grey)
+{
+    uint32_t i = 0;
+    VkResult result = vkAcquireNextImageKHR(vk_dev, swapchain, UINT64_MAX, vk_acquired, VK_NULL_HANDLE, &i);
+    if (result != VK_SUCCESS)
+        return result;
+    VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i],
+                                 .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
+                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageView view;
+    if ((result = vkCreateImageView(vk_dev, &vci, NULL, &view)) != VK_SUCCESS)
+        return result;
+    VkAttachmentDescription att = {.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                   .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                   .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                   .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                   .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                   .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
+    VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1,
+                                .pColorAttachments = &ref};
+    VkRenderPassCreateInfo rpci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
+                                   .pAttachments = &att, .subpassCount = 1, .pSubpasses = &sub};
+    VkRenderPass pass;
+    vkCreateRenderPass(vk_dev, &rpci, NULL, &pass);
+    VkFramebufferCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass,
+                                   .attachmentCount = 1, .pAttachments = &view, .width = w, .height = h,
+                                   .layers = 1};
+    VkFramebuffer fb;
+    vkCreateFramebuffer(vk_dev, &fci, NULL, &fb);
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vkBeginCommandBuffer(vk_cmd, &begin);
+    VkClearValue clear = {.color.float32 = {grey, grey, grey, 1}};
+    VkRenderPassBeginInfo rpbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
+                                  .framebuffer = fb, .renderArea = {{0, 0}, {w, h}}, .clearValueCount = 1,
+                                  .pClearValues = &clear};
+    vkCmdBeginRenderPass(vk_cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdEndRenderPass(vk_cmd);
+    vkEndCommandBuffer(vk_cmd);
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+                           .pWaitSemaphores = &vk_acquired, .pWaitDstStageMask = &stage, .commandBufferCount = 1,
+                           .pCommandBuffers = &vk_cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &vk_drawn};
+    result = vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE);
+    if (result == VK_SUCCESS) {
+        VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
+                                    .pWaitSemaphores = &vk_drawn, .swapchainCount = 1, .pSwapchains = &swapchain,
+                                    .pImageIndices = &i};
+        result = vkQueuePresentKHR(vk_queue, &present);
+    }
+    vkQueueWaitIdle(vk_queue);
+    vkDestroyFramebuffer(vk_dev, fb, NULL);
+    vkDestroyRenderPass(vk_dev, pass, NULL);
+    vkDestroyImageView(vk_dev, view, NULL);
+    return result;
+}
+
+/* A program's own image or buffer, in memory of `want` properties. */
+static VkDeviceMemory vk_memory(VkPhysicalDevice phys, VkMemoryRequirements need, VkMemoryPropertyFlags want)
+{
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(phys, &mem);
+    uint32_t type = 0;
+    for (uint32_t t = 0; t < mem.memoryTypeCount; t++)
+        if ((need.memoryTypeBits & 1u << t) && (mem.memoryTypes[t].propertyFlags & want) == want) {
+            type = t;
+            break;
+        }
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = need.size,
+                                .memoryTypeIndex = type};
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    vkAllocateMemory(vk_dev, &mai, NULL, &memory);
+    return memory;
+}
+
+static VkImage vk_image(VkPhysicalDevice phys, VkFormat format, uint32_t w, uint32_t h,
+                        VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkDeviceMemory *memory)
+{
+    VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                             .format = format, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+                             .samples = samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
+                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImage image;
+    vkCreateImage(vk_dev, &ici, NULL, &image);
+    VkMemoryRequirements need;
+    vkGetImageMemoryRequirements(vk_dev, image, &need);
+    *memory = vk_memory(phys, need, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    vkBindImageMemory(vk_dev, image, *memory, 0);
+    return image;
+}
+
+static void vk_layout(VkImage image, VkImageLayout from, VkImageLayout to)
+{
+    VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                              .oldLayout = from, .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image,
+                              .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(vk_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                         1, &b);
+}
+
+/* A frame whose commands on the acquired image `record` writes; the image
+ * is in TRANSFER_DST_OPTIMAL for them and is left there. */
+static VkResult vk_frame_with(VkSwapchainKHR swapchain, VkImage *images, void (*record)(VkImage, void *), void *ctx)
+{
+    uint32_t i = 0;
+    VkResult result = vkAcquireNextImageKHR(vk_dev, swapchain, UINT64_MAX, vk_acquired, VK_NULL_HANDLE, &i);
+    if (result != VK_SUCCESS)
+        return result;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vkBeginCommandBuffer(vk_cmd, &begin);
+    vk_layout(images[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    record(images[i], ctx);
+    vk_layout(images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    vkEndCommandBuffer(vk_cmd);
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+                           .pWaitSemaphores = &vk_acquired, .pWaitDstStageMask = &stage, .commandBufferCount = 1,
+                           .pCommandBuffers = &vk_cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &vk_drawn};
+    result = vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE);
+    if (result == VK_SUCCESS) {
+        VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
+                                    .pWaitSemaphores = &vk_drawn, .swapchainCount = 1, .pSwapchains = &swapchain,
+                                    .pImageIndices = &i};
+        result = vkQueuePresentKHR(vk_queue, &present);
+    }
+    vkQueueWaitIdle(vk_queue);
+    return result;
+}
+
+/* What the sRGB checks below do with an acquired image. */
+struct srgb_case {
+    uint32_t w, h;
+    VkImage other;   /* a program's image: blit source, blit target or resolve source */
+    VkBuffer readback;
+    int kind;        /* 0 clear, 1 blit in, 2 clear + blit out, 3 resolve in */
+};
+
+static void srgb_record(VkImage image, void *ctx)
+{
+    struct srgb_case *k = ctx;
+    VkImageSubresourceRange whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageSubresourceLayers layer = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    VkClearColorValue grey = {.float32 = {0.5f, 0.5f, 0.5f, 1}};
+    VkImageBlit all = {layer, {{0, 0, 0}, {(int32_t)k->w, (int32_t)k->h, 1}}, layer,
+                       {{0, 0, 0}, {(int32_t)k->w, (int32_t)k->h, 1}}};
+    if (k->kind == 0 || k->kind == 2)
+        vkCmdClearColorImage(vk_cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &grey, 1, &whole);
+    if (k->kind == 1)
+        vkCmdBlitImage(vk_cmd, k->other, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &all, VK_FILTER_NEAREST);
+    if (k->kind == 2) {
+        vk_layout(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vk_layout(k->other, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdBlitImage(vk_cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, k->other,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &all, VK_FILTER_NEAREST);
+        vk_layout(k->other, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy back = {.imageSubresource = layer, .imageExtent = {k->w, k->h, 1}};
+        vkCmdCopyImageToBuffer(vk_cmd, k->other, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, k->readback, 1, &back);
+        vk_layout(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
+    if (k->kind == 3) {
+        VkImageResolve r = {layer, {0, 0, 0}, layer, {0, 0, 0}, {k->w, k->h, 1}};
+        vkCmdResolveImage(vk_cmd, k->other, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    }
+}
+
+/* A program's image cleared to 0.5 grey and made a transfer source. */
+static void vk_grey_source(VkImage image)
+{
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vkBeginCommandBuffer(vk_cmd, &begin);
+    vk_layout(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkClearColorValue grey = {.float32 = {0.5f, 0.5f, 0.5f, 1}};
+    VkImageSubresourceRange whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(vk_cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &grey, 1, &whole);
+    vk_layout(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vkEndCommandBuffer(vk_cmd);
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
+                           .pCommandBuffers = &vk_cmd};
+    vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE);
+    vkQueueWaitIdle(vk_queue);
+}
+
+/* 0.5 sRGB-encoded is 0.735: 187 or 188 by rounding */
+static int shown_encoded_grey(void)
+{
+    return (srv.shown[0] == 187 || srv.shown[0] == 188) && srv.shown[1] == srv.shown[0] &&
+           srv.shown[2] == srv.shown[0];
+}
+
 static int shown(int r, int g, int b)
 {
     return srv.shown[0] == r && srv.shown[1] == g && srv.shown[2] == b;
@@ -454,9 +660,15 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
     VkSurfaceFormatKHR formats[16];
     n = 16;
     r = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, vk_surface, &n, formats);
-    CHECK(r == VK_SUCCESS && n == 2 && formats[0].format == VK_FORMAT_R8G8B8A8_UNORM &&
-              formats[1].format == VK_FORMAT_R8G8B8A8_SRGB,
-          "formats: 8-bit RGBA, plain and sRGB (%u)", n);
+    /* 10-bit too where the phone makes such buffers and the driver's own
+     * swapchain may show them. */
+    const char *wsi_env = getenv("CHAMELEON_VULKAN_WSI");
+    int deep = !getenv("FAKE_AHB_NO_DEEP") && !(wsi_env && strcmp(wsi_env, "android") == 0);
+    CHECK(r == VK_SUCCESS && n == 2u + deep && formats[0].format == VK_FORMAT_R8G8B8A8_UNORM &&
+              formats[1].format == VK_FORMAT_R8G8B8A8_SRGB &&
+              (!deep || formats[2].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+          deep ? "formats: 8-bit RGBA, plain and sRGB, and 10-bit RGBA (%u)"
+               : "formats: 8-bit RGBA, plain and sRGB; no 10-bit (%u)", n);
     n = 1;
     r = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, vk_surface, &n, formats);
     CHECK(r == VK_INCOMPLETE && n == 1, "...a list that doesn't fit is cut and says so");
@@ -528,6 +740,20 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
           srv.last_stride);
     CHECK(srv.releases == 5 && srv.frames_done == 6, "buffers released (%d) and frames paced (%d callbacks)",
           srv.releases, srv.frames_done);
+    struct { int buffers_imported, android_swapchains, sync_files; } *vk_state =
+        dlsym(dlopen(getenv("CHAMELEON_ANDROID_VULKAN"), RTLD_NOW | RTLD_NOLOAD), "fake_vulkan_state");
+    const char *wsi = getenv("CHAMELEON_VULKAN_WSI");
+    int no_linear = getenv("FAKE_NO_LINEAR") != NULL;
+    int android_wsi = (wsi && strcmp(wsi, "android") == 0) || no_linear;
+    if (android_wsi)
+        CHECK(vk_state && vk_state->android_swapchains == 1 && vk_state->buffers_imported == 0,
+              no_linear ? "a driver that draws into no plain buffer: Android's swapchain instead"
+                        : "CHAMELEON_VULKAN_WSI=android: Android's swapchain, as before");
+    else
+        CHECK(vk_state && vk_state->android_swapchains == 0 && vk_state->buffers_imported == 3 &&
+                  vk_state->sync_files == 6,
+              "the driver's own swapchain: %d buffers of its own, a sync file with each frame (%d), no Android swapchain",
+              vk_state ? vk_state->buffers_imported : -1, vk_state ? vk_state->sync_files : -1);
 
     /* The window gets another size: a new swapchain, this one unpaced and
      * with alpha. */
@@ -557,6 +783,155 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
              query_counter_calls, swaps, swap_interval_calls, last_swap_interval, readers, geometry_calls; } *fake =
         dlsym(dlopen(getenv("CHAMELEON_ANDROID_MEDIANDK"), RTLD_NOW | RTLD_NOLOAD), "fake_state");
     CHECK(fake && fake->readers == 1, "one window for the surface's life (%d)", fake ? fake->readers : -1);
+
+    /* sRGB, which Android's buffers aren't: the buffers' plain images,
+     * viewed as sRGB, with what acts on them directly put right. */
+    old = swapchain;
+    scci.imageFormat = VK_FORMAT_R8G8B8A8_SRGB;
+    scci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    scci.oldSwapchain = old;
+    int imported = vk_state ? vk_state->buffers_imported : 0;
+    struct { int buffers_imported, android_swapchains, sync_files, srgb_viewable; } *vk_views = (void *)vk_state;
+    int viewable = vk_views ? vk_views->srgb_viewable : 0;
+    r = vkCreateSwapchainKHR(vk_dev, &scci, NULL, &swapchain);
+    vkDestroySwapchainKHR(vk_dev, old, NULL);
+    image_count = 16;
+    vkGetSwapchainImagesKHR(vk_dev, swapchain, &image_count, images);
+    right = 0;
+    for (int i = 0; i < 3 && r == VK_SUCCESS; i++) {
+        r = vk_frame(swapchain, images, k_colours[i][0], k_colours[i][1], k_colours[i][2]);
+        wl_display_roundtrip(display);
+        right += shown((int)k_colours[i][0] * 255, (int)k_colours[i][1] * 255, (int)k_colours[i][2] * 255);
+    }
+    CHECK(r == VK_SUCCESS && srv.commits == 13 && right == 3 &&
+              (android_wsi || (vk_state && vk_state->buffers_imported > imported)),
+          "an sRGB swapchain: 3 frames shown in their colours (%d)", r);
+    if (!android_wsi)
+        CHECK(vk_views && vk_views->srgb_viewable > viewable,
+              "...on the buffers' own images, viewed as sRGB (no copy)");
+    uint32_t sw = scci.imageExtent.width, sh = scci.imageExtent.height;
+    r = vk_frame_view(swapchain, images, VK_FORMAT_R8G8B8A8_SRGB, sw, sh, 0.5f);
+    wl_display_roundtrip(display);
+    CHECK(r == VK_SUCCESS && shown_encoded_grey(), "drawn through an sRGB view: 0.5 shown encoded (%d, %d)", r,
+          srv.shown[0]);
+    struct srgb_case k = {.w = sw, .h = sh, .kind = 0};
+    r = vk_frame_with(swapchain, images, srgb_record, &k);
+    wl_display_roundtrip(display);
+    CHECK(r == VK_SUCCESS && shown_encoded_grey(), "the image itself cleared to 0.5: shown encoded (%d)",
+          srv.shown[0]);
+    VkDeviceMemory other_memory, back_memory;
+    k.other = vk_image(phys, VK_FORMAT_R8G8B8A8_SRGB, sw, sh, VK_SAMPLE_COUNT_1_BIT,
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &other_memory);
+    vk_grey_source(k.other);
+    k.kind = 1;
+    r = vk_frame_with(swapchain, images, srgb_record, &k);
+    wl_display_roundtrip(display);
+    CHECK(r == VK_SUCCESS && shown_encoded_grey(), "an sRGB image of 0.5 blitted in: shown encoded (%d)",
+          srv.shown[0]);
+    vkDestroyImage(vk_dev, k.other, NULL);
+    vkFreeMemory(vk_dev, other_memory, NULL);
+    k.other = vk_image(phys, VK_FORMAT_R8G8B8A8_UNORM, sw, sh, VK_SAMPLE_COUNT_1_BIT,
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &other_memory);
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)sw * sh * 4,
+                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    vkCreateBuffer(vk_dev, &bci, NULL, &k.readback);
+    VkMemoryRequirements need;
+    vkGetBufferMemoryRequirements(vk_dev, k.readback, &need);
+    back_memory = vk_memory(phys, need, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    vkBindBufferMemory(vk_dev, k.readback, back_memory, 0);
+    k.kind = 2;
+    r = vk_frame_with(swapchain, images, srgb_record, &k);
+    wl_display_roundtrip(display);
+    unsigned char *px = NULL;
+    vkMapMemory(vk_dev, back_memory, 0, VK_WHOLE_SIZE, 0, (void **)&px);
+    int linear = px ? px[0] : -1;
+    if (px)
+        vkUnmapMemory(vk_dev, back_memory);
+    /* 0.5 read back as linear in a plain image: 127 or 128 */
+    CHECK(r == VK_SUCCESS && (linear == 127 || linear == 128) && shown_encoded_grey(),
+          "blitted out into a plain image: read as 0.5, decoded (%d)", linear);
+    vkDestroyBuffer(vk_dev, k.readback, NULL);
+    vkFreeMemory(vk_dev, back_memory, NULL);
+    vkDestroyImage(vk_dev, k.other, NULL);
+    vkFreeMemory(vk_dev, other_memory, NULL);
+    k.other = vk_image(phys, VK_FORMAT_R8G8B8A8_SRGB, sw, sh, VK_SAMPLE_COUNT_4_BIT,
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                       &other_memory);
+    vk_grey_source(k.other);
+    k.kind = 3;
+    r = vk_frame_with(swapchain, images, srgb_record, &k);
+    wl_display_roundtrip(display);
+    CHECK(r == VK_SUCCESS && shown_encoded_grey(), "a multisampled sRGB image of 0.5 resolved in: shown encoded (%d)",
+          srv.shown[0]);
+    vkDestroyImage(vk_dev, k.other, NULL);
+    vkFreeMemory(vk_dev, other_memory, NULL);
+
+    if (!android_wsi) {
+        /* The compositor holds every buffer it gets (still drawing from
+         * them): the program must wait for one to come back. */
+        srv.hold = 1;
+        int frames = 0;
+        for (int i = 0; i < 4 && r == VK_SUCCESS; i++) {
+            r = vk_frame(swapchain, images, k_colours[i][0], k_colours[i][1], k_colours[i][2]);
+            wl_display_roundtrip(display);
+            frames += r == VK_SUCCESS;
+        }
+        VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence;
+        vkCreateFence(vk_dev, &fci, NULL, &fence);
+        uint32_t index;
+        VkResult none = vkAcquireNextImageKHR(vk_dev, swapchain, 0, VK_NULL_HANDLE, fence, &index);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        VkResult timed = vkAcquireNextImageKHR(vk_dev, swapchain, 20000000, VK_NULL_HANDLE, fence, &index);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long waited_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        CHECK(frames == 4 && none == VK_NOT_READY,
+              "the compositor holding all 5 buffers: no image to acquire at once (%d)", none);
+        CHECK(timed == VK_TIMEOUT && waited_ms >= 15, "...and a wait for one ends when its time is up (%d, %ld ms)",
+              timed, waited_ms);
+        srv.hold = 0;
+        VkResult back = vkAcquireNextImageKHR(vk_dev, swapchain, UINT64_MAX, VK_NULL_HANDLE, fence, &index);
+        CHECK(back == VK_SUCCESS && vkWaitForFences(vk_dev, 1, &fence, VK_TRUE, 1000000000) == VK_SUCCESS,
+              "buffers given back: an image acquired, its fence signalled (%d)", back);
+        vkDestroyFence(vk_dev, fence, NULL);
+    }
+
+    /* 10-bit, which zink asks for (a 10-bit EGL config) whether listed or
+     * not: the driver's own buffers of that kind, or refused with a reason -
+     * Android's swapchain would make buffers the window's reader doesn't
+     * take, and nothing would show. */
+    old = swapchain;
+    scci.imageFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    scci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    scci.oldSwapchain = old;
+    created = srv.buffers_created;
+    int commits = srv.commits;
+    r = vkCreateSwapchainKHR(vk_dev, &scci, NULL, &swapchain);
+    vkDestroySwapchainKHR(vk_dev, old, NULL);
+    if (deep && !no_linear) {
+        image_count = 16;
+        vkGetSwapchainImagesKHR(vk_dev, swapchain, &image_count, images);
+        right = 0;
+        for (int i = 0; i < 3 && r == VK_SUCCESS; i++) {
+            r = vk_frame(swapchain, images, k_colours[i][0], k_colours[i][1], k_colours[i][2]);
+            wl_display_roundtrip(display);
+            /* A2B10G10R10: red in the low 10 bits, green in the next 10 */
+            static const int k_bytes[3][3] = {{0xff, 0x03, 0x00}, {0x00, 0xfc, 0x0f}, {0x00, 0x00, 0xf0}};
+            right += shown(k_bytes[i][0], k_bytes[i][1], k_bytes[i][2]);
+        }
+        CHECK(r == VK_SUCCESS && srv.commits == commits + 3 && right == 3,
+              "a 10-bit swapchain: 3 frames shown in their colours (%d, %d right)", r, right);
+        CHECK(srv.buffers_created > created && srv.last_format == DRM_FORMAT_XBGR2101010 && srv.last_stride == 320 &&
+                  srv.buffers_unknown == 0,
+              "its buffers reach KWin as XBGR2101010 (opaque), %dx%d stride %d", srv.last_width, srv.last_height,
+              srv.last_stride);
+    } else {
+        CHECK(r == VK_ERROR_INITIALIZATION_FAILED, "a 10-bit swapchain this can't show: refused (%d)", r);
+        swapchain = VK_NULL_HANDLE;
+    }
 
     vkDestroySwapchainKHR(vk_dev, swapchain, NULL);
     vkDestroySemaphore(vk_dev, vk_acquired, NULL);

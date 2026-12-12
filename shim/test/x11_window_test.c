@@ -520,8 +520,19 @@ int main(void)
               srv.last_bpp == 32,
           "pixmaps %dx%d, stride %d, the window's depth %d, %d bits a pixel", srv.last_width, srv.last_height,
           srv.last_stride, srv.last_depth, srv.last_bpp);
-    CHECK(srv.idles_sent == 9, "the buffers the server let go of went back to the window's reader (%d)",
+    CHECK(srv.idles_sent == 9, "the buffers the server let go of were given back (%d)",
           srv.idles_sent);
+    struct { int buffers_imported, android_swapchains, sync_files; } *vk_state =
+        dlsym(dlopen(getenv("CHAMELEON_ANDROID_VULKAN"), RTLD_NOW | RTLD_NOLOAD), "fake_vulkan_state");
+    const char *wsi = getenv("CHAMELEON_VULKAN_WSI");
+    if (wsi && strcmp(wsi, "android") == 0)
+        CHECK(vk_state && vk_state->android_swapchains == 1 && vk_state->buffers_imported == 0,
+              "CHAMELEON_VULKAN_WSI=android: Android's swapchain, as before");
+    else
+        CHECK(vk_state && vk_state->android_swapchains == 0 && vk_state->buffers_imported == 3 &&
+                  vk_state->sync_files == 10,
+              "the driver's own swapchain: %d buffers of its own, a sync file with each frame (%d)",
+              vk_state ? vk_state->buffers_imported : -1, vk_state ? vk_state->sync_files : -1);
 
     /* The window gets another size: the next present says so, and the
      * program makes a swapchain of the new size. */
