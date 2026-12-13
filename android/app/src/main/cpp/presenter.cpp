@@ -499,15 +499,42 @@ bool gl_init()
     return true;
 }
 
+// Waits on the CPU for a sync_file, for a driver that can't make the GPU wait
+// for one. Takes ownership of fd.
+void cpu_wait(int fd)
+{
+    struct pollfd p = {fd, POLLIN, 0};
+    int r;
+    do
+        r = poll(&p, 1, 1000);
+    while (r < 0 && errno == EINTR);
+    static std::atomic<bool> said;
+    if (r == 0 && !said.exchange(true))
+        LOGE("copy mode: a fence didn't signal within 1 s; going on without it");
+    close(fd);
+}
+
 // Makes the GPU (not the CPU) wait for a sync_file. Takes ownership of fd.
+// A driver without native fence sync can't, and then the CPU waits: copying a
+// buffer that is still being drawn, or one SurfaceFlinger still shows, would
+// put half-drawn frames on the screen.
 void gpu_wait(int fd)
 {
     if (fd < 0)
         return;
+    static std::atomic<bool> no_gpu_wait;
+    if (no_gpu_wait) {
+        cpu_wait(fd);
+        return;
+    }
     const EGLint attribs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, EGL_NONE};
     EGLSyncKHR sync = p_eglCreateSyncKHR(g_dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, attribs);
     if (sync == EGL_NO_SYNC_KHR) {
-        close(fd);
+        // The fd is still ours: EGL takes it only when the sync is made.
+        if (!no_gpu_wait.exchange(true))
+            LOGE("copy mode: the GPU can't wait for fences (EGL error 0x%x); the CPU waits for them",
+                 eglGetError());
+        cpu_wait(fd);
         return;
     }
     p_eglWaitSyncKHR(g_dpy, sync, 0);
