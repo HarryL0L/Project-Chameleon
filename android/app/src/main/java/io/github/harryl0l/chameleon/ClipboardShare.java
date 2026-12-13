@@ -43,6 +43,7 @@ final class ClipboardShare implements ClipboardManager.OnPrimaryClipChangedListe
     // A desktop app that stops writing mid-copy, or stops reading mid-paste,
     // must not stall this thread.
     private static final int TIMEOUT_MS = 5000;
+    private static final int PIPE_BUF = 4096;
     // ClipDescription.EXTRA_IS_SENSITIVE, API 33; older Androids ignore it.
     private static final String EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE";
 
@@ -184,14 +185,17 @@ final class ClipboardShare implements ClipboardManager.OnPrimaryClipChangedListe
         writable.fd = pipe.getFileDescriptor();
         writable.events = (short) OsConstants.POLLOUT;
         try {
-            Os.fcntlInt(writable.fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
             for (int done = 0; done < bytes.length;) {
                 if (Os.poll(new StructPollfd[] {writable}, TIMEOUT_MS) == 0) {
                     Log.w(TAG, "clipboard: the desktop app stopped reading the text it pastes");
                     return;
                 }
+                // A pipe that polls writable has room for PIPE_BUF bytes, so
+                // a write of at most that much never blocks (no O_NONBLOCK
+                // needed: Os.fcntlInt is public only from Android 11).
                 try {
-                    done += Os.write(writable.fd, bytes, done, bytes.length - done);
+                    done += Os.write(writable.fd, bytes, done,
+                            Math.min(PIPE_BUF, bytes.length - done));
                 } catch (ErrnoException e) {
                     if (e.errno != OsConstants.EAGAIN)
                         throw e;
