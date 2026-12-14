@@ -17,6 +17,16 @@
  * buffer wait; nothing does that here, so the answer tells whether the
  * buffer's reader has ever asked for its fences. If not, the writer waits
  * for its work itself before it hands the buffer on, as it always did.
+ *
+ * A kernel decides what a job waits for when the job is submitted. A program
+ * here asks when it first touches the buffer and gives its fence only when it
+ * submits, so two programs could both touch the buffer before either has
+ * submitted, and their work would run at once. So each job says it is coming
+ * (DMABUF_BEGIN, a mark) and goes (DMABUF_END, with its fence): a job that
+ * conflicts with an earlier mark still open (a writer with anyone, a reader
+ * with a writer) waits until that one is ended, which puts the jobs in the
+ * order the kernel's submission would. Only earlier marks count, so two jobs
+ * never wait for each other; a mark left open for MARK_LIFE_NS is dropped.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -29,9 +39,9 @@
 
 #include <linux/dma-buf.h>
 #include <linux/sync_file.h>
-#ifdef CHAM_HOST_TEST
+#include <stdlib.h>
 #include <sys/eventfd.h>
-#endif
+#include <time.h>
 
 #include "cham_shim.h"
 #include "internal.h"
@@ -75,6 +85,120 @@ static int merge(int a, int b)
 {
     struct sync_merge_data m = {.name = "chameleon", .fd2 = b};
     return ioctl(a, SYNC_IOC_MERGE, &m) == 0 ? m.fence : -1;
+}
+
+/* ---- marks: jobs that have touched a buffer and not yet submitted ---- */
+
+#define MARK_LIFE_NS 250000000ull
+#define MARK_IDS 0x1fffffu /* what fits in a request's argument */
+
+struct mark {
+    unsigned id;
+    uint64_t seq, born;
+    dev_t dev;
+    ino_t ino;
+    int write;
+    pid_t pid;
+    int efd; /* signalled when the mark ends, made when someone waits; -1 */
+    struct mark *next;
+};
+static struct mark *g_marks;
+static uint64_t g_seq;
+static unsigned g_marks_expired;
+
+static void mark_end_locked(struct mark **p)
+{
+    struct mark *m = *p;
+    *p = m->next;
+    if (m->efd >= 0) {
+        uint64_t one = 1;
+        ssize_t n = write(m->efd, &one, sizeof one); /* readable now: the waiters ask again */
+        (void)n;
+        close(m->efd);
+    }
+    free(m);
+}
+
+static void marks_expire_locked(uint64_t now)
+{
+    for (struct mark **p = &g_marks; *p;) {
+        if (now - (*p)->born > MARK_LIFE_NS) {
+            if (!g_marks_expired++)
+                cham_log("dmabuf: a program touched a shared buffer and gave no fence for %llu ms; "
+                         "its job is no longer waited for",
+                         (unsigned long long)(MARK_LIFE_NS / 1000000));
+            mark_end_locked(p);
+        } else {
+            p = &(*p)->next;
+        }
+    }
+}
+
+static struct mark **mark_find_locked(unsigned id)
+{
+    struct mark **p;
+    for (p = &g_marks; *p; p = &(*p)->next)
+        if ((*p)->id == id)
+            return p;
+    return NULL;
+}
+
+void dmabuf_caller_gone(pid_t pid)
+{
+    pthread_mutex_lock(&g_lock);
+    for (struct mark **p = &g_marks; *p;)
+        if ((*p)->pid == pid)
+            mark_end_locked(p);
+        else
+            p = &(*p)->next;
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* DMABUF_BEGIN: the mark `id` (0: a new one) of a job that reads or writes the
+ * buffer. If an earlier open mark conflicts, *out = an fd that becomes
+ * readable when that one ends, and the answer has bit 32 set; else *out =
+ * the fence to wait for, as EXPORT_SYNC_FILE gives it (-1: none). */
+static int64_t begin_locked(dev_t dev, ino_t ino, unsigned arg, int w, int r, int *out)
+{
+    unsigned flags = arg & DMA_BUF_SYNC_RW, id = arg >> 3;
+    int write_ = (flags & DMA_BUF_SYNC_WRITE) != 0;
+    if (!flags)
+        return -EINVAL;
+    marks_expire_locked(now_ns());
+    struct mark **p = id ? mark_find_locked(id) : NULL, *m = p ? *p : NULL;
+    if (m && (m->dev != dev || m->ino != ino))
+        return -EINVAL;
+    if (!m) {
+        if (!(m = calloc(1, sizeof *m)))
+            return -ENOMEM;
+        m->seq = ++g_seq;
+        m->id = (unsigned)(m->seq % MARK_IDS) + 1;
+        m->born = now_ns();
+        m->dev = dev;
+        m->ino = ino;
+        m->pid = card_caller_pid();
+        m->efd = -1;
+        m->next = g_marks;
+        g_marks = m;
+    }
+    m->write |= write_;
+    if (!(arg & 4)) /* not given up waiting */
+        for (struct mark *n = g_marks; n; n = n->next) {
+            if (n == m || n->dev != dev || n->ino != ino || n->seq > m->seq || !(m->write || n->write))
+                continue;
+            if (n->efd < 0)
+                n->efd = eventfd(0, EFD_CLOEXEC);
+            *out = n->efd >= 0 ? fcntl(n->efd, F_DUPFD_CLOEXEC, 0) : -1;
+            if (*out >= 0)
+                return (int64_t)m->id | (int64_t)1 << 32;
+        }
+    if (!m->write)
+        r = -1;
+    if (w >= 0 && r >= 0 && (*out = merge(w, r)) >= 0)
+        ;
+    else if (w >= 0 || r >= 0)
+        *out = fcntl(w >= 0 ? w : r, F_DUPFD_CLOEXEC, 0);
+    return m->id;
 }
 
 /* What is still pending in a slot, or -1. */
@@ -154,6 +278,26 @@ int64_t dmabuf_sync(dev_t dev, ino_t ino, int op, unsigned arg, int fence, int *
         add_locked(&bo->fence[arg & DMA_BUF_SYNC_WRITE ? 0 : 1], fence);
         fence = -1;
         break;
+    case DMABUF_BEGIN:
+        ret = begin_locked(dev, ino, arg, w, r, out);
+        bo->watched = 1;
+        break;
+    case DMABUF_END: {
+        /* the job's fence (if any), then its mark goes */
+        unsigned flags = arg & DMA_BUF_SYNC_RW;
+        struct mark **p = mark_find_locked(arg >> 3);
+        if (!flags || (fence >= 0 && !is_sync_file(fence))) {
+            ret = -EINVAL;
+            break;
+        }
+        if (fence >= 0) {
+            add_locked(&bo->fence[flags & DMA_BUF_SYNC_WRITE ? 0 : 1], fence);
+            fence = -1;
+        }
+        if (p && (*p)->dev == dev && (*p)->ino == ino)
+            mark_end_locked(p);
+        break;
+    }
     case DMABUF_WRITE:
         if (fence >= 0)
             add_locked(&bo->fence[0], fence);

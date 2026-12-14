@@ -93,13 +93,19 @@ static void *real(const char *name)
     }
 
 FWD(EGLBoolean, eglBindAPI, (EGLenum api), (api), EGL_FALSE)
-FWD(EGLint, eglClientWaitSync, (EGLDisplay d, EGLSync s, EGLint f, EGLTime t), (d, s, f, t), EGL_FALSE)
+EGLAPI EGLint EGLAPIENTRY eglClientWaitSync(EGLDisplay d, EGLSync s, EGLint f, EGLTime t)
+{
+    CHAM_NOTE_CALL("eglClientWaitSync");
+    REAL(EGLint, eglClientWaitSync, (EGLDisplay, EGLSync, EGLint, EGLTime))
+    if (f & EGL_SYNC_FLUSH_COMMANDS_BIT)
+        cham_order_submit();
+    return p_eglClientWaitSync ? p_eglClientWaitSync(d, s, f, t) : EGL_FALSE;
+}
 FWD(EGLSurface, eglCreatePbufferFromClientBuffer, (EGLDisplay d, EGLenum t, EGLClientBuffer b, EGLConfig c, const EGLint *a), (d, t, b, c, a), EGL_NO_SURFACE)
 FWD(EGLSurface, eglCreatePbufferSurface, (EGLDisplay d, EGLConfig c, const EGLint *a), (d, c, a), EGL_NO_SURFACE)
 FWD(EGLSurface, eglCreatePixmapSurface, (EGLDisplay d, EGLConfig c, EGLNativePixmapType p, const EGLint *a), (d, c, p, a), EGL_NO_SURFACE)
 FWD(EGLSurface, eglCreatePlatformPixmapSurface, (EGLDisplay d, EGLConfig c, void *p, const EGLAttrib *a), (d, c, p, a), EGL_NO_SURFACE)
 FWD(EGLSync, eglCreateSync, (EGLDisplay d, EGLenum t, const EGLAttrib *a), (d, t, a), EGL_NO_SYNC)
-FWD(EGLBoolean, eglDestroyContext, (EGLDisplay d, EGLContext c), (d, c), EGL_FALSE)
 FWD(EGLBoolean, eglDestroySync, (EGLDisplay d, EGLSync s), (d, s), EGL_FALSE)
 FWD(EGLBoolean, eglGetConfigs, (EGLDisplay d, EGLConfig *c, EGLint n, EGLint *num), (d, c, n, num), EGL_FALSE)
 FWD(EGLBoolean, eglGetSyncAttrib, (EGLDisplay d, EGLSync s, EGLint a, EGLAttrib *v), (d, s, a, v), EGL_FALSE)
@@ -307,12 +313,21 @@ EGLAPI EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay dpy, EGLSurface surfa
     return p_eglDestroySurface ? p_eglDestroySurface(dpy, surface) : EGL_FALSE;
 }
 
+EGLAPI EGLBoolean EGLAPIENTRY eglDestroyContext(EGLDisplay dpy, EGLContext ctx)
+{
+    CHAM_NOTE_CALL("eglDestroyContext");
+    REAL(EGLBoolean, eglDestroyContext, (EGLDisplay, EGLContext))
+    cham_order_context_gone(ctx);
+    return p_eglDestroyContext ? p_eglDestroyContext(dpy, ctx) : EGL_FALSE;
+}
+
 EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx)
 {
     CHAM_NOTE_CALL("eglMakeCurrent");
     REAL(EGLBoolean, eglMakeCurrent, (EGLDisplay, EGLSurface, EGLSurface, EGLContext))
     if (!p_eglMakeCurrent)
         return EGL_FALSE;
+    cham_order_submit(); /* the work of the context made current so far */
     cham_wl_before_make_current(draw); /* a resized wl_egl_window gets its new buffers here */
     if (read != draw)
         cham_wl_before_make_current(read);
@@ -377,6 +392,7 @@ static EGLBoolean driver_swap(EGLDisplay dpy, EGLSurface surface, const EGLint *
 EGLAPI EGLBoolean EGLAPIENTRY eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
 {
     CHAM_NOTE_CALL("eglSwapBuffers");
+    cham_order_submit();
     return cham_wl_swap(dpy, surface, NULL, 0, driver_swap);
 }
 
@@ -384,6 +400,7 @@ static EGLBoolean EGLAPIENTRY shim_eglSwapBuffersWithDamage(EGLDisplay dpy, EGLS
                                                              EGLint n)
 {
     CHAM_NOTE_CALL("eglSwapBuffersWithDamage");
+    cham_order_submit();
     return cham_wl_swap(dpy, surface, rects, n, driver_swap);
 }
 
@@ -772,6 +789,7 @@ static EGLImageKHR import_dmabuf(EGLDisplay dpy, const EGLint *attribs)
     }
     EGLImageKHR image = ahb_image(dpy, ahb);
     cham_buffer_ahb_release(session); /* the image holds its own */
+    cham_order_image(image, fd);
     if (image != EGL_NO_IMAGE_KHR &&
         (fourcc == DRM_FORMAT_XRGB8888 || fourcc == DRM_FORMAT_XBGR8888 || fourcc == DRM_FORMAT_XBGR2101010))
         opaque_add(image);
@@ -1005,6 +1023,7 @@ static EGLBoolean destroy_image(EGLDisplay dpy, EGLImageKHR image, const char *n
     REAL(EGLBoolean, eglDestroyImage, (EGLDisplay, EGLImage))
     CHAM_NOTE_CALL(name);
     opaque_find(image, 1);
+    cham_order_image_gone(image);
     struct export_image *found = NULL;
     pthread_mutex_lock(&g_export_lock);
     for (struct export_image **p = &g_exports; *p; p = &(*p)->next) {
@@ -1092,6 +1111,7 @@ static void tr_EGLImageTargetTexture2DOES(unsigned target, void *image)
 {
     CHAM_NOTE_CALL("glEGLImageTargetTexture2DOES");
     p_tr_EGLImageTargetTexture2DOES(target, image);
+    cham_order_target(target, image);
     if (target == GL_TEXTURE_2D && opaque_find(image, 0)) {
         /* Texture swizzles are OpenGL ES 3's; an ES 2 compositor (wlroots)
          * has a shader of its own for textures without alpha. */
@@ -1111,10 +1131,22 @@ TRACED_VOID(EGLImageTargetRenderbufferStorageOES, "glEGLImageTargetRenderbufferS
             (unsigned target, void *image), (target, image))
 TRACED(EGLSyncKHR, CreateSyncKHR, "eglCreateSyncKHR", (EGLDisplay d, EGLenum t, const EGLint *a), (d, t, a))
 TRACED(EGLBoolean, DestroySyncKHR, "eglDestroySyncKHR", (EGLDisplay d, EGLSyncKHR s), (d, s))
-TRACED(EGLint, ClientWaitSyncKHR, "eglClientWaitSyncKHR", (EGLDisplay d, EGLSyncKHR s, EGLint f, EGLTimeKHR t),
-       (d, s, f, t))
+static EGLint (*p_tr_ClientWaitSyncKHR)(EGLDisplay d, EGLSyncKHR s, EGLint f, EGLTimeKHR t);
+static EGLint tr_ClientWaitSyncKHR(EGLDisplay d, EGLSyncKHR s, EGLint f, EGLTimeKHR t)
+{
+    CHAM_NOTE_CALL("eglClientWaitSyncKHR");
+    if (f & EGL_SYNC_FLUSH_COMMANDS_BIT_KHR)
+        cham_order_submit();
+    return p_tr_ClientWaitSyncKHR(d, s, f, t);
+}
 TRACED(EGLint, WaitSyncKHR, "eglWaitSyncKHR", (EGLDisplay d, EGLSyncKHR s, EGLint f), (d, s, f))
-TRACED(EGLint, DupNativeFenceFDANDROID, "eglDupNativeFenceFDANDROID", (EGLDisplay d, EGLSyncKHR s), (d, s))
+static EGLint (*p_tr_DupNativeFenceFDANDROID)(EGLDisplay d, EGLSyncKHR s);
+static EGLint tr_DupNativeFenceFDANDROID(EGLDisplay d, EGLSyncKHR s)
+{
+    CHAM_NOTE_CALL("eglDupNativeFenceFDANDROID");
+    cham_order_submit(); /* a fence file is wanted: the work so far is submitted */
+    return p_tr_DupNativeFenceFDANDROID(d, s);
+}
 
 #define TR(id, str) {str, (void **)&p_tr_##id, (void *)tr_##id}
 static const struct {

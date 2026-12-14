@@ -156,6 +156,8 @@ CHAM_EXPORT struct cham_bo *cham_bo_import(int fd);
  * (poll(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE); if 0 the caller waits for the
  * fence itself before it hands the buffer on. */
 CHAM_EXPORT int cham_dmabuf_write_fence(int dmabuf, int fence);
+CHAM_EXPORT int cham_dmabuf_begin(int dmabuf, unsigned flags, unsigned *mark, int *fence);
+CHAM_EXPORT int cham_dmabuf_end(int dmabuf, unsigned flags, unsigned mark, int fence);
 
 CHAM_EXPORT void cham_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

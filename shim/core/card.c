@@ -400,6 +400,8 @@ static void *conn_main(void *arg)
     }
     if (c.sent_fd[1] >= 0)
         close(c.sent_fd[1]);
+    if (c.pid)
+        dmabuf_caller_gone(c.pid);
     close(c.sock);
     return NULL;
 }

@@ -63,6 +63,12 @@ static void (GL_APIENTRY *p_glTexImage3D)(GLenum, GLint, GLint, GLsizei, GLsizei
 static void (GL_APIENTRY *p_glTexSubImage3D)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum,
                                              GLenum, const void *);
 static void (GL_APIENTRY *p_glBindFramebuffer)(GLenum, GLuint);
+static void (GL_APIENTRY *p_glBindTexture)(GLenum, GLuint);
+static void (GL_APIENTRY *p_glDeleteTextures)(GLsizei, const GLuint *);
+static void (GL_APIENTRY *p_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+static void (GL_APIENTRY *p_glDeleteFramebuffers)(GLsizei, const GLuint *);
+static void (GL_APIENTRY *p_glFlush)(void);
+static void (GL_APIENTRY *p_glFinish)(void);
 static int g_bounce = 1;
 static int g_unbind = 1;
 static void *g_lib;
@@ -90,6 +96,12 @@ __attribute__((constructor)) static void load(void)
     const char *bounce = getenv("CHAMELEON_GL_BOUNCE");
     g_bounce = !(bounce && *bounce == '0');
     *(void **)&p_glBindFramebuffer = dlsym(lib, "glBindFramebuffer");
+    *(void **)&p_glBindTexture = dlsym(lib, "glBindTexture");
+    *(void **)&p_glDeleteTextures = dlsym(lib, "glDeleteTextures");
+    *(void **)&p_glFramebufferTexture2D = dlsym(lib, "glFramebufferTexture2D");
+    *(void **)&p_glDeleteFramebuffers = dlsym(lib, "glDeleteFramebuffers");
+    *(void **)&p_glFlush = dlsym(lib, "glFlush");
+    *(void **)&p_glFinish = dlsym(lib, "glFinish");
     const char *unbind = getenv("CHAMELEON_GL_UPLOAD_UNBIND");
     g_unbind = !(unbind && *unbind == '0');
 }
@@ -804,6 +816,7 @@ GL_APICALL void GL_APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint xo
     cham_crash_note("glTexSubImage2D %dx%d at %d,%d format 0x%x type 0x%x data %p (from %p) framebuffer %d%s",
                     width, height, xoffset, yoffset, format, type, data, pixels, fb.draw,
                     fb.unbound ? " (unbound)" : "");
+    cham_order_upload(target);
     p_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, data);
     restore_framebuffer(&fb);
 }
@@ -856,6 +869,58 @@ GL_APICALL void GL_APIENTRY glShaderSource(GLuint shader, GLsizei count, const G
     free(joined);
 }
 
+/* ---- the order of work on shared buffers (order.c) ---- */
+
+GL_APICALL void GL_APIENTRY glBindTexture(GLenum target, GLuint texture)
+{
+    CHAM_NOTE_CALL("glBindTexture");
+    p_glBindTexture(target, texture);
+    cham_order_bind_texture(texture);
+}
+
+GL_APICALL void GL_APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures)
+{
+    CHAM_NOTE_CALL("glDeleteTextures");
+    p_glDeleteTextures(n, textures);
+    cham_order_delete_textures(n, textures);
+}
+
+GL_APICALL void GL_APIENTRY glBindFramebuffer(GLenum target, GLuint framebuffer)
+{
+    CHAM_NOTE_CALL("glBindFramebuffer");
+    p_glBindFramebuffer(target, framebuffer);
+    cham_order_bind_framebuffer(target, framebuffer);
+}
+
+GL_APICALL void GL_APIENTRY glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget,
+                                                   GLuint texture, GLint level)
+{
+    CHAM_NOTE_CALL("glFramebufferTexture2D");
+    p_glFramebufferTexture2D(target, attachment, textarget, texture, level);
+    cham_order_attach(target, attachment, level == 0 ? texture : 0);
+}
+
+GL_APICALL void GL_APIENTRY glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers)
+{
+    CHAM_NOTE_CALL("glDeleteFramebuffers");
+    p_glDeleteFramebuffers(n, framebuffers);
+    cham_order_delete_framebuffers(n, framebuffers);
+}
+
+GL_APICALL void GL_APIENTRY glFlush(void)
+{
+    CHAM_NOTE_CALL("glFlush");
+    cham_order_submit();
+    p_glFlush();
+}
+
+GL_APICALL void GL_APIENTRY glFinish(void)
+{
+    CHAM_NOTE_CALL("glFinish");
+    cham_order_submit();
+    p_glFinish();
+}
+
 /* ---- entry points for glvnd ---- */
 
 #define OWN(name) {#name, (void *)name}
@@ -865,6 +930,8 @@ static const struct {
 } k_own[] = {
     OWN(glShaderSource), OWN(glGetString),  OWN(glGetStringi),    OWN(glGetIntegerv),
     OWN(glTexImage2D),   OWN(glTexSubImage2D), OWN(glTexImage3D), OWN(glTexSubImage3D),
+    OWN(glBindTexture),  OWN(glDeleteTextures), OWN(glBindFramebuffer), OWN(glFramebufferTexture2D),
+    OWN(glDeleteFramebuffers), OWN(glFlush), OWN(glFinish),
 };
 
 /* Our function for a core GLES 3.2 entry point, NULL for anything else

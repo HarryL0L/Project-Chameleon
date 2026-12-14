@@ -11,6 +11,11 @@
 #include <GLES3/gl31.h>
 #include <GLES2/gl2ext.h>
 #include <dlfcn.h>
+#include <linux/dma-buf.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,6 +42,8 @@ struct fake_state {
     GLuint vao_bound;
     int gpu_ms, fence_files;
     int fences_created, fences_destroyed, flushes, gpu_hold, query_deletes;
+    int gpu_waits;
+    long gpu_waited_ino;
 };
 
 #define TIMESTAMP 0x8E28    /* GL_TIMESTAMP_EXT */
@@ -257,6 +264,170 @@ static void export_checks(EGLDisplay dpy, EGLContext ctx, struct fake_state *st)
     CHECK(image == (EGLImageKHR)0x42 && glGetError() == GL_NO_ERROR, "...and a name that isn't a texture, no GL error");
     CHECK(st->native_images == st->images_destroyed, "every session buffer image destroyed (%d made, %d destroyed)",
           st->native_images, st->images_destroyed);
+}
+
+#ifndef DMA_BUF_IOCTL_IMPORT_SYNC_FILE
+struct dma_buf_import_sync_file {
+    uint32_t flags;
+    int32_t fd;
+};
+#define DMA_BUF_IOCTL_IMPORT_SYNC_FILE _IOW(DMA_BUF_BASE, 3, struct dma_buf_import_sync_file)
+#endif
+
+static long ino_of(int fd)
+{
+    struct stat st;
+    return fstat(fd, &st) == 0 ? (long)st.st_ino : -1;
+}
+
+/* What poll() says of the buffer: POLLIN once its writers are done, POLLOUT
+ * once everyone is. */
+static int ready(int dmabuf)
+{
+    struct pollfd p = {.fd = dmabuf, .events = POLLIN | POLLOUT};
+    return poll(&p, 1, 0) > 0 ? p.revents & (POLLIN | POLLOUT) : 0;
+}
+
+/* GPU work on a shared buffer in the order a Linux driver keeps (order.c):
+ * a texture of another process's buffer, read and then drawn into. */
+static void order_checks(EGLDisplay dpy, struct fake_state *st, void *fake)
+{
+    printf("the order of GPU work on shared buffers\n");
+    void *lib = dlopen(getenv("VENDOR_TEST_GBM"), RTLD_NOW | RTLD_LOCAL);
+    void *(*create_device)(int) = lib ? (void *(*)(int))dlsym(lib, "gbm_create_device") : NULL;
+    void *(*bo_create)(void *, uint32_t, uint32_t, uint32_t, uint32_t) =
+        lib ? (void *(*)(void *, uint32_t, uint32_t, uint32_t, uint32_t))dlsym(lib, "gbm_bo_create") : NULL;
+    int (*bo_fd)(void *) = lib ? (int (*)(void *))dlsym(lib, "gbm_bo_get_fd") : NULL;
+    uint32_t (*bo_stride)(void *) = lib ? (uint32_t(*)(void *))dlsym(lib, "gbm_bo_get_stride") : NULL;
+    void (*release)(void) = (void (*)(void))dlsym(fake, "fake_gpu_release");
+    PFNEGLCREATEIMAGEKHRPROC create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC target =
+        (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    CHECK(create_device && bo_create && bo_fd && bo_stride && release && create_image && target, "what it takes");
+    if (!create_device || !bo_create || !bo_fd || !bo_stride || !release || !create_image || !target)
+        return;
+    const char *path = getenv("CHAMELEON_DRM_PATH");
+    int card = open(path ? path : "/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    void *bo = bo_create(create_device(card), 64, 32, 0x34324241 /* AB24 */, 4 /* RENDERING */);
+    int fd = bo ? bo_fd(bo) : -1;
+    const EGLint attribs[] = {EGL_WIDTH, 64, EGL_HEIGHT, 32, EGL_LINUX_DRM_FOURCC_EXT, 0x34324241,
+                              EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+                              EGL_DMA_BUF_PLANE0_PITCH_EXT, bo ? (EGLint)bo_stride(bo) : 0, EGL_NONE};
+    EGLImageKHR image = create_image(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attribs);
+    CHECK(fd >= 0 && image != EGL_NO_IMAGE_KHR, "an EGLImage of a session buffer");
+    GLuint tex;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    target(GL_TEXTURE_2D, image);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    /* Another process is still drawing into it. */
+    int other[2];
+    if (pipe(other) != 0)
+        return;
+    struct dma_buf_import_sync_file in = {.flags = DMA_BUF_SYNC_WRITE, .fd = other[0]};
+    CHECK(ioctl(fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &in) == 0 && ready(fd) == 0, "another writer's unfinished fence");
+    long other_ino = ino_of(other[0]);
+    close(other[0]);
+    int waits = st->gpu_waits;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    CHECK(st->gpu_waits == waits + 1 && st->gpu_waited_ino == other_ino,
+          "reading it: the GPU waits for that writer first (%d waits)", st->gpu_waits - waits);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    CHECK(st->gpu_waits == waits + 1, "and only once until the next submit");
+    if (write(other[1], "x", 1) != 1)
+        return; /* the writer is done */
+    CHECK(ready(fd) == (POLLIN | POLLOUT), "the writer is done");
+
+    st->gpu_hold = 1; /* the fences made from now on are this GPU's, unfinished */
+    glFlush();
+    CHECK(ready(fd) == POLLIN, "the submit leaves a reader's fence: readers may go on, writers wait");
+
+    /* Drawn into, as a compositor draws into its own buffer or Xwayland
+     * into a window's: everyone before is waited for. */
+    GLuint fb;
+    waits = st->gpu_waits;
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    CHECK(st->gpu_waits == waits + 1, "drawing into it: the GPU waits for the reader first");
+    glFlush();
+    CHECK(ready(fd) == 0, "the submit leaves a writer's fence: readers wait too");
+    release();
+    CHECK(ready(fd) == (POLLIN | POLLOUT), "...until the GPU is done");
+    waits = st->gpu_waits;
+    glFlush(); /* still bound: the drawing that goes on is the next job */
+    CHECK(ready(fd) == 0, "drawing goes on into the bound framebuffer: a new writer's fence at the next submit");
+    release();
+    st->gpu_hold = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glFlush();
+    CHECK(ready(fd) == (POLLIN | POLLOUT), "unbound and done: nothing pending");
+
+    /* Another program began drawing into it and hasn't submitted yet (it has
+     * given no fence): reading waits until it has, then for its fence. */
+    int (*begin)(int, unsigned, unsigned *, int *) = (int (*)(int, unsigned, unsigned *, int *))dlsym(RTLD_DEFAULT, "cham_dmabuf_begin");
+    int (*end)(int, unsigned, unsigned, int) = (int (*)(int, unsigned, unsigned, int))dlsym(RTLD_DEFAULT, "cham_dmabuf_end");
+    int said[2], job[2];
+    if (begin && end && pipe(said) == 0 && pipe(job) == 0) {
+        pid_t kid = fork();
+        if (kid == 0) {
+            unsigned m = 0;
+            int f = -1;
+            int r = begin(fd, DMA_BUF_SYNC_WRITE, &m, &f);
+            char ch = 'b';
+            if (write(said[1], &ch, 1) != 1)
+                _exit(2);
+            usleep(60000);
+            _exit(r == 0 && end(fd, DMA_BUF_SYNC_WRITE, m, job[0]) == 0 ? 0 : 1);
+        }
+        char ch;
+        int ok = kid > 0 && read(said[0], &ch, 1) == 1;
+        long job_ino = ino_of(job[0]);
+        waits = st->gpu_waits;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+        int kst = -1;
+        if (kid > 0)
+            waitpid(kid, &kst, 0);
+        CHECK(ok && ms >= 50 && st->gpu_waits == waits + 1 && st->gpu_waited_ino == job_ino && WIFEXITED(kst) &&
+                  WEXITSTATUS(kst) == 0,
+              "another program began drawing and hadn't submitted: reading waited for it (%.1f ms), then for its fence",
+              ms);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glFlush();
+        if (write(job[1], "x", 1) != 1)
+            return;
+        CHECK(ready(fd) == (POLLIN | POLLOUT), "both done: nothing pending");
+        close(said[0]);
+        close(said[1]);
+        close(job[0]);
+        close(job[1]);
+    } else {
+        CHECK(0, "libchameleon's job calls");
+    }
+
+    glDeleteFramebuffers(1, &fb);
+    glDeleteTextures(1, &tex);
+    waits = st->gpu_waits;
+    if (pipe(other) == 0) {
+        in.fd = other[0];
+        ioctl(fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &in);
+        close(other[0]);
+        glBindTexture(GL_TEXTURE_2D, tex); /* the name, without the texture */
+        CHECK(st->gpu_waits == waits, "a deleted texture's name isn't the buffer's any more");
+        if (write(other[1], "x", 1) != 1)
+            return;
+        close(other[1]);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    eglDestroyImage(dpy, image);
+    close(fd);
+    close(card);
 }
 
 /* Chameleon's libgbm (VENDOR_TEST_GBM), by hand: no gbm.h here. */
@@ -504,6 +675,7 @@ int main(void)
     if (session) {
         export_checks(dpy, ctx, st);
         gbm_surface_checks(dpy, config);
+        order_checks(dpy, st, fake);
     } else {
         GLuint tex = texture(GL_RGBA, GL_RGBA, 8, 8);
         CHECK(eglCreateImage(dpy, ctx, EGL_GL_TEXTURE_2D, (EGLClientBuffer)(uintptr_t)tex, NULL) == (EGLImage)0x42,

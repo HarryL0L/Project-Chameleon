@@ -540,6 +540,14 @@ static int run_self(const char *mode, const char *arg)
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* A byte from a helper process, within 2 s (a broken helper must not hang the test). */
+static int got(int fd)
+{
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    char ch;
+    return poll(&p, 1, 2000) == 1 && read(fd, &ch, 1) == 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "exec-card") == 0)
@@ -1687,6 +1695,158 @@ int main(int argc, char **argv)
             close(w[i]);
             close(r[i]);
             close(w2[i]);
+        }
+        close(sfd);
+        if (sbo)
+            gbm_bo_destroy(sbo);
+    }
+
+    printf("jobs on a shared buffer come in the order they began\n");
+    {
+        /* Two programs touch the buffer before either has submitted: the later
+         * one waits until the earlier one's fence is given, as the order of
+         * submission decides on a kernel. */
+        int (*begin)(int, unsigned, unsigned *, int *) = dlsym(RTLD_DEFAULT, "cham_dmabuf_begin");
+        int (*end)(int, unsigned, unsigned, int) = dlsym(RTLD_DEFAULT, "cham_dmabuf_end");
+        struct gbm_bo *sbo = gbm_bo_create(gbm, 64, 64, GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING);
+        int sfd = sbo ? gbm_bo_get_fd(sbo) : -1;
+        int go[2], said[2], wf[2];
+        ok = begin && end && sfd >= 0 && pipe(go) == 0 && pipe(said) == 0 && pipe(wf) == 0;
+        struct stat wst_;
+        fstat(wf[0], &wst_);
+        /* A writer began first: the reader waits for its fence. */
+        pid_t kid = ok ? fork() : -1;
+        if (kid == 0) {
+            unsigned m = 0;
+            int f = -1;
+            int r = begin(sfd, DMA_BUF_SYNC_WRITE, &m, &f);
+            if (write(said[1], "b", 1) != 1 || !got(go[0]))
+                _exit(2);
+            usleep(60000);
+            _exit(r == 0 && end(sfd, DMA_BUF_SYNC_WRITE, m, wf[0]) == 0 ? 0 : 1);
+        }
+        ok = ok && kid > 0 && got(said[0]) && write(go[1], "g", 1) == 1;
+        unsigned m = 0;
+        int f = -1;
+        uint64_t t0 = now_ns();
+        int r = ok ? begin(sfd, DMA_BUF_SYNC_READ, &m, &f) : -1;
+        uint64_t took = now_ns() - t0;
+        struct stat fst = {0};
+        if (f >= 0)
+            fstat(f, &fst);
+        struct pollfd fp = {.fd = f, .events = POLLIN};
+        int kst = -1;
+        if (kid > 0)
+            waitpid(kid, &kst, 0);
+        CHECK(r == 1 && took >= 50000000ull && f >= 0 && fst.st_ino == wst_.st_ino && poll(&fp, 1, 0) == 0 &&
+                  WIFEXITED(kst) && WEXITSTATUS(kst) == 0,
+              "a writer began earlier and hadn't submitted: the reader waited for it (%.1f ms) and got its fence",
+              took / 1e6);
+        if (f >= 0)
+            close(f);
+        CHECK(m && end(sfd, DMA_BUF_SYNC_READ, m, -1) == 0, "...and its own job ends without a fence");
+        /* The reader began first: the writer that comes later waits for it. */
+        m = 0;
+        r = begin(sfd, DMA_BUF_SYNC_READ, &m, &f);
+        if (f >= 0)
+            close(f);
+        kid = fork();
+        if (kid == 0) {
+            unsigned km = 0;
+            int kf = -1;
+            uint64_t k0 = now_ns();
+            int kr = begin(sfd, DMA_BUF_SYNC_WRITE, &km, &kf);
+            uint64_t kt = now_ns() - k0;
+            if (kf >= 0)
+                close(kf);
+            end(sfd, DMA_BUF_SYNC_WRITE, km, -1);
+            _exit(kr == 1 && kt >= 50000000ull ? 0 : 1);
+        }
+        usleep(60000);
+        ok = r == 0 && end(sfd, DMA_BUF_SYNC_READ, m, -1) == 0;
+        waitpid(kid, &kst, 0);
+        CHECK(ok && WIFEXITED(kst) && WEXITSTATUS(kst) == 0, "a reader began first: the writer after it waited for it");
+        /* Readers don't wait for readers. */
+        kid = fork();
+        if (kid == 0) {
+            unsigned km = 0;
+            int kf = -1;
+            int kr = begin(sfd, DMA_BUF_SYNC_READ, &km, &kf);
+            if (write(said[1], "b", 1) != 1 || !got(go[0]))
+                _exit(2);
+            _exit(kr == 0 && end(sfd, DMA_BUF_SYNC_READ, km, -1) == 0 ? 0 : 1);
+        }
+        ok = got(said[0]);
+        m = 0;
+        t0 = now_ns();
+        r = begin(sfd, DMA_BUF_SYNC_READ, &m, &f);
+        took = now_ns() - t0;
+        if (f >= 0)
+            close(f);
+        ok = ok && r == 0 && took < 30000000ull && end(sfd, DMA_BUF_SYNC_READ, m, -1) == 0 && write(go[1], "g", 1) == 1;
+        waitpid(kid, &kst, 0);
+        CHECK(ok && WIFEXITED(kst) && WEXITSTATUS(kst) == 0, "two readers: neither waits");
+        /* A job that began earlier never waits for a later one, even when it
+         * turns into a writer: two jobs never wait for each other. */
+        m = 0;
+        r = begin(sfd, DMA_BUF_SYNC_READ, &m, &f);
+        if (f >= 0)
+            close(f);
+        kid = fork();
+        if (kid == 0) {
+            unsigned km = 0;
+            int kf = -1;
+            int kr = begin(sfd, DMA_BUF_SYNC_READ, &km, &kf);
+            if (write(said[1], "b", 1) != 1 || !got(go[0]))
+                _exit(2);
+            _exit(kr == 0 && end(sfd, DMA_BUF_SYNC_READ, km, -1) == 0 ? 0 : 1);
+        }
+        ok = r == 0 && got(said[0]);
+        t0 = now_ns();
+        r = begin(sfd, DMA_BUF_SYNC_WRITE, &m, &f); /* the same job, now drawing too */
+        took = now_ns() - t0;
+        if (f >= 0)
+            close(f);
+        ok = ok && r == 0 && took < 30000000ull && end(sfd, DMA_BUF_SYNC_WRITE, m, -1) == 0 && write(go[1], "g", 1) == 1;
+        waitpid(kid, &kst, 0);
+        CHECK(ok && WIFEXITED(kst) && WEXITSTATUS(kst) == 0,
+              "a job that began earlier doesn't wait for a later one, even turned writer (%.1f ms)", took / 1e6);
+        /* A job never submitted: the next one waits 100 ms at most. */
+        kid = fork();
+        if (kid == 0) {
+            unsigned km = 0;
+            int kf = -1;
+            begin(sfd, DMA_BUF_SYNC_WRITE, &km, &kf);
+            if (write(said[1], "b", 1) != 1 || !got(go[0]))
+                _exit(2);
+            _exit(0);
+        }
+        ok = got(said[0]);
+        m = 0;
+        t0 = now_ns();
+        r = begin(sfd, DMA_BUF_SYNC_READ, &m, &f);
+        took = now_ns() - t0;
+        if (f >= 0)
+            close(f);
+        end(sfd, DMA_BUF_SYNC_READ, m, -1);
+        CHECK(ok && r == 2 && took >= 90000000ull && took < 200000000ull,
+              "a job begun and never submitted: the next waits 100 ms, then goes on (%.1f ms)", took / 1e6);
+        /* ...and once its program is gone, nobody waits for it. */
+        ok = write(go[1], "g", 1) == 1;
+        waitpid(kid, &kst, 0);
+        usleep(50000); /* the service sees the connection close */
+        m = 0;
+        t0 = now_ns();
+        r = begin(sfd, DMA_BUF_SYNC_READ, &m, &f);
+        took = now_ns() - t0;
+        if (f >= 0)
+            close(f);
+        end(sfd, DMA_BUF_SYNC_READ, m, -1);
+        CHECK(ok && r == 0 && took < 30000000ull, "its program gone: nothing is waited for");
+        for (int i = 0; i < 2; i++) {
+            close(go[i]);
+            close(said[i]);
+            close(wf[i]);
         }
         close(sfd);
         if (sbo)

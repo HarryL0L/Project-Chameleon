@@ -46,6 +46,10 @@ API struct {
     /* native fences (GPU timestamps); gpu_hold: new fences stay unsignalled
      * until fake_gpu_release() */
     int fences_created, fences_destroyed, flushes, gpu_hold, query_deletes;
+    /* eglWaitSyncKHR on a sync made of a fence file (EGL_SYNC_NATIVE_FENCE_FD_ANDROID),
+     * and that file's inode */
+    int gpu_waits;
+    long gpu_waited_ino;
 } fake_state;
 
 static void *fence_signal(void *arg)
@@ -389,6 +393,19 @@ API EGLBoolean eglSignalSyncKHR(EGLDisplay d, EGLSyncKHR s, EGLenum mode)
     (void)mode;
     return d == k_display && s != EGL_NO_SYNC_KHR;
 }
+static EGLSyncKHR const k_file_sync = (EGLSyncKHR)0xf11e; /* made of a fence file */
+static long g_file_sync_ino;
+API EGLint eglWaitSyncKHR(EGLDisplay d, EGLSyncKHR s, EGLint flags)
+{
+    (void)flags;
+    if (d != k_display || s == EGL_NO_SYNC_KHR)
+        return EGL_FALSE;
+    if (s == k_file_sync) {
+        fake_state.gpu_waits++;
+        fake_state.gpu_waited_ino = g_file_sync_ino;
+    }
+    return EGL_TRUE;
+}
 /* Android's libEGL: the EGL 1.5 entry point, even on a 1.4 driver. */
 API EGLBoolean eglWaitSync(EGLDisplay d, EGLSync s, EGLint flags)
 {
@@ -436,6 +453,7 @@ API EGLClientBuffer eglGetNativeClientBufferANDROID(const struct AHardwareBuffer
 static EGLSyncKHR const k_plain_sync = (EGLSyncKHR)0x5ec; /* any EGL_SYNC_FENCE_KHR sync */
 static struct fake_sync {
     int used, flushed, signalled, pipe[2];
+    int gone; /* destroyed while unfinished: its fence file still waits for the GPU */
     uint64_t time;
     ino_t ino; /* the pipe's: its fds outlive the sync, as a sync file does */
 } g_syncs[SYNCS];
@@ -453,12 +471,24 @@ static void sync_signal(struct fake_sync *s)
 API void fake_gpu_release(void)
 {
     for (int i = 0; i < SYNCS; i++)
-        if (g_syncs[i].used)
+        if (g_syncs[i].used) {
             sync_signal(&g_syncs[i]);
+            if (g_syncs[i].gone) {
+                close(g_syncs[i].pipe[0]);
+                close(g_syncs[i].pipe[1]);
+                g_syncs[i].used = g_syncs[i].gone = 0;
+            }
+        }
 }
 API EGLSyncKHR eglCreateSyncKHR(EGLDisplay d, EGLenum type, const EGLint *a)
 {
-    (void)a;
+    for (const EGLint *x = a; x && x[0] != EGL_NONE; x += 2)
+        if (x[0] == EGL_SYNC_NATIVE_FENCE_FD_ANDROID && x[1] >= 0 && type == EGL_SYNC_NATIVE_FENCE_ANDROID) {
+            struct stat st;
+            g_file_sync_ino = fstat(x[1], &st) == 0 ? (long)st.st_ino : 0;
+            close(x[1]); /* the sync owns it */
+            return k_file_sync;
+        }
     if (d == k_display && type == EGL_SYNC_FENCE_KHR)
         return k_plain_sync;
     if (d != k_display || type != EGL_SYNC_NATIVE_FENCE_ANDROID)
@@ -481,21 +511,25 @@ API EGLSyncKHR eglCreateSyncKHR(EGLDisplay d, EGLenum type, const EGLint *a)
 static struct fake_sync *fake_sync(EGLSyncKHR s)
 {
     for (int i = 0; i < SYNCS; i++)
-        if (g_syncs[i].used && (EGLSyncKHR)&g_syncs[i] == s)
+        if (g_syncs[i].used && !g_syncs[i].gone && (EGLSyncKHR)&g_syncs[i] == s)
             return &g_syncs[i];
     return NULL;
 }
 API EGLBoolean eglDestroySyncKHR(EGLDisplay d, EGLSyncKHR sync)
 {
     struct fake_sync *s = fake_sync(sync);
-    if (d == k_display && sync == k_plain_sync)
+    if (d == k_display && (sync == k_plain_sync || sync == k_file_sync))
         return EGL_TRUE;
     if (d != k_display || !s)
         return EGL_FALSE;
+    fake_state.fences_destroyed++;
+    if (!s->signalled) {
+        s->gone = 1; /* as on Android, destroying the sync doesn't finish the GPU's work */
+        return EGL_TRUE;
+    }
     close(s->pipe[0]);
     close(s->pipe[1]);
     s->used = 0;
-    fake_state.fences_destroyed++;
     return EGL_TRUE;
 }
 API EGLint eglDupNativeFenceFDANDROID(EGLDisplay d, EGLSyncKHR sync)
@@ -598,7 +632,7 @@ static struct {
     int exists, target, width, height, internal, immutable, level1;
     void *image;
 } g_tex[NAMES];
-static GLuint g_tex_2d, g_read_fb, g_fb_tex[NAMES];
+static GLuint g_tex_2d, g_read_fb, g_draw_fb, g_fb_tex[NAMES];
 static GLenum g_error;
 
 API GLenum glGetError(void)
@@ -609,7 +643,10 @@ API GLenum glGetError(void)
 }
 API void glGetIntegerv(GLenum pname, GLint *v)
 {
-    *v = pname == GL_TEXTURE_BINDING_2D ? (GLint)g_tex_2d : pname == GL_READ_FRAMEBUFFER_BINDING ? (GLint)g_read_fb : 0;
+    *v = pname == GL_TEXTURE_BINDING_2D            ? (GLint)g_tex_2d
+         : pname == GL_READ_FRAMEBUFFER_BINDING ? (GLint)g_read_fb
+         : pname == GL_DRAW_FRAMEBUFFER_BINDING ? (GLint)g_draw_fb
+                                                : 0;
 }
 API void glGenTextures(GLsizei n, GLuint *names)
 {
@@ -704,12 +741,15 @@ API void glBindFramebuffer(GLenum t, GLuint f)
 {
     if (t == GL_READ_FRAMEBUFFER || t == GL_FRAMEBUFFER)
         g_read_fb = f;
+    if (t == GL_DRAW_FRAMEBUFFER || t == GL_FRAMEBUFFER)
+        g_draw_fb = f;
 }
 API void glFramebufferTexture2D(GLenum t, GLenum attachment, GLenum textarget, GLuint tex, GLint level)
 {
-    (void)t, (void)attachment, (void)textarget, (void)level;
-    if (g_read_fb < NAMES)
-        g_fb_tex[g_read_fb] = tex;
+    (void)attachment, (void)textarget, (void)level;
+    GLuint fb = t == GL_READ_FRAMEBUFFER ? g_read_fb : g_draw_fb;
+    if (fb < NAMES)
+        g_fb_tex[fb] = tex;
 }
 API GLenum glCheckFramebufferStatus(GLenum t)
 {

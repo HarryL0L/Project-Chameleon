@@ -113,6 +113,8 @@ program's own, as before there was a namespace for them; see below),
 instead of the driver's; see below),
 `CHAMELEON_SYNC_WAIT=1` (programs wait for the GPU before handing any frame
 over, whoever reads it; see the buffers' fences below),
+`CHAMELEON_ORDER=0` (GLES programs don't order their GPU work on shared
+buffers by the buffers' fences; see below),
 `CHAMELEON_CPUS=all` (the session on every core; by default `chameleon-init`
 puts it on the cores whose top clock is above the slowest kind's, which the
 terminal names; a list such as `CHAMELEON_CPUS=4-7` names the cores).
@@ -199,8 +201,22 @@ terminal names; a list such as `CHAMELEON_CPUS=4-7` names the cores).
   windows, the program waits for the GPU before it hands the frame over, as
   it does for every frame with `CHAMELEON_SYNC_WAIT=1`. Limits: only
   `poll()` of the dmabuf alone is answered (polled with other files, or
-  with epoll, it always reads as ready), and only fences of GPU work that
-  writes are made.
+  with epoll, it always reads as ready).
+- GPU work on shared buffers is ordered as the kernel orders it, for GLES
+  programs (`libEGL_chameleon`): a texture or framebuffer made from a
+  session dmabuf asks for the buffer's fences when a program first reads or
+  draws it, and the GPU waits for them (a reader for the writers, a writer
+  for everyone); at the program's next submit (`glFlush`, `glFinish`, a swap,
+  a fence) its own fence is added to the buffer, as a reader or a writer.
+  The kernel decides that order at submit, Chameleon at first touch, so a
+  program also marks a job as coming: one that touches the buffer later in a
+  way that conflicts waits on the CPU until the earlier job is submitted (at
+  most 100 ms, then it goes on; a job left without a fence for 250 ms, or
+  whose program has gone, is no longer waited for). Not covered:
+  renderbuffers, colour attachments other than the first, Vulkan, and a
+  program drawing into a buffer the compositor still shows (X11 programs
+  that don't wait for Present's idle event, such as `xeyes`, can show half
+  frames with glamor; `xeyes +present` doesn't).
 - EGL is reported as 1.5 even where the driver says 1.4 (Mali): Android's
   libEGL has every 1.5 function for any driver since Android 10, mapped to
   the KHR ones, and libepoxy users (KWin 6.8's fence waits) need a 1.5

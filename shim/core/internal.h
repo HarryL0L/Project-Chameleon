@@ -295,7 +295,13 @@ enum {
     DMABUF_EXPORT, /* argument = DMA_BUF_SYNC_* flags. -> 0 + the fence */
     DMABUF_IMPORT, /* argument = flags, + the fence to add. -> 0 */
     DMABUF_WRITE,  /* + the fence of what was just drawn into it. -> 1 if who reads it asks for fences */
+    DMABUF_BEGIN,  /* argument = flags | 4 to wait no more | mark << 3 (0: new): a job is coming.
+                    * -> its mark, + the fence to wait for; or bit 32 set + an fd readable
+                    * once an earlier job it must come after has ended (ask again then) */
+    DMABUF_END,    /* argument = flags | mark << 3, maybe + the job's fence: the job was submitted */
 };
+/* Its card connection closed: the jobs a process began are gone. */
+void dmabuf_caller_gone(pid_t pid);
 /* Takes over `fence` (-1 if none came); *out gets an fd for the caller, or -1. */
 int64_t dmabuf_sync(dev_t dev, ino_t ino, int op, unsigned arg, int fence, int *out);
 int is_sync_file(int fd); /* kms.c */

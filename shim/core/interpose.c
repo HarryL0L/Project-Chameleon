@@ -608,6 +608,51 @@ int cham_dmabuf_write_fence(int dmabuf, int fence)
     return dmabuf_call(dmabuf, DMABUF_WRITE, 0, fence, NULL) == 1 && !always;
 }
 
+/* A job of this process on the session buffer `dmabuf` is coming
+ * (dmabuf.c, DMABUF_BEGIN): it waits until the jobs other programs began on
+ * it earlier and must come first have been submitted, up to BEGIN_WAIT_MS.
+ * *mark: 0 for a new job, then the job's mark. *fence: the fence the job's
+ * GPU work must wait for, or -1. -> 0, 1 if it waited, 2 if it waited and
+ * gave up; -1 if the buffer isn't one of the session's (or an old service). */
+#define BEGIN_WAIT_MS 100
+int cham_dmabuf_begin(int dmabuf, unsigned flags, unsigned *mark, int *fence)
+{
+    struct timespec t0, t;
+    int waited = 0, give_up = 0;
+    *fence = -1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        int out;
+        int64_t ret = dmabuf_call(dmabuf, DMABUF_BEGIN, (flags & 3) | (give_up ? 4u : 0u) | (*mark & 0x1fffffu) << 3,
+                                  -1, &out);
+        if (ret < 0) {
+            if (out >= 0)
+                close(out);
+            return -1;
+        }
+        *mark = (unsigned)(ret & 0x1fffff);
+        if (!(ret >> 32)) {
+            *fence = out;
+            return give_up ? 2 : waited;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        long left = BEGIN_WAIT_MS - ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000);
+        struct pollfd p = {.fd = out, .events = POLLIN};
+        int r = left > 0 ? poll(&p, 1, (int)left) : 0;
+        close(out);
+        waited = 1;
+        if (r == 0)
+            give_up = 1;
+    }
+}
+
+/* The job was submitted (DMABUF_END): its fence (-1: none, the mark just
+ * goes), given as a writer's or a reader's. -> 0, or -1. */
+int cham_dmabuf_end(int dmabuf, unsigned flags, unsigned mark, int fence)
+{
+    return dmabuf_call(dmabuf, DMABUF_END, (flags & 3) | (mark & 0x1fffffu) << 3, fence, NULL) == 0 ? 0 : -1;
+}
+
 /* DMA_BUF_IOCTL_EXPORT_SYNC_FILE and _IMPORT_SYNC_FILE on one of the
  * session's buffers. */
 static int dmabuf_ioctl(int fd, unsigned int request, void *arg)

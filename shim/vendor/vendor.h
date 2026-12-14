@@ -5,6 +5,7 @@
 #define CHAM_VENDOR_H
 
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <stdint.h>
 
 /* egl/egl.c */
@@ -36,6 +37,20 @@ void *cham_gl_real(const char *name); /* Android's GLES function */
 void *cham_gl_alias(const char *name); /* core function of an OES name we add */
 void cham_egl_present_wait(int dmabuf); /* see core/wlsync.c */
 void *cham_gl_stamp_proc(const char *name); /* GL_EXT_disjoint_timer_query's entry points */
+
+/* gles/order.c: GPU work on the session's buffers in the order a Linux
+ * driver keeps (see there). */
+void cham_order_image(EGLImageKHR image, int dmabuf);
+void cham_order_image_gone(EGLImageKHR image);
+void cham_order_target(unsigned target, EGLImageKHR image);
+void cham_order_bind_texture(unsigned tex);
+void cham_order_upload(unsigned target);
+void cham_order_delete_textures(int n, const unsigned *names);
+void cham_order_bind_framebuffer(unsigned target, unsigned fb);
+void cham_order_attach(unsigned target, unsigned attachment, unsigned tex);
+void cham_order_delete_framebuffers(int n, const unsigned *names);
+void cham_order_submit(void);
+void cham_order_context_gone(EGLContext ctx);
 
 /* bridge.c: is libchameleon.so (the card node, gbm's buffers) in this
  * process? It is in every program of a Chameleon session. */

@@ -32,25 +32,11 @@ GL_APICALL void GL_APIENTRY glBindBuffer(GLenum target, GLuint buffer)
     p_glBindBuffer(target, buffer);
 }
 
-static void (GL_APIENTRY *p_glBindFramebuffer)(GLenum target, GLuint framebuffer);
-GL_APICALL void GL_APIENTRY glBindFramebuffer(GLenum target, GLuint framebuffer)
-{
-    CHAM_NOTE_CALL("glBindFramebuffer");
-    p_glBindFramebuffer(target, framebuffer);
-}
-
 static void (GL_APIENTRY *p_glBindRenderbuffer)(GLenum target, GLuint renderbuffer);
 GL_APICALL void GL_APIENTRY glBindRenderbuffer(GLenum target, GLuint renderbuffer)
 {
     CHAM_NOTE_CALL("glBindRenderbuffer");
     p_glBindRenderbuffer(target, renderbuffer);
-}
-
-static void (GL_APIENTRY *p_glBindTexture)(GLenum target, GLuint texture);
-GL_APICALL void GL_APIENTRY glBindTexture(GLenum target, GLuint texture)
-{
-    CHAM_NOTE_CALL("glBindTexture");
-    p_glBindTexture(target, texture);
 }
 
 static void (GL_APIENTRY *p_glBlendColor)(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
@@ -207,13 +193,6 @@ GL_APICALL void GL_APIENTRY glDeleteBuffers(GLsizei n, const GLuint *buffers)
     p_glDeleteBuffers(n, buffers);
 }
 
-static void (GL_APIENTRY *p_glDeleteFramebuffers)(GLsizei n, const GLuint *framebuffers);
-GL_APICALL void GL_APIENTRY glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers)
-{
-    CHAM_NOTE_CALL("glDeleteFramebuffers");
-    p_glDeleteFramebuffers(n, framebuffers);
-}
-
 static void (GL_APIENTRY *p_glDeleteProgram)(GLuint program);
 GL_APICALL void GL_APIENTRY glDeleteProgram(GLuint program)
 {
@@ -233,13 +212,6 @@ GL_APICALL void GL_APIENTRY glDeleteShader(GLuint shader)
 {
     CHAM_NOTE_CALL("glDeleteShader");
     p_glDeleteShader(shader);
-}
-
-static void (GL_APIENTRY *p_glDeleteTextures)(GLsizei n, const GLuint *textures);
-GL_APICALL void GL_APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures)
-{
-    CHAM_NOTE_CALL("glDeleteTextures");
-    p_glDeleteTextures(n, textures);
 }
 
 static void (GL_APIENTRY *p_glDepthFunc)(GLenum func);
@@ -312,32 +284,11 @@ GL_APICALL void GL_APIENTRY glEnableVertexAttribArray(GLuint index)
     p_glEnableVertexAttribArray(index);
 }
 
-static void (GL_APIENTRY *p_glFinish)(void);
-GL_APICALL void GL_APIENTRY glFinish(void)
-{
-    CHAM_NOTE_CALL("glFinish");
-    p_glFinish();
-}
-
-static void (GL_APIENTRY *p_glFlush)(void);
-GL_APICALL void GL_APIENTRY glFlush(void)
-{
-    CHAM_NOTE_CALL("glFlush");
-    p_glFlush();
-}
-
 static void (GL_APIENTRY *p_glFramebufferRenderbuffer)(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
 GL_APICALL void GL_APIENTRY glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer)
 {
     CHAM_NOTE_CALL("glFramebufferRenderbuffer");
     p_glFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
-}
-
-static void (GL_APIENTRY *p_glFramebufferTexture2D)(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
-GL_APICALL void GL_APIENTRY glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level)
-{
-    CHAM_NOTE_CALL("glFramebufferTexture2D");
-    p_glFramebufferTexture2D(target, attachment, textarget, texture, level);
 }
 
 static void (GL_APIENTRY *p_glFrontFace)(GLenum mode);
@@ -2454,15 +2405,12 @@ GL_APICALL void GL_APIENTRY glTexStorage3DMultisample(GLenum target, GLsizei sam
     p_glTexStorage3DMultisample(target, samples, internalformat, width, height, depth, fixedsamplelocations);
 }
 
-
 const struct cham_gl_entry cham_gl_entries[] = {
     {"glActiveTexture", (void **)&p_glActiveTexture, (void *)glActiveTexture},
     {"glAttachShader", (void **)&p_glAttachShader, (void *)glAttachShader},
     {"glBindAttribLocation", (void **)&p_glBindAttribLocation, (void *)glBindAttribLocation},
     {"glBindBuffer", (void **)&p_glBindBuffer, (void *)glBindBuffer},
-    {"glBindFramebuffer", (void **)&p_glBindFramebuffer, (void *)glBindFramebuffer},
     {"glBindRenderbuffer", (void **)&p_glBindRenderbuffer, (void *)glBindRenderbuffer},
-    {"glBindTexture", (void **)&p_glBindTexture, (void *)glBindTexture},
     {"glBlendColor", (void **)&p_glBlendColor, (void *)glBlendColor},
     {"glBlendEquation", (void **)&p_glBlendEquation, (void *)glBlendEquation},
     {"glBlendEquationSeparate", (void **)&p_glBlendEquationSeparate, (void *)glBlendEquationSeparate},
@@ -2485,11 +2433,9 @@ const struct cham_gl_entry cham_gl_entries[] = {
     {"glCreateShader", (void **)&p_glCreateShader, (void *)glCreateShader},
     {"glCullFace", (void **)&p_glCullFace, (void *)glCullFace},
     {"glDeleteBuffers", (void **)&p_glDeleteBuffers, (void *)glDeleteBuffers},
-    {"glDeleteFramebuffers", (void **)&p_glDeleteFramebuffers, (void *)glDeleteFramebuffers},
     {"glDeleteProgram", (void **)&p_glDeleteProgram, (void *)glDeleteProgram},
     {"glDeleteRenderbuffers", (void **)&p_glDeleteRenderbuffers, (void *)glDeleteRenderbuffers},
     {"glDeleteShader", (void **)&p_glDeleteShader, (void *)glDeleteShader},
-    {"glDeleteTextures", (void **)&p_glDeleteTextures, (void *)glDeleteTextures},
     {"glDepthFunc", (void **)&p_glDepthFunc, (void *)glDepthFunc},
     {"glDepthMask", (void **)&p_glDepthMask, (void *)glDepthMask},
     {"glDepthRangef", (void **)&p_glDepthRangef, (void *)glDepthRangef},
@@ -2500,10 +2446,7 @@ const struct cham_gl_entry cham_gl_entries[] = {
     {"glDrawElements", (void **)&p_glDrawElements, (void *)glDrawElements},
     {"glEnable", (void **)&p_glEnable, (void *)glEnable},
     {"glEnableVertexAttribArray", (void **)&p_glEnableVertexAttribArray, (void *)glEnableVertexAttribArray},
-    {"glFinish", (void **)&p_glFinish, (void *)glFinish},
-    {"glFlush", (void **)&p_glFlush, (void *)glFlush},
     {"glFramebufferRenderbuffer", (void **)&p_glFramebufferRenderbuffer, (void *)glFramebufferRenderbuffer},
-    {"glFramebufferTexture2D", (void **)&p_glFramebufferTexture2D, (void *)glFramebufferTexture2D},
     {"glFrontFace", (void **)&p_glFrontFace, (void *)glFrontFace},
     {"glGenBuffers", (void **)&p_glGenBuffers, (void *)glGenBuffers},
     {"glGenerateMipmap", (void **)&p_glGenerateMipmap, (void *)glGenerateMipmap},
