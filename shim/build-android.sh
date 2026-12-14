@@ -8,7 +8,10 @@ OUT=${1:-out}
 mkdir -p "$OUT"
 : "${CC:?set CC to the NDK aarch64-linux-android29-clang}"
 CFLAGS="-O2 -g -Wall -Wextra -Wno-missing-field-initializers -fPIC -fvisibility=hidden -fno-emulated-tls \
-    -Ishim/include -Ishim/include/libdrm"
+    -Ishim/include -Ishim/include/libdrm \
+    -Wl,-z,max-page-size=16384"
+# Every command here links. Segments aligned to 16 KiB load on kernels with
+# 16 KiB pages (Android 15 and newer can have them) as well as on 4 KiB ones.
 # The card node, gbm's buffers and Wayland clients' implicit sync in every
 # program of the session; the card itself, input, the app link and apps'
 # buffers in chameleon-kernel.

@@ -51,7 +51,7 @@ jobs:
 
       - name: Build the probe with the NDK
         run: |
-          "$NDK_CC" -O2 -Wall -Wextra -o out/ahb_probe probe/ahb_probe.c -ldl
+          "$NDK_CC" -O2 -Wall -Wextra -Wl,-z,max-page-size=16384 -o out/ahb_probe probe/ahb_probe.c -ldl
 
       - name: Build the shim (chameleon/) with the NDK
         run: |
