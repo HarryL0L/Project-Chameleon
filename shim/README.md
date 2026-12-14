@@ -350,6 +350,9 @@ libxcb-present0 libx11-xcb1`) runs, with memfd stand-ins for `AHardwareBuffer`:
 - udev monitors and libinput's udev backend starting on them, and other
   subsystems passing through, with the system's real libudev and libinput
   (`udev_test`);
+- `libchameleon_udev.so`'s file hooks on a thread with a small stack, as
+  Chromium makes them, for any path and for the card's own
+  (`small_stack_test`);
 - the GLSL fix-ups (`glsl_fix_test`);
 - the Vulkan driver under the system's Vulkan loader, with Mesa's lavapipe
   in Android's place: its lists, every kind of wrapped object reaching the

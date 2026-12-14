@@ -146,6 +146,35 @@ static int read_list(int s, struct cham_evdev_info *out, int max)
     return (int)count < max ? (int)count : max;
 }
 
+/* The count of the server's devices, keeping only device `want` (if it
+ * exists) in *keep: one description on the stack, not the whole list (this
+ * runs inside the file hooks, on any thread). */
+static int read_one(int s, int want, struct cham_evdev_info *keep)
+{
+    uint32_t count = 0;
+    if (recv(s, &count, sizeof count, MSG_WAITALL) != (ssize_t)sizeof count || count > CHAM_EVDEV_MAX_DEVICES)
+        return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        struct cham_evdev_info info;
+        if (recv(s, &info, sizeof info, MSG_WAITALL) != (ssize_t)sizeof info)
+            return 0;
+        info.name[sizeof info.name - 1] = info.udev_type[sizeof info.udev_type - 1] = '\0';
+        if ((int)i == want)
+            *keep = info;
+    }
+    return (int)count;
+}
+
+int cham_evdev_count(void)
+{
+    int s = connect_server();
+    if (s < 0)
+        return 0;
+    int n = read_one(s, -1, NULL);
+    close(s);
+    return n;
+}
+
 static int server_running(void)
 {
     int s = connect_server();
@@ -171,17 +200,15 @@ int cham_evdev_list(struct cham_evdev_info *out, int max)
 
 int cham_evdev_open(int index, struct cham_evdev_info *info)
 {
-    struct cham_evdev_info list[CHAM_EVDEV_MAX_DEVICES];
     uint32_t want = (uint32_t)index;
     int s = connect_server();
     if (s < 0)
         return -1;
-    if (index < 0 || index >= read_list(s, list, CHAM_EVDEV_MAX_DEVICES) ||
+    if (index < 0 || index >= read_one(s, index, info) ||
         send(s, &want, sizeof want, MSG_NOSIGNAL) != (ssize_t)sizeof want) {
         close(s);
         return -1;
     }
-    *info = list[index];
     return s;
 }
 

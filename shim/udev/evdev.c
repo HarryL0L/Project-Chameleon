@@ -126,9 +126,8 @@ static int real_close(int fd)
 /* N if path is the node of one of the server's devices, else -1. */
 static int index_of_node(const char *path)
 {
-    struct cham_evdev_info list[CHAM_EVDEV_MAX_DEVICES];
     int i = cham_evdev_index(path, DEVNODE_PREFIX);
-    return i >= 0 && i < cham_evdev_list(list, CHAM_EVDEV_MAX_DEVICES) ? i : -1;
+    return i >= 0 && i < cham_evdev_count() ? i : -1;
 }
 
 /* The client behind the program's fd, or NULL. */
@@ -501,7 +500,7 @@ EXPORT int open(const char *path, int flags, ...)
     va_start(ap, flags);
     mode_t mode = mode_arg(flags, ap);
     va_end(ap);
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     return next_open(cham_sys_path(path, buf, sizeof buf), flags, mode);
 }
 
@@ -517,7 +516,7 @@ EXPORT int openat(int dirfd, const char *path, int flags, ...)
     va_start(ap, flags);
     mode_t mode = mode_arg(flags, ap);
     va_end(ap);
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     return next_openat(dirfd, cham_sys_path(path, buf, sizeof buf), flags, mode);
 }
 
@@ -529,7 +528,7 @@ EXPORT int __open_2(const char *path, int flags)
     if (i >= 0)
         return open_node(i, flags);
     NEXT(__open_2);
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     return next___open_2(cham_sys_path(path, buf, sizeof buf), flags);
 }
 
@@ -539,7 +538,7 @@ EXPORT int __openat_2(int dirfd, const char *path, int flags)
     if (i >= 0)
         return open_node(i, flags);
     NEXT(__openat_2);
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     return next___openat_2(dirfd, cham_sys_path(path, buf, sizeof buf), flags);
 }
 
@@ -555,7 +554,7 @@ EXPORT int stat(const char *path, struct stat *st)
     if (cham_sys_node_stat(path, st))
         return 0;
     NEXT(stat);
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     return next_stat(cham_sys_path(path, buf, sizeof buf), st);
 }
 
@@ -569,7 +568,7 @@ EXPORT int lstat(const char *path, struct stat *st)
     if (cham_sys_node_stat(path, st))
         return 0;
     NEXT(lstat);
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     return next_lstat(cham_sys_path(path, buf, sizeof buf), st);
 }
 
@@ -583,7 +582,7 @@ EXPORT int fstatat(int dirfd, const char *path, struct stat *st, int flags)
     if (cham_sys_node_stat(path, st))
         return 0;
     NEXT(fstatat);
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     return next_fstatat(dirfd, cham_sys_path(path, buf, sizeof buf), st, flags);
 }
 

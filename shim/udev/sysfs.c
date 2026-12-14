@@ -50,7 +50,9 @@
 #define DEVICE "/sys/devices/platform/chameleon"
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
-static char g_root[PATH_MAX], g_real_root[PATH_MAX]; /* "" if the tree couldn't be made */
+/* The tree's place leaves room in a hook's path buffer for its longest entry
+ * (a /dev/dri name of the system's: up to 255 bytes). */
+static char g_root[CHAM_SYS_PATH_MAX - 320], g_real_root[PATH_MAX]; /* "" if the tree couldn't be made */
 static char g_failed[PATH_MAX]; /* the first entry that couldn't be made, */
 static int g_failed_errno;      /* and why */
 
@@ -75,7 +77,7 @@ static int failed(const char *path)
 
 static int write_file(const char *path, const char *text)
 {
-    char tmp[PATH_MAX];
+    char tmp[CHAM_SYS_PATH_MAX + 16];
     snprintf(tmp, sizeof tmp, "%s.%d", path, (int)getpid());
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0)
@@ -93,7 +95,7 @@ static int write_file(const char *path, const char *text)
 
 static int make_dirs(const char *path)
 {
-    char p[PATH_MAX];
+    char p[CHAM_SYS_PATH_MAX];
     snprintf(p, sizeof p, "%s", path);
     for (char *s = p + 1; *s; s++) {
         if (*s == '/') {
@@ -115,7 +117,7 @@ static int link_to(const char *target, const char *path)
  * /sys/dev/char link and its name in /dev/dri. */
 static int make_node(const char *name, unsigned minor)
 {
-    char p[PATH_MAX + 64], dir[PATH_MAX + 64], text[128]; /* g_root leaves room for the longest entry */
+    char p[CHAM_SYS_PATH_MAX], dir[CHAM_SYS_PATH_MAX], text[128]; /* g_root leaves room for the longest entry */
 #define AT(rel, ...) (snprintf(p, sizeof p, "%s" rel, g_root, __VA_ARGS__), p)
     snprintf(dir, sizeof dir, "%s" DEVICE "/drm/%s", g_root, name);
     snprintf(text, sizeof text, "MAJOR=226\nMINOR=%u\nDEVNAME=dri/%s\nDEVTYPE=drm_minor\n", minor, name);
@@ -149,13 +151,13 @@ static void build_tree(void)
 {
     check_numbers();
     const char *dir = getenv("XDG_RUNTIME_DIR");
-    if (!dir || snprintf(g_root, sizeof g_root, "%s/chameleon-sys-%s-%s", dir, CHAM_DRM_NAME, CHAM_RENDER_NAME) >= (int)sizeof g_root - 64) {
+    if (!dir || snprintf(g_root, sizeof g_root, "%s/chameleon-sys-%s-%s", dir, CHAM_DRM_NAME, CHAM_RENDER_NAME) >= (int)sizeof g_root) {
         dprintf(2, "chameleon: %s: sysfs: %s; libdrm won't find the card here\n", prog(),
                 dir ? "XDG_RUNTIME_DIR is too long for the card's device tree" : "XDG_RUNTIME_DIR isn't set, so there is no place for the card's device tree");
         g_root[0] = 0;
         return;
     }
-    char p[PATH_MAX + 64];
+    char p[CHAM_SYS_PATH_MAX];
 #define AT(rel) (snprintf(p, sizeof p, "%s%s", g_root, rel), p)
     int ok = make_dirs(AT("/sys/dev/char")) == 0 && make_dirs(AT("/sys/bus/platform")) == 0 &&
              make_dirs(AT("/sys/class/drm")) == 0 && make_dirs(AT("/dev/dri")) == 0 &&
@@ -210,14 +212,27 @@ static int prefixed(const char *path, const char *prefix)
     return strncmp(path, prefix, n) == 0 && (path[n] == 0 || path[n] == '/');
 }
 
+/* /sys/dev/char/226:N (or below it) for one of the card's two nodes. */
+static int char_dev(const char *path)
+{
+    static const char k_prefix[] = "/sys/dev/char/226:";
+    size_t n = sizeof k_prefix - 1;
+    if (strncmp(path, k_prefix, n) != 0 || path[n] < '0' || path[n] > '9' ||
+        (path[n] == '0' && path[n + 1] >= '0' && path[n + 1] <= '9')) /* the kernel's names have no leading zeros */
+        return 0;
+    unsigned m = 0;
+    const char *s = path + n;
+    for (; *s >= '0' && *s <= '9' && m < 1000; s++)
+        m = m * 10 + (unsigned)(*s - '0');
+    return (*s == 0 || *s == '/') && (m == CHAM_DRM_MINOR || m == CHAM_RENDER_MINOR);
+}
+
 const char *cham_sys_path(const char *path, char *buf, size_t size)
 {
-    char card_dev[40], render_dev[40];
-    snprintf(card_dev, sizeof card_dev, "/sys/dev/char/226:%u", CHAM_DRM_MINOR);
-    snprintf(render_dev, sizeof render_dev, "/sys/dev/char/226:%u", CHAM_RENDER_MINOR);
+    /* Plain compares first: this runs for every path any program opens. */
     if (!path || path[0] != '/' || is_node(path) ||
-        (!prefixed(path, card_dev) && !prefixed(path, render_dev) && !prefixed(path, DEVICE) &&
-         strcmp(path, "/dev/dri") != 0 && strcmp(path, "/dev/dri/") != 0))
+        (!char_dev(path) && !prefixed(path, DEVICE) && strcmp(path, "/dev/dri") != 0 &&
+         strcmp(path, "/dev/dri/") != 0))
         return path;
     pthread_once(&g_once, build_tree);
     if (!g_root[0])
@@ -250,7 +265,7 @@ int cham_sys_node_stat(const char *path, struct stat *st)
 
 EXPORT FILE *fopen(const char *path, const char *mode)
 {
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     NEXT(fopen);
     return next_fopen(cham_sys_path(path, buf, sizeof buf), mode);
 }
@@ -259,7 +274,7 @@ EXPORT FILE *fopen64(const char *path, const char *mode) __attribute__((alias("f
 
 EXPORT int access(const char *path, int mode)
 {
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     if (is_node(path) && cham_card_present()) /* uaccess, or the render node's mode: the user may use it */
         return 0;
     NEXT(access);
@@ -268,7 +283,7 @@ EXPORT int access(const char *path, int mode)
 
 EXPORT int faccessat(int dirfd, const char *path, int mode, int flags)
 {
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     if (is_node(path) && cham_card_present())
         return 0;
     NEXT(faccessat);
@@ -277,21 +292,21 @@ EXPORT int faccessat(int dirfd, const char *path, int mode, int flags)
 
 EXPORT DIR *opendir(const char *path)
 {
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     NEXT(opendir);
     return next_opendir(cham_sys_path(path, buf, sizeof buf));
 }
 
 EXPORT ssize_t readlink(const char *path, char *out, size_t size)
 {
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     NEXT(readlink);
     return next_readlink(cham_sys_path(path, buf, sizeof buf), out, size);
 }
 
 EXPORT ssize_t readlinkat(int dirfd, const char *path, char *out, size_t size)
 {
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     NEXT(readlinkat);
     return next_readlinkat(dirfd, cham_sys_path(path, buf, sizeof buf), out, size);
 }
@@ -299,7 +314,7 @@ EXPORT ssize_t readlinkat(int dirfd, const char *path, char *out, size_t size)
 /* Resolved inside the tree, then named as the system path it stands for. */
 EXPORT char *realpath(const char *path, char *resolved)
 {
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     const char *p = cham_sys_path(path, buf, sizeof buf);
     NEXT(realpath);
     char *r = next_realpath(p, resolved);
@@ -312,7 +327,7 @@ EXPORT char *realpath(const char *path, char *resolved)
 /* The checked variants programs built with _FORTIFY_SOURCE call instead. */
 EXPORT ssize_t __readlink_chk(const char *path, char *out, size_t size, size_t out_size)
 {
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     static ssize_t (*next)(const char *, char *, size_t, size_t);
     if (!next)
         *(void **)&next = cham_next("__readlink_chk");
@@ -322,7 +337,7 @@ EXPORT ssize_t __readlink_chk(const char *path, char *out, size_t size, size_t o
 
 EXPORT ssize_t __readlinkat_chk(int dirfd, const char *path, char *out, size_t size, size_t out_size)
 {
-    char buf[PATH_MAX];
+    char buf[CHAM_SYS_PATH_MAX];
     static ssize_t (*next)(int, const char *, char *, size_t, size_t);
     if (!next)
         *(void **)&next = cham_next("__readlinkat_chk");

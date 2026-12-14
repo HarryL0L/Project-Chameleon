@@ -23,6 +23,8 @@ static inline dev_t cham_evdev_devnum(int index)
 
 /* The devices chameleon-kernel serves; 0 if it isn't running. */
 int cham_evdev_list(struct cham_evdev_info *out, int max);
+/* How many devices the server has (0 if it isn't running). */
+int cham_evdev_count(void);
 /* A connection to the server for device `index` (its records follow:
  * common/chameleon_evdev.h), or -1; fills *info with the device's
  * description. */
@@ -37,6 +39,12 @@ int cham_card_present(void);
  * dynamic linker's lock, which a forked child may have inherited held by a
  * thread that no longer exists there. */
 void *cham_next(const char *name);
+
+/* The path buffers of the file hooks. They run on every thread of every
+ * program, some made with small stacks, so they stay small: a path this
+ * library maps is its tree's place in the runtime directory (kept shorter
+ * than this, sysfs.c) plus a short name of the card's. */
+#define CHAM_SYS_PATH_MAX 1024
 
 /* sysfs.c: `path` inside the card's sysfs entries or /dev/dri, as its place
  * in the tree standing for them (in buf); else `path` itself. */
