@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * The card's sysfs entries and its /dev/dri directory, as the kernel shows a
- * platform card with a primary and a render node (virtio-gpu on 6.8 has the
+ * platform card with a primary and a render node (virtio-gpu on 7.3 has the
  * same nodes):
  *
  *   /sys/dev/char/226:0 -> ../../devices/platform/chameleon/drm/card0

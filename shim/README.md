@@ -383,8 +383,8 @@ running a real Linux kernel (`refvm.sh`), against uinput devices with the
 same capabilities, and the two transcripts are diffed; likewise the card
 against vkms (`kms_conformance.c`) and its render node against virtio-gpu's
 (`render_conformance.c`). Needs QEMU, a static
-busybox, cpio, zstd and curl (it downloads Ubuntu's kernel from Launchpad
-once). CI runs it on every push too.
+busybox, cpio, zstd and curl (it downloads Ubuntu's mainline build of Linux
+7.3 once). CI runs it on every push too.
 
 - the EGL vendor through the system's real glvnd, with a stand-in for
   Android's driver, both as any program and as KWin;

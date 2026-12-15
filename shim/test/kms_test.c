@@ -1723,7 +1723,7 @@ int main(int argc, char **argv)
     secs = (now_ns() - t0) / 1e9;
     CHECK(ok && g_flips == 12, "12 flips without an app (%.1f fps, KWin keeps running)", 12 / secs);
 
-    /* As Linux 6.8 with vkms answers for a normal user (shim/test/refvm.sh). */
+    /* As Linux 7.3 with vkms answers for a normal user (shim/test/refvm.sh). */
     printf("files: master, client caps, handles, ownership\n");
     int root = geteuid() == 0; /* CAP_SYS_ADMIN may take master */
     int fd2 = open(dev_path, O_RDWR | O_CLOEXEC);
@@ -1823,7 +1823,7 @@ int main(int argc, char **argv)
     CHECK(fd4 >= 0 && drmIsMaster(fd4), "after the master closed, a new open becomes master");
     close(fd4);
 
-    /* As Linux 6.8 with virtio-gpu answers on its render node (shim/test/refvm.sh). */
+    /* As Linux 7.3 with virtio-gpu answers on its render node (shim/test/refvm.sh). */
     printf("render node\n");
     CHECK(stat("/dev/dri/renderD128", &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == makedev(226, 128),
           "stat: /dev/dri/renderD128 is 226:128");

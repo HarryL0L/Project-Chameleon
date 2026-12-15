@@ -9,7 +9,7 @@
  * commit that puts a framebuffer on the plane becomes a PRESENT to the app;
  * the app's FRAME_DONE becomes the page-flip event.
  *
- * Each open file has the kernel's per-file state (Linux 6.8, checked against
+ * Each open file has the kernel's per-file state (Linux 7.3, checked against
  * vkms with shim/test/refvm.sh): the first opener while there is no DRM
  * master becomes master and only it may commit; client caps, GEM handles,
  * framebuffers and property blobs belong to the file, and go when it closes.
@@ -2023,11 +2023,15 @@ static int set_client_cap(struct fake_fd *f, struct drm_set_client_cap *c)
         return 0;
     case 6: /* DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT: a feature of virtual GPUs' drivers */
         return -EOPNOTSUPP;
+    case 7: /* DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE */
+        if (!f->atomic || c->value > 1)
+            return -EINVAL;
+        return -EOPNOTSUPP; /* no plane has a colour pipeline */
     }
     return -EINVAL;
 }
 
-/* ---- DRM master and authentication (6.8's drm_auth.c) ---- */
+/* ---- DRM master and authentication (7.3's drm_auth.c) ---- */
 
 void kms_file_open(struct fake_fd *f)
 {
@@ -2157,7 +2161,7 @@ static int auth_magic(const struct drm_auth *a)
     return 0;
 }
 
-/* ---- the ioctl entry (6.8's drm_ioctl) ---- */
+/* ---- the ioctl entry (7.3's drm_ioctl) ---- */
 
 static int op_version(struct fake_fd *f, void *d) { (void)f; return get_version(d); }
 static int op_get_cap(struct fake_fd *f, void *d) { (void)f; return get_cap(d); }
@@ -2421,6 +2425,22 @@ static int op_noop(struct fake_fd *f, void *d) { (void)f; (void)d; return 0; }
 /* The timeline syncobj ioctls of a driver without DRIVER_SYNCOBJ_TIMELINE. */
 static int op_no_syncobj(struct fake_fd *f, void *d) { (void)f; (void)d; return -EOPNOTSUPP; }
 static int op_invalid(struct fake_fd *f, void *d) { (void)f; (void)d; return -EINVAL; }
+/* drm_set_client_name: a name for the file in the kernel's debug listings,
+ * which the card has none of; checked as the kernel checks it. */
+static int op_set_client_name(struct fake_fd *f, void *d)
+{
+    (void)f;
+    const struct drm_set_client_name *a = d;
+    char name[DRM_CLIENT_NAME_MAX_LEN];
+    if (a->name_len > sizeof name)
+        return -EINVAL;
+    if (card_copy_from(name, a->name, (size_t)a->name_len))
+        return -EFAULT;
+    for (size_t i = 0; i < a->name_len; i++)
+        if (name[i] <= ' ' || name[i] > '~') /* not isascii && isgraph (a NUL too) */
+            return -EINVAL;
+    return 0;
+}
 static int op_create_dumb(struct fake_fd *f, void *d) { return create_dumb(f, d); }
 static int op_map_dumb(struct fake_fd *f, void *d) { return map_dumb(f, d); }
 static int op_destroy_dumb(struct fake_fd *f, void *d)
@@ -2473,7 +2493,11 @@ static int op_gem_flink(struct fake_fd *f, void *d)
 }
 static int op_gem_open(struct fake_fd *f, void *d) { (void)f; (void)d; return -ENOENT; }
 
-#define DRM_CORE_IOCTL_COUNT 0xd1 /* up to DRM_IOCTL_MODE_CLOSEFB */
+/* Newer than some build machines' libdrm headers. */
+#ifndef DRM_IOCTL_GEM_CHANGE_HANDLE
+#define DRM_IOCTL_GEM_CHANGE_HANDLE DRM_IOWR(0xD2, uint32_t[2])
+#endif
+#define DRM_CORE_IOCTL_COUNT 0xd3 /* up to DRM_IOCTL_GEM_CHANGE_HANDLE */
 /* The kernel's permission flags (drm_ioctl.h). */
 #define AUTH 1   /* DRM_AUTH: an authenticated file (or a render file) */
 #define MASTER 2 /* DRM_MASTER: the current master */
@@ -2486,7 +2510,7 @@ struct ioctl_def {
     const char *name; /* for the report (report.c), without "DRM_IOCTL_" */
 };
 #define DEF(c, f, fl) [_IOC_NR(c)] = {(unsigned int)(c), (f), (fl), &#c[10]}
-/* Linux 6.8's core ioctls (drm_ioctls[], without the legacy ones 6.8 no
+/* Linux 7.3's core ioctls (drm_ioctls[], without the legacy ones 7.3 no
  * longer builds), with its flags. Those the card doesn't implement have no
  * function: after the permission checks they answer EINVAL. */
 static const struct ioctl_def k_ioctls[DRM_CORE_IOCTL_COUNT] = {
@@ -2565,6 +2589,8 @@ static const struct ioctl_def k_ioctls[DRM_CORE_IOCTL_COUNT] = {
     DEF(DRM_IOCTL_MODE_LIST_LESSEES, op_list_lessees, MASTER),
     DEF(DRM_IOCTL_MODE_GET_LEASE, op_get_lease, MASTER),
     DEF(DRM_IOCTL_MODE_REVOKE_LEASE, op_revoke_lease, MASTER),
+    DEF(DRM_IOCTL_SET_CLIENT_NAME, op_set_client_name, RENDER),
+    DEF(DRM_IOCTL_GEM_CHANGE_HANDLE, op_invalid, RENDER), /* drm_invalid_op in 7.3 */
 };
 
 /* drm_ioctl_permit, in its order. */
@@ -2591,7 +2617,7 @@ static int ioctl_run(struct fake_fd *f, unsigned int cmd, void *user_arg, const 
     const struct ioctl_def *def = nr < DRM_CORE_IOCTL_COUNT && !(nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END)
                                       ? &k_ioctls[nr]
                                       : NULL; /* driver ioctls: this driver has none */
-    if (!def || !def->cmd) { /* not an ioctl of 6.8's */
+    if (!def || !def->cmd) { /* not an ioctl of 7.3's */
         if (unknown_warnings++ < 20)
             cham_log("unsupported DRM ioctl 0x%08x (nr 0x%02x)", cmd, nr);
         return -EINVAL;

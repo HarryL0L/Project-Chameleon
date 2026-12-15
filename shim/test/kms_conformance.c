@@ -676,10 +676,13 @@ static void find_objects(int fd)
                                   .encoder_id_ptr = (uintptr_t)encs, .count_crtcs = 4, .count_connectors = 4,
                                   .count_encoders = 4};
     ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &r);
-    g_crtc = crtcs[0], g_conn = conns[0], g_enc = encs[0];
+    g_crtc = crtcs[0], g_conn = conns[0];
+    /* The connector's own encoder: the card's first may be another's (vkms lists its writeback one first). */
     struct drm_mode_modeinfo modes[64];
-    struct drm_mode_get_connector c = {.connector_id = g_conn, .modes_ptr = (uintptr_t)modes, .count_modes = 64};
+    struct drm_mode_get_connector c = {.connector_id = g_conn, .modes_ptr = (uintptr_t)modes, .count_modes = 64,
+                                       .encoders_ptr = (uintptr_t)encs, .count_encoders = 4};
     ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c);
+    g_enc = encs[0];
     g_mode = modes[0];
     struct drm_mode_get_plane_res pr = {.plane_id_ptr = (uintptr_t)planes, .count_planes = 8};
     ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr);
@@ -880,6 +883,42 @@ static void lease_checks(int fd)
     close(other);
 }
 
+/* Calls newer than the build machine's headers may know, by their numbers. */
+static void newer_calls(int fd)
+{
+    struct {
+        uint64_t len, name;
+    } n;
+#define SET_NAME DRM_IOWR(0xD1, n)
+    printf("== calls new since Linux 6.8\n");
+    n.len = 9, n.name = (uintptr_t) "chameleon";
+    result("SET_CLIENT_NAME", ioctl(fd, SET_NAME, &n));
+    n.len = 0, n.name = 0;
+    result("...of no length", ioctl(fd, SET_NAME, &n));
+    n.len = 3, n.name = (uintptr_t) "a b";
+    result("...with a space in it", ioctl(fd, SET_NAME, &n));
+    n.len = 3, n.name = (uintptr_t) "a\0b";
+    result("...with a NUL in it", ioctl(fd, SET_NAME, &n));
+    n.len = 2, n.name = (uintptr_t) "\303\251";
+    result("...with a byte that is no ASCII", ioctl(fd, SET_NAME, &n));
+    static const char longest[] = "0123456789012345678901234567890123456789012345678901234567890123x";
+    n.len = 64, n.name = (uintptr_t)longest;
+    result("...64 bytes long", ioctl(fd, SET_NAME, &n));
+    n.len = 65;
+    result("...65 bytes long", ioctl(fd, SET_NAME, &n));
+    n.len = 4, n.name = 16;
+    result("...at a bad pointer", ioctl(fd, SET_NAME, &n));
+    uint32_t change[2] = {1, 2};
+    result("GEM_CHANGE_HANDLE", ioctl(fd, DRM_IOWR(0xD2, change), change));
+    result("the number after it", ioctl(fd, DRM_IOWR(0xD3, change), change));
+    struct drm_set_client_cap cap = {7, 2}; /* DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE */
+    result("client cap PLANE_COLOR_PIPELINE 2", ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap));
+    cap.value = 1;
+    result("...1", ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap));
+    cap.value = 0;
+    result("...0", ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap));
+}
+
 int main(void)
 {
     const char *path = getenv("CHAMELEON_DRM_PATH");
@@ -891,6 +930,7 @@ int main(void)
     struct drm_set_client_cap cap = {DRM_CLIENT_CAP_ATOMIC, 1};
     ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap);
     find_objects(fd);
+    newer_calls(fd);
 
     printf("== ioctl numbers\n");
     int n = 0;

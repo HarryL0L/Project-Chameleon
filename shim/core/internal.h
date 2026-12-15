@@ -303,6 +303,8 @@ int is_sync_file(int fd); /* kms.c */
  * been seen yet), and handing back one we are done with (kept as that). */
 int fence_stub_locked(void);
 void fence_retire_locked(int fd);
+/* One new fence that signals when both have, or -1; neither is taken over. */
+int fence_merge(int a, int b);
 
 /* ---- syncobj.c: the card's sync objects (binary ones), under g_lock ---- */
 int syncobj_create(struct fake_fd *f, void *d);
