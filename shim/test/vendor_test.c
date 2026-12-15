@@ -37,6 +37,7 @@ struct fake_state {
     GLuint vao_bound;
     int gpu_ms, fence_files;
     int fences_created, fences_destroyed, flushes, gpu_hold, query_deletes;
+    int border_fn;
 };
 
 #define TIMESTAMP 0x8E28    /* GL_TIMESTAMP_EXT */
@@ -483,6 +484,22 @@ int main(void)
     if (bind_vao)
         bind_vao(5);
     CHECK(bind_vao && st->vao_bound == 5, "glBindVertexArrayOES is the core glBindVertexArray");
+    /* the added GL_OES_texture_border_clamp comes with its eight functions */
+    static const char *const border[] = {"glTexParameterIivOES",        "glTexParameterIuivOES",
+                                         "glGetTexParameterIivOES",     "glGetTexParameterIuivOES",
+                                         "glSamplerParameterIivOES",    "glSamplerParameterIuivOES",
+                                         "glGetSamplerParameterIivOES", "glGetSamplerParameterIuivOES"};
+    int served = 0, want = getenv("FAKE_GL_ES31") ? 10 : 0;
+    for (int i = 0; i < 8; i++) {
+        void (*fn)(GLuint, GLenum, void *) = (void (*)(GLuint, GLenum, void *))eglGetProcAddress(border[i]);
+        GLint v[4] = {0};
+        st->border_fn = 0;
+        if (fn)
+            fn(GL_TEXTURE_2D, 0x1004 /* GL_TEXTURE_BORDER_COLOR */, v);
+        served += st->border_fn == want + i + 1;
+    }
+    CHECK(served == 8, "GL_OES_texture_border_clamp's functions are %s (%d of 8)",
+          want ? "the driver's GL_EXT_texture_border_clamp ones" : "the core ones of OpenGL ES 3.2", served);
     const char *src = "#if GL_FOO\nx\n#endif\n";
     glShaderSource(1, 1, &src, NULL);
     CHECK(strstr(st->shader, "defined(GL_FOO)") != NULL, "glShaderSource through glvnd gets the GLSL fix");

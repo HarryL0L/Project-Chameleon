@@ -278,6 +278,9 @@ __EGL_VENDOR_LIBRARY_FILENAMES="$OUT/chameleon-vendor.json" CHAMELEON_ANDROID_EG
 # A driver whose fences tell no time keeps the timer query hidden.
 __EGL_VENDOR_LIBRARY_FILENAMES="$OUT/chameleon-vendor.json" CHAMELEON_ANDROID_EGL="$OUT/fake_android_gl.so" \
     CHAMELEON_ANDROID_GLES="$OUT/fake_android_gl.so" FAKE_FENCE_NO_TIME=1 "$OUT/vendor_test"
+# An OpenGL ES 3.1 driver with the border clamp under its EXT name only.
+__EGL_VENDOR_LIBRARY_FILENAMES="$OUT/chameleon-vendor.json" CHAMELEON_ANDROID_EGL="$OUT/fake_android_gl.so" \
+    CHAMELEON_ANDROID_GLES="$OUT/fake_android_gl.so" FAKE_GL_ES31=1 "$OUT/vendor_test"
 start_kernel "$OUT/runtime-vendor" "$OUT/presenter-none" 0
 __EGL_VENDOR_LIBRARY_FILENAMES="$OUT/chameleon-vendor.json" CHAMELEON_ANDROID_EGL="$OUT/fake_android_gl.so" \
     CHAMELEON_ANDROID_GLES="$OUT/fake_android_gl.so" XDG_RUNTIME_DIR="$OUT/runtime-vendor" \

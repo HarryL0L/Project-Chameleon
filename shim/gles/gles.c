@@ -883,19 +883,69 @@ void *cham_gl_get_proc(const char *name)
     return NULL;
 }
 
-/* The core function behind an *OES function of GL_OES_vertex_array_object
- * (added above on OpenGL ES 3.0, where the driver need not export the OES
- * names), or NULL. */
+/* GL_OES_texture_border_clamp's functions. The name is added above for
+ * drivers that have them under other names only, so each call picks: the
+ * core function on OpenGL ES 3.2, else the driver's own OES one where it
+ * lists the extension, else GL_EXT_texture_border_clamp's (the same functions
+ * by another name). The version and the list are the current context's. */
+static void *border_fn(const char *core, const char *oes, const char *ext)
+{
+    const char *version = (const char *)p_glGetString(GL_VERSION);
+    const char *all = (const char *)p_glGetString(GL_EXTENSIONS);
+    int major = 0, minor = 0;
+    if (version && sscanf(version, "OpenGL ES %d.%d", &major, &minor) == 2 && (major > 3 || (major == 3 && minor >= 2)))
+        return cham_gl_get_proc(core);
+    return cham_gl_real(all && has_extension(all, "GL_OES_texture_border_clamp") ? oes : ext);
+}
+
+#define BORDER(name, object, value)                                                    \
+    static void GL_APIENTRY border_##name(object o, GLenum pname, value v)             \
+    {                                                                                  \
+        void (GL_APIENTRY *fn)(object, GLenum, value) =                                \
+            border_fn("gl" #name, "gl" #name "OES", "gl" #name "EXT");                 \
+        if (fn)                                                                        \
+            fn(o, pname, v);                                                           \
+    }
+BORDER(TexParameterIiv, GLenum, const GLint *)
+BORDER(TexParameterIuiv, GLenum, const GLuint *)
+BORDER(GetTexParameterIiv, GLenum, GLint *)
+BORDER(GetTexParameterIuiv, GLenum, GLuint *)
+BORDER(SamplerParameterIiv, GLuint, const GLint *)
+BORDER(SamplerParameterIuiv, GLuint, const GLuint *)
+BORDER(GetSamplerParameterIiv, GLuint, GLint *)
+BORDER(GetSamplerParameterIuiv, GLuint, GLuint *)
+#undef BORDER
+
+/* The function behind an *OES function of the extensions added above, whose
+ * OES names the driver need not export: GL_OES_vertex_array_object's are the
+ * core ones of OpenGL ES 3.0, GL_OES_texture_border_clamp's see above. NULL
+ * for any other name. */
 void *cham_gl_alias(const char *name)
 {
     static const char *const vao[] = {"glBindVertexArrayOES", "glDeleteVertexArraysOES", "glGenVertexArraysOES",
                                       "glIsVertexArrayOES"};
+    static const struct {
+        const char *name;
+        void *fn;
+    } border[] = {
+        {"glTexParameterIivOES", border_TexParameterIiv},
+        {"glTexParameterIuivOES", border_TexParameterIuiv},
+        {"glGetTexParameterIivOES", border_GetTexParameterIiv},
+        {"glGetTexParameterIuivOES", border_GetTexParameterIuiv},
+        {"glSamplerParameterIivOES", border_SamplerParameterIiv},
+        {"glSamplerParameterIuivOES", border_SamplerParameterIuiv},
+        {"glGetSamplerParameterIivOES", border_GetSamplerParameterIiv},
+        {"glGetSamplerParameterIuivOES", border_GetSamplerParameterIuiv},
+    };
     for (size_t i = 0; i < sizeof vao / sizeof vao[0]; i++)
         if (strcmp(name, vao[i]) == 0) {
             char core[32];
             snprintf(core, sizeof core, "%.*s", (int)(strlen(name) - 3), name);
             return cham_gl_get_proc(core);
         }
+    for (size_t i = 0; i < sizeof border / sizeof border[0]; i++)
+        if (strcmp(name, border[i].name) == 0)
+            return border[i].fn;
     return NULL;
 }
 
