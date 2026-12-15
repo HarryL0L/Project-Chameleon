@@ -73,4 +73,54 @@ int cham_window_x11_size(struct cham_window *w, int ask, int *width, int *height
 int cham_window_xlib_available(void);
 void *cham_window_xlib_connection(void *display);
 
+
+/* Where a window's frames spend their time, said in a recorded session
+ * (chameleon --debug-log) only: every 5 s one "frame time:" line per
+ * process, which the recorder (shim/log/log.c) sums up at the session's end.
+ * The parts don't overlap, so they add up to a frame. */
+enum {
+    CHAM_FT_ACQUIRE,     /* a whole vkAcquireNextImageKHR */
+    CHAM_FT_WAIT_ACQUIRE, /* of it: waiting for the compositor to give a buffer back */
+    CHAM_FT_WAIT,        /* the same wait, inside the present */
+    CHAM_FT_PACE,        /* waiting for the compositor's frame callback */
+    CHAM_FT_DRIVER,      /* the driver's swap, present or submit */
+    CHAM_FT_READER,      /* taking the frame out of the AImageReader */
+    CHAM_FT_BUFFER,      /* finding the buffer, or sharing a new one with the session */
+    CHAM_FT_FENCE,       /* giving the frame's fence to chameleon-kernel */
+    CHAM_FT_GPU,         /* waiting here for the GPU to finish the frame */
+    CHAM_FT_COMMIT,      /* the requests to the compositor or X server */
+    CHAM_FT_PARTS
+};
+/* 1 in a recorded session. */
+/* Why a frame's time went where it did: each counted, and said with the
+ * times ("frame whys" lines). */
+enum {
+    CHAM_FW_FENCE_LEFT,   /* the compositor waits for the GPU itself */
+    CHAM_FW_GPU_NOT_ASKED, /* waited here: the compositor has not asked for the buffer's fence */
+    CHAM_FW_GPU_SWITCH,   /* waited here: CHAMELEON_SYNC_WAIT=1 */
+    CHAM_FW_GPU_X11,      /* waited here: an X server's window */
+    CHAM_FW_GPU_REFUSED,  /* waited here: chameleon-kernel did not take the fence */
+    CHAM_FW_NO_FENCE,     /* the frame came without a fence */
+    CHAM_FW_BUFFER_NEW,   /* the buffer was new to the session and the compositor */
+    CHAM_FW_BUFFER_AGAIN, /* a known buffer told again: the window's format changed */
+    CHAM_FW_WAIT_HELD,    /* waited for a buffer: the compositor held all the swapchain's others */
+    CHAM_FW_WAIT_QUEUE,   /* waited for a buffer: Android's queue gives out no more */
+    CHAM_FW_PACE,         /* waited for the frame callback: one frame a refresh asked for */
+    CHAM_FW_WHYS
+};
+void cham_frame_why(int why);
+/* A whole line of a recorded session, to its recorder. */
+void cham_frame_say(const char *line, int len);
+/* How many images the window's swapchain has (said with CHAM_FW_WAIT_HELD). */
+void cham_frame_images(int count);
+int cham_frame_timed(void);
+/* The clock the parts are measured on (ns). */
+uint64_t cham_frame_now(void);
+void cham_frame_time(int part, uint64_t ns);
+/* Around a whole present or swap: begin gives its start (0: not timed) and
+ * counts the time since the last one ended as the program's; end counts the
+ * frame. kind: what shows the frame, in words. */
+uint64_t cham_frame_begin(void);
+void cham_frame_end(uint64_t begin, const char *kind, int width, int height);
+
 #endif

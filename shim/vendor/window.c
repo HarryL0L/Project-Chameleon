@@ -46,6 +46,223 @@
 #include "vendor.h"
 #include "window.h"
 
+/* ---- where a frame's time goes (window.h) ---- */
+
+static struct {
+    pthread_mutex_t lock;
+    int on, out;                              /* on: -1 not looked at yet; out: where lines go */
+    uint64_t since, last_end, frames, waits;  /* waits: frames that waited for a buffer */
+    uint64_t between, between_max, present, present_max;
+    uint64_t sum[CHAM_FT_PARTS], max[CHAM_FT_PARTS];
+    uint64_t why[CHAM_FW_WHYS];
+    char kind[64];
+    int w, h, images;
+} g_ft = {.lock = PTHREAD_MUTEX_INITIALIZER, .on = -1, .out = 2};
+
+int cham_frame_timed(void)
+{
+    int on = __atomic_load_n(&g_ft.on, __ATOMIC_ACQUIRE);
+    if (on < 0) {
+        on = getenv("CHAMELEON_DEBUG_LOG") != NULL;
+        /* Straight to the recorder, whose pipe the launcher names: a
+         * program started in a terminal of the session prints elsewhere.
+         * Never waited for: a line the pipe has no room for is dropped. */
+        const char *pipe = on ? getenv("CHAMELEON_DEBUG_PIPE") : NULL;
+        int fd = pipe ? open(pipe, O_WRONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+        pthread_mutex_lock(&g_ft.lock);
+        if (g_ft.on < 0) {
+            if (fd >= 0)
+                g_ft.out = fd, fd = -1;
+            __atomic_store_n(&g_ft.on, on, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_ft.lock);
+        if (fd >= 0)
+            close(fd);
+    }
+    return on;
+}
+
+uint64_t cham_frame_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+void cham_frame_time(int part, uint64_t ns)
+{
+    pthread_mutex_lock(&g_ft.lock);
+    g_ft.sum[part] += ns;
+    if (ns > g_ft.max[part])
+        g_ft.max[part] = ns;
+    if ((part == CHAM_FT_WAIT || part == CHAM_FT_WAIT_ACQUIRE) && ns)
+        g_ft.waits++;
+    pthread_mutex_unlock(&g_ft.lock);
+}
+
+void cham_frame_say(const char *line, int len)
+{
+    if (!cham_frame_timed())
+        return;
+    if (write(g_ft.out, line, (size_t)len) < 0 && g_ft.out != 2)
+        (void)!write(2, line, (size_t)len);
+}
+
+void cham_frame_why(int why)
+{
+    if (!cham_frame_timed())
+        return;
+    pthread_mutex_lock(&g_ft.lock);
+    g_ft.why[why]++;
+    pthread_mutex_unlock(&g_ft.lock);
+}
+
+void cham_frame_images(int count)
+{
+    g_ft.images = count;
+}
+
+static const char *const k_whys[CHAM_FW_WHYS] = {
+    [CHAM_FW_FENCE_LEFT] = "the GPU was not waited for here, since the compositor had asked for the buffer's fence",
+    [CHAM_FW_GPU_NOT_ASKED] = "the GPU was waited for here, since the compositor had not asked for that buffer's "
+                              "fence yet",
+    [CHAM_FW_GPU_SWITCH] = "the GPU was waited for here, since CHAMELEON_SYNC_WAIT=1 is set",
+    [CHAM_FW_GPU_X11] = "the GPU was waited for here, since an X server is not left to wait for it",
+    [CHAM_FW_GPU_REFUSED] = "the GPU was waited for here, since chameleon-kernel did not take the frame's fence",
+    [CHAM_FW_NO_FENCE] = "the frame came without a fence, so nothing waited for the GPU",
+    [CHAM_FW_BUFFER_NEW] = "the frame's buffer was a new one, shared with chameleon-kernel and told to the compositor",
+    [CHAM_FW_BUFFER_AGAIN] = "the frame's buffer was told to the compositor again, since the window's format changed",
+    [CHAM_FW_WAIT_HELD] = "a buffer was waited for, since the compositor held every image the program did not",
+    [CHAM_FW_WAIT_QUEUE] = "a buffer was waited for, since Android's queue gives out no more until the compositor "
+                           "gives one back",
+    [CHAM_FW_PACE] = "the frame callback was waited for, since the program asked for one frame a refresh",
+};
+
+/* One line of the frames since the last one; a line is one write of less
+ * than PIPE_BUF, so it stays whole among the other programs' lines. */
+static void frame_time_say_locked(uint64_t now)
+{
+    if (!g_ft.frames)
+        return;
+    /* In a present but none of its parts; in an acquire but not waiting;
+     * between presents but not in an acquire. */
+    uint64_t in_present = g_ft.sum[CHAM_FT_WAIT] + g_ft.sum[CHAM_FT_PACE] + g_ft.sum[CHAM_FT_DRIVER] +
+                          g_ft.sum[CHAM_FT_READER] + g_ft.sum[CHAM_FT_BUFFER] + g_ft.sum[CHAM_FT_FENCE] +
+                          g_ft.sum[CHAM_FT_GPU] + g_ft.sum[CHAM_FT_COMMIT];
+    uint64_t rest = g_ft.present > in_present ? g_ft.present - in_present : 0;
+    uint64_t acquire = g_ft.sum[CHAM_FT_ACQUIRE] > g_ft.sum[CHAM_FT_WAIT_ACQUIRE]
+                           ? g_ft.sum[CHAM_FT_ACQUIRE] - g_ft.sum[CHAM_FT_WAIT_ACQUIRE] : 0;
+    uint64_t program = g_ft.between > g_ft.sum[CHAM_FT_ACQUIRE] ? g_ft.between - g_ft.sum[CHAM_FT_ACQUIRE] : 0;
+    uint64_t wait_max = g_ft.max[CHAM_FT_WAIT] > g_ft.max[CHAM_FT_WAIT_ACQUIRE] ? g_ft.max[CHAM_FT_WAIT]
+                                                                                   : g_ft.max[CHAM_FT_WAIT_ACQUIRE];
+    const struct {
+        const char *name;
+        uint64_t sum, max;
+    } parts[] = {
+        {"the program's own work", program, g_ft.between_max},
+        {"taking a buffer to draw into", acquire, g_ft.max[CHAM_FT_ACQUIRE]},
+        {"waiting for the compositor to give a buffer back", g_ft.sum[CHAM_FT_WAIT] + g_ft.sum[CHAM_FT_WAIT_ACQUIRE],
+         wait_max},
+        {"waiting for the compositor's frame callback", g_ft.sum[CHAM_FT_PACE], g_ft.max[CHAM_FT_PACE]},
+        {"the GPU driver's swap or submit", g_ft.sum[CHAM_FT_DRIVER], g_ft.max[CHAM_FT_DRIVER]},
+        {"taking the frame from Android's queue", g_ft.sum[CHAM_FT_READER], g_ft.max[CHAM_FT_READER]},
+        {"finding or sharing the frame's buffer", g_ft.sum[CHAM_FT_BUFFER], g_ft.max[CHAM_FT_BUFFER]},
+        {"giving the frame's fence to chameleon-kernel", g_ft.sum[CHAM_FT_FENCE], g_ft.max[CHAM_FT_FENCE]},
+        {"waiting here for the GPU to finish the frame", g_ft.sum[CHAM_FT_GPU], g_ft.max[CHAM_FT_GPU]},
+        {"the requests to the compositor", g_ft.sum[CHAM_FT_COMMIT], g_ft.max[CHAM_FT_COMMIT]},
+        {"the rest of the present", rest, g_ft.present_max},
+    };
+    char comm[32] = "?", buf[2048];
+    FILE *f = fopen("/proc/self/comm", "re");
+    if (f) {
+        if (fgets(comm, sizeof comm, f))
+            comm[strcspn(comm, "\n")] = 0;
+        fclose(f);
+    }
+    double secs = (double)(now - g_ft.since) / 1e9;
+    int len = snprintf(buf, sizeof buf,
+                       "chameleon: frame time: %s[%d], %s, %dx%d: %llu frames in %.1f s (%.1f a second), %llu of them "
+                       "waited for a buffer; ms a frame, average/most:",
+                       comm, (int)getpid(), g_ft.kind, g_ft.w, g_ft.h, (unsigned long long)g_ft.frames, secs,
+                       secs > 0 ? (double)g_ft.frames / secs : 0, (unsigned long long)g_ft.waits);
+    for (size_t k = 0; k < sizeof parts / sizeof parts[0] && len < (int)sizeof buf - 2; k++)
+        len += snprintf(buf + len, sizeof buf - 2 - (size_t)len, "%s %s %.3f/%.1f", k ? ";" : "", parts[k].name,
+                        (double)parts[k].sum / 1e6 / (double)g_ft.frames, (double)parts[k].max / 1e6);
+    if (len > (int)sizeof buf - 2)
+        len = (int)sizeof buf - 2;
+    buf[len++] = '\n';
+    if (write(g_ft.out, buf, (size_t)len) < 0 && g_ft.out != 2)
+        (void)!write(2, buf, (size_t)len);
+    /* And why, as a line of its own. */
+    len = snprintf(buf, sizeof buf, "chameleon: frame whys: %s[%d], %s:", comm, (int)getpid(), g_ft.kind);
+    int said = 0;
+    for (int k = 0; k < CHAM_FW_WHYS && len < (int)sizeof buf - 2; k++) {
+        if (!g_ft.why[k])
+            continue;
+        len += snprintf(buf + len, sizeof buf - 2 - (size_t)len, "%s %llu times %s", said++ ? ";" : "",
+                        (unsigned long long)g_ft.why[k], k_whys[k]);
+        if (k == CHAM_FW_WAIT_HELD && g_ft.images && len < (int)sizeof buf - 2)
+            len += snprintf(buf + len, sizeof buf - 2 - (size_t)len, " (of %d)", g_ft.images);
+    }
+    if (len > (int)sizeof buf - 2)
+        len = (int)sizeof buf - 2;
+    buf[len++] = '\n';
+    if (said && write(g_ft.out, buf, (size_t)len) < 0 && g_ft.out != 2)
+        (void)!write(2, buf, (size_t)len);
+    memset(g_ft.why, 0, sizeof g_ft.why);
+    memset(g_ft.sum, 0, sizeof g_ft.sum);
+    memset(g_ft.max, 0, sizeof g_ft.max);
+    g_ft.frames = g_ft.waits = g_ft.between = g_ft.between_max = g_ft.present = g_ft.present_max = 0;
+    g_ft.since = now;
+}
+
+uint64_t cham_frame_begin(void)
+{
+    if (!cham_frame_timed())
+        return 0;
+    uint64_t now = cham_frame_now();
+    pthread_mutex_lock(&g_ft.lock);
+    if (!g_ft.since)
+        g_ft.since = now;
+    if (g_ft.last_end) {
+        g_ft.between += now - g_ft.last_end;
+        if (now - g_ft.last_end > g_ft.between_max)
+            g_ft.between_max = now - g_ft.last_end;
+    }
+    pthread_mutex_unlock(&g_ft.lock);
+    return now;
+}
+
+void cham_frame_end(uint64_t begin, const char *kind, int width, int height)
+{
+    if (!begin)
+        return;
+    uint64_t now = cham_frame_now();
+    pthread_mutex_lock(&g_ft.lock);
+    g_ft.present += now - begin;
+    if (now - begin > g_ft.present_max)
+        g_ft.present_max = now - begin;
+    g_ft.last_end = now;
+    if (kind) { /* a frame was shown */
+        g_ft.frames++;
+        snprintf(g_ft.kind, sizeof g_ft.kind, "%s", kind);
+        g_ft.w = width, g_ft.h = height;
+    }
+    if (now - g_ft.since >= 5000000000ull)
+        frame_time_say_locked(now);
+    pthread_mutex_unlock(&g_ft.lock);
+}
+
+/* A program that ends in the usual way says its last frames too. */
+__attribute__((destructor)) static void frame_time_last(void)
+{
+    if (g_ft.on != 1)
+        return;
+    pthread_mutex_lock(&g_ft.lock);
+    frame_time_say_locked(cham_frame_now());
+    pthread_mutex_unlock(&g_ft.lock);
+}
+
 /* ---- Android: AHardwareBuffer + AImageReader (dlopen) ---- */
 
 typedef struct {
@@ -892,6 +1109,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
                 return b;
             }
             buffer_free(s, b); /* the compositor must hear of it anew */
+            cham_frame_why(CHAM_FW_BUFFER_AGAIN);
         }
         if (!b->ahb && !free_slot)
             free_slot = b;
@@ -901,6 +1119,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
         return NULL;
     }
     uint32_t handle = 0;
+    cham_frame_why(CHAM_FW_BUFFER_NEW);
     struct cham_bo *bo = share_buffer(ahb, nh, &desc, format, &handle);
     if (!bo) {
         cham_log("wayland: cannot share a buffer with the session");
@@ -1051,12 +1270,22 @@ int cham_window_commit(struct cham_window *s, int callback, int dx, int dy, cons
 {
     AImage *image = NULL;
     int fence = -1;
+    uint64_t t0 = cham_frame_timed() ? cham_frame_now() : 0, waited = 0;
     for (int tries = 0;; tries++) {
         int r = android.reader_acquire_next(s->reader, &image, &fence);
         if (r == AMEDIA_OK && image)
             break;
-        if (r == AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED && dispatch(s) == 0)
-            continue; /* The compositor still holds them all: wait for a release */
+        if (r == AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED) {
+            /* The compositor still holds them all: wait for a release */
+            uint64_t w0 = t0 ? cham_frame_now() : 0;
+            int lost = dispatch(s) != 0;
+            if (t0) {
+                waited += cham_frame_now() - w0;
+                cham_frame_why(CHAM_FW_WAIT_QUEUE);
+            }
+            if (!lost)
+                continue;
+        }
         if (r == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE && tries < 100) {
             usleep(1000);
             continue;
@@ -1066,7 +1295,13 @@ int cham_window_commit(struct cham_window *s, int callback, int dx, int dy, cons
     }
     AHardwareBuffer *ahb = NULL;
     android.image_get_ahb(image, &ahb);
+    uint64_t t1 = t0 ? cham_frame_now() : 0;
     struct buffer *b = ahb ? buffer_for(s, ahb) : NULL;
+    if (t0) {
+        cham_frame_time(CHAM_FT_WAIT, waited);
+        cham_frame_time(CHAM_FT_READER, t1 - t0 - waited);
+        cham_frame_time(CHAM_FT_BUFFER, cham_frame_now() - t1);
+    }
     if (!b) {
         if (fence >= 0)
             close(fence);
@@ -1089,13 +1324,30 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
      * does on Linux, for a compositor that asks for it (core/dmabuf.c).
      * Nothing makes a reader wait that doesn't ask, so for those, and for
      * an X server, the GPU is waited for here. */
+    uint64_t t0 = cham_frame_timed() ? cham_frame_now() : 0, t1 = t0;
     if (fence >= 0) {
-        if (!s->d || !b->bo || !cham_dmabuf_write_fence(b->bo->dmabuf_fd, fence)) {
+        int why = 3;
+        int taken = s->d && b->bo && cham_dmabuf_write_fence_why(b->bo->dmabuf_fd, fence, &why);
+        if (t0) {
+            t1 = cham_frame_now();
+            if (s->d && b->bo)
+                cham_frame_time(CHAM_FT_FENCE, t1 - t0);
+            cham_frame_why(!s->d ? CHAM_FW_GPU_X11 : why == 0 ? CHAM_FW_FENCE_LEFT : why == 1 ? CHAM_FW_GPU_NOT_ASKED
+                                                           : why == 2 ? CHAM_FW_GPU_SWITCH : CHAM_FW_GPU_REFUSED);
+        }
+        if (!taken) {
             struct pollfd p = {.fd = fence, .events = POLLIN};
             while (poll(&p, 1, -1) < 0 && errno == EINTR)
                 ;
+            if (t0) {
+                uint64_t t2 = cham_frame_now();
+                cham_frame_time(CHAM_FT_GPU, t2 - t1);
+                t1 = t2;
+            }
         }
         close(fence);
+    } else {
+        cham_frame_why(CHAM_FW_NO_FENCE);
     }
 
     if (width)
@@ -1114,6 +1366,8 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
         xcb.flush(s->x.c);
         x11_poll(s);
         reap_old_sets(s);
+        if (t0)
+            cham_frame_time(CHAM_FT_COMMIT, cham_frame_now() - t1);
         return xcb.has_error(s->x.c) ? -1 : 0;
     }
 
@@ -1142,6 +1396,8 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
     wl.marshal_flags(s->wl_surface, SURFACE_COMMIT, NULL, s->surface_version, 0);
     wl.flush(s->d->wl);
     reap_old_sets(s);
+    if (t0)
+        cham_frame_time(CHAM_FT_COMMIT, cham_frame_now() - t1);
     return 0;
 }
 
@@ -1187,7 +1443,10 @@ void cham_window_put_buffer(void *ahb)
 
 int cham_window_show(struct cham_window *s, void *ahb, int fence, int callback, int *width, int *height)
 {
+    uint64_t t0 = cham_frame_timed() ? cham_frame_now() : 0;
     struct buffer *b = buffer_for(s, ahb);
+    if (t0)
+        cham_frame_time(CHAM_FT_BUFFER, cham_frame_now() - t0);
     if (!b) {
         if (fence >= 0)
             close(fence);

@@ -1039,6 +1039,7 @@ static EGLBoolean EGLAPIENTRY shim_eglDestroyImageKHR(EGLDisplay dpy, EGLImageKH
 static EGLImageKHR EGLAPIENTRY shim_eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target,
                                                        EGLClientBuffer buffer, const EGLint *attribs)
 {
+    CHAM_NOTE_CALL("eglCreateImageKHR");
     if (target == EGL_LINUX_DMA_BUF_EXT)
         return import_dmabuf(dpy, attribs);
     if (target == EGL_GL_TEXTURE_2D_KHR) {

@@ -608,6 +608,19 @@ int cham_dmabuf_write_fence(int dmabuf, int fence)
     return dmabuf_call(dmabuf, DMABUF_WRITE, 0, fence, NULL) == 1 && !always;
 }
 
+/* The same, saying why the caller is left to wait (cham_shim.h). */
+int cham_dmabuf_write_fence_why(int dmabuf, int fence, int *why)
+{
+    static int always = -1;
+    if (always < 0) {
+        const char *e = getenv("CHAMELEON_SYNC_WAIT");
+        always = e && *e == '1';
+    }
+    int64_t ret = dmabuf_call(dmabuf, DMABUF_WRITE, 0, fence, NULL);
+    *why = always ? 2 : ret == 1 ? 0 : ret == 0 ? 1 : 3;
+    return *why == 0;
+}
+
 /* DMA_BUF_IOCTL_EXPORT_SYNC_FILE and _IMPORT_SYNC_FILE on one of the
  * session's buffers. */
 static int dmabuf_ioctl(int fd, unsigned int request, void *arg)

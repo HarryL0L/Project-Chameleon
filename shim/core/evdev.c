@@ -586,6 +586,49 @@ static void add(struct device *d, uint16_t type, uint16_t code, int32_t value)
     pthread_mutex_unlock(&g_evdev_lock);
 }
 
+/* In a recorded session (chameleon --debug-log): how old a keyboard
+ * frame's time is when it goes to the readers (libinput calls a frame
+ * 'lagging behind' by now minus its time). Never which key: nothing typed
+ * is recorded. */
+static void key_age(int64_t now, int64_t t)
+{
+    static int on = -1, lines;
+    static int64_t since, n, late, sum, max, no_time;
+    if (on < 0)
+        on = getenv("CHAMELEON_DEBUG_LOG") != NULL;
+    if (!on)
+        return;
+    int64_t age = (now - t) / 1000;                                    /* us */
+    int64_t android = g_event_time ? (now - g_event_time) / 1000 : -1; /* us */
+    if (age >= 50000 && lines < 100) {
+        lines++;
+        if (android < 0)
+            cham_log("key time: a key with no time from Android; the readers are told it happened %.1f ms ago",
+                (double)age / 1000.0);
+        else
+            cham_log("key time: Android's time for a key was %.1f ms ago; the readers are told %.1f ms ago",
+                (double)android / 1000.0, (double)age / 1000.0);
+    }
+    if (!since)
+        since = now;
+    n++;
+    sum += age;
+    if (age > max)
+        max = age;
+    if (age >= 100000)
+        late++;
+    if (android < 0)
+        no_time++;
+    if (now - since >= 5000000000LL) {
+        cham_log("key time: %lld key events in %.1f s: told %.1f ms old on average, %.1f at most, %lld over 100 ms, "
+            "%lld without a time from Android",
+            (long long)n, (double)(now - since) / 1e9, (double)sum / 1000.0 / (double)n, (double)max / 1000.0,
+            (long long)late, (long long)no_time);
+        since = now;
+        n = late = sum = max = no_time = 0;
+    }
+}
+
 /* Sends the queued events and a SYN_REPORT to every reader, as one write;
  * nothing if no event is queued (the kernel drops unchanged values too). */
 static void flush(struct device *d)
@@ -600,6 +643,8 @@ static void flush(struct device *d)
     int64_t t = g_event_time && g_event_time < now ? g_event_time : now;
     t = t > d->last_time ? t : d->last_time;
     d->last_time = t;
+    if (d == &g_dev[DEV_KEYBOARD])
+        key_age(now, t);
     pthread_mutex_lock(&g_evdev_lock);
     push(d, EV_SYN, SYN_REPORT, 0);
     for (int i = 0; i < d->frame_len; i++) {

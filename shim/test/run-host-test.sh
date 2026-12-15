@@ -144,6 +144,15 @@ log_check "the terminal gets the same, and the file's place" \
     'grep -q "^to stderr$" "$OUT/dl/out.txt" && grep -q "the debug log is $DL" "$OUT/dl/out.txt"'
 log_check "no wait for a program that stays" '! grep -q "\\] late$" "$DL"'
 log_check "the pipe is gone" '[ -z "$(ls "$OUT/dl/run")" ]'
+# ...and of a session that lasts: the busiest processes every 5 s, and KWin's
+# own frame timing file summed up (and removed, having been asked for here).
+mkdir -p "$OUT/dl/home2"
+(cd "$OUT/dl/home" && XDG_RUNTIME_DIR="$OUT/dl/run" CHAMELEON_DEBUG_DIR="$OUT/dl/home2" HOME="$OUT/dl/home" \
+    "$OUT/dl/chameleon" --debug-log sh -c 'printf "h\n1000,1100,10,500,100,8000000,0,0,3000000\n1000,9000000,10,500,100,8000000,0,0,3000000\n" > "kwin perf statistics DSI-1.csv"; i=0; while [ $i -lt 400000 ]; do i=$((i + 1)); done; sleep 6' \
+    > "$OUT/dl/out2.txt" 2>&1) || true
+log_check "the busiest processes" 'grep -q "chameleon: cpu time: the last 5 s (100% = one core): .*%" "$OUT/dl/out2.txt"'
+log_check "KWin's frame timing file, summed up and removed" \
+    'grep -q "chameleon:   2 frames at 8.00 ms a refresh: 50.0% on time, 50.0% late though drawn in time" "$OUT/dl/out2.txt" && [ -z "$(ls "$OUT/dl/home" | grep csv)" ] && [ -z "$(ls "$OUT/dl/run")" ]'
 # One session at a time: the service refuses a path another one serves, and
 # the launcher says so before it starts anything of a second session.
 guard_check() {
@@ -439,6 +448,31 @@ vulkan_window "$OUT/runtime-vkw3" CHAMELEON_VULKAN_WSI=android
 vulkan_window "$OUT/runtime-vkw4" FAKE_NO_LINEAR=1
 # ...and on a phone that makes no 10-bit buffers: none offered, none made.
 vulkan_window "$OUT/runtime-vkw5" FAKE_AHB_NO_DEEP=1
+# ...and in a recorded session (chameleon --debug-log): where the frames'
+# time goes, written straight into the recorder's pipe, whatever the
+# program's own output is, and summed up at the end of the file.
+FT="$OUT/frame-time"
+rm -rf "$FT" && mkdir "$FT" && mkfifo "$FT/pipe"
+"$OUT/chameleon-log" "$FT/log.txt" < "$FT/pipe" > "$FT/terminal.txt" &
+recorder=$!
+exec 9> "$FT/pipe" # held open between the programs, as the launcher's session holds it
+wayland_test "$OUT/runtime-ft" "" CHAMELEON_DEBUG_LOG="$FT/log.txt" CHAMELEON_DEBUG_PIPE="$FT/pipe" 2> /dev/null
+vulkan_window "$OUT/runtime-ft2" CHAMELEON_DEBUG_LOG="$FT/log.txt" CHAMELEON_DEBUG_PIPE="$FT/pipe" 2> /dev/null
+vulkan_window "$OUT/runtime-ft3" CHAMELEON_DEBUG_LOG="$FT/log.txt" CHAMELEON_DEBUG_PIPE="$FT/pipe" \
+    CHAMELEON_VULKAN_WSI=android 2> /dev/null
+exec 9>&-
+kill -TERM "$recorder" # the tests' services still hold the pipe: ended as the launcher ends it
+wait "$recorder"
+log_check "an EGL window's frame times" \
+    'grep -q "frame time: wayland_client_.*, an EGL window, .* frames in .*the GPU driver.s swap or submit [0-9.]*/[0-9.]*;" "$FT/log.txt"'
+log_check "an own swapchain's" 'grep -q "frame time: .*, a Vulkan window on this driver.s swapchain, .*giving the frame.s fence to chameleon-kernel" "$FT/log.txt"'
+log_check "Android's swapchain's" 'grep -q "frame time: .*, a Vulkan window on Android.s swapchain, .*taking the frame from Android.s queue" "$FT/log.txt"'
+log_check "and why: new buffers, and the GPU waited for or left to the compositor" \
+    'grep -q "frame whys: .*, a Vulkan window on this driver.s swapchain: .*times the frame.s buffer was a new one" "$FT/log.txt" && grep -Eq "frame whys: .*times the GPU was (not )?waited for here, since" "$FT/log.txt" && grep -q "^chameleon:   why: [0-9]* times " "$FT/log.txt"'
+log_check "and what the GL and EGL calls took" \
+    'grep -q "call time: wayland_client_.*: GL and EGL calls took .* ms of .* s: .* ms in [0-9]* (at most" "$FT/log.txt" && grep -q "^chameleon: what the GL and EGL calls took: wayland_client_" "$FT/log.txt"'
+log_check "summed up at the end" \
+    '[ "$(grep -c "^chameleon: where the time went: wayland_client_.*ms a frame$" "$FT/log.txt")" -ge 3 ] && grep -q "<- most of it$" "$FT/log.txt" && tail -n 1 "$FT/terminal.txt" | grep -q "the debug log is"'
 # ...and on X11: the frames go to an X server (a stand-in with DRI3 and
 # Present) as pixmaps of the session's buffers.
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -o "$OUT/x11_window_test" shim/test/x11_window_test.c \
