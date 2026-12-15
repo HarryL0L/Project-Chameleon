@@ -120,6 +120,23 @@ static void configure_notify(struct server *s, int width, int height)
     present_event(s, 0, f, sizeof f);
 }
 
+/* The buffer's first pixel as who is handed its file sees it: through the
+ * session's buffer of that file, as a compositor's import does (the file
+ * itself is the memory only where the kernel's dmabufs can be told apart). */
+static int first_pixel(int fd, uint8_t out[4])
+{
+    int (*pixels_fd)(int) = dlsym(RTLD_DEFAULT, "cham_test_pixels_fd");
+    int mem = pixels_fd ? pixels_fd(fd) : -1;
+    uint8_t *pixels = mem >= 0 ? mmap(NULL, 4, PROT_READ, MAP_SHARED, mem, 0) : MAP_FAILED;
+    if (pixels != MAP_FAILED) {
+        memcpy(out, pixels, 4);
+        munmap(pixels, 4);
+    }
+    if (mem >= 0)
+        close(mem);
+    return pixels != MAP_FAILED;
+}
+
 static void handle(struct server *s, const uint8_t *req, size_t len)
 {
     uint8_t op = req[0], minor = req[1];
@@ -201,11 +218,7 @@ static void handle(struct server *s, const uint8_t *req, size_t len)
         memcpy(&serial, req + 12, 4);
         for (int i = 0; i < MAX_PIXMAPS; i++)
             if (s->pixmaps[i].id == pixmap) {
-                uint8_t *pixels = mmap(NULL, 4, PROT_READ, MAP_SHARED, s->pixmaps[i].fd, 0);
-                if (pixels != MAP_FAILED) {
-                    memcpy(s->shown, pixels, 4);
-                    munmap(pixels, 4);
-                }
+                first_pixel(s->pixmaps[i].fd, s->shown);
             }
         uint8_t f[44] = {0};
         if (s->shown_pixmap && (s->event_mask & 4)) { /* the one shown before: idle */

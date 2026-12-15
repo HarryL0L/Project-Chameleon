@@ -59,7 +59,7 @@ struct cham_bo {
     uint32_t format;   /* DRM fourcc */
     uint32_t stride;   /* bytes */
     AHardwareBuffer *ahb;
-    int dmabuf_fd;     /* our own dup of the gralloc handle's pixel dmabuf */
+    int dmabuf_fd;     /* our own dup of the gralloc handle's pixel dmabuf, or the file standing in for it (ahb.c) */
     dev_t dmabuf_dev;
     ino_t dmabuf_ino;
 
@@ -76,6 +76,8 @@ struct cham_bo {
     int fence[2];      /* chameleon-kernel (dmabuf.c): GPU work pending on it, [0] writing, [1] reading; -1 none */
     int watched;       /* ...and whether who reads it has asked for them (poll, EXPORT_SYNC_FILE) */
     struct cham_bo *next;
+    int stand_in;      /* dmabuf_fd is a file of ours, not the dmabuf */
+    int pixels_fd;     /* the handle's dmabuf itself (the handle's own fd) */
 };
 
 /* GBM usage bits the core understands (same values as GBM_BO_USE_*). */

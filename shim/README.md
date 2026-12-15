@@ -201,6 +201,15 @@ terminal names; a list such as `CHAMELEON_CPUS=4-7` names the cores).
   `poll()` of the dmabuf alone is answered (polled with other files, or
   with epoll, it always reads as ready), and only fences of GPU work that
   writes are made.
+- Buffers are known everywhere by their dmabuf's file (device and inode), as
+  the kernel knows its own. Kernels before Linux 5.3 without the later
+  backport (4.9 and older, and early vendor 4.14/4.19 ones) give every dmabuf
+  one shared inode; there each buffer goes by a small file of its own
+  instead, handed out wherever its dmabuf would be (`core/ahb.c`; the
+  session says so once). That file is no memory: a program that maps it, or
+  hands it to a driver that isn't Chameleon's, gets nothing of the buffer.
+  Host-tested only (`CHAM_TEST_SHARED_INO=1` stands in for such a kernel);
+  no phone with such a kernel has run it yet.
 - EGL is reported as 1.5 even where the driver says 1.4 (Mali): Android's
   libEGL has every 1.5 function for any driver since Android 10, mapped to
   the KHR ones, and libepoxy users (KWin 6.8's fence waits) need a 1.5

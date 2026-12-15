@@ -886,7 +886,10 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
     struct buffer *free_slot = NULL;
     for (int i = 0; i < MAX_BUFFERS; i++) {
         struct buffer *b = &s->buffers[i];
-        if (b->ahb && b->dev == st.st_dev && b->ino == st.st_ino) {
+        /* Where the kernel's dmabufs can't be told apart (the bo goes by a
+         * file of its own), the buffer is known by its AHardwareBuffer,
+         * which the entry's reference keeps from being another's. */
+        if (b->ahb && (b->bo && b->bo->stand_in ? b->ahb == ahb : b->dev == st.st_dev && b->ino == st.st_ino)) {
             if (b->drm_format == format) {
                 b->serial = s->serial; /* one of the set in use */
                 return b;
@@ -914,7 +917,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
         struct wl_proxy *params = wl.marshal_flags(s->dmabuf, 1 /* create_params */, &k_params_iface,
                                                    wl.get_version(s->dmabuf), 0, NULL);
         /* implicit layout: DRM_FORMAT_MOD_INVALID */
-        wl.marshal_flags(params, PARAMS_ADD, NULL, wl.get_version(params), 0, dmabuf, 0u, 0u, pitch_of(&desc),
+        wl.marshal_flags(params, PARAMS_ADD, NULL, wl.get_version(params), 0, bo->dmabuf_fd, 0u, 0u, pitch_of(&desc),
                          (uint32_t)(DRM_FORMAT_MOD_INVALID >> 32),
                          (uint32_t)(DRM_FORMAT_MOD_INVALID & 0xffffffff));
         wl_buffer = wl.marshal_flags(params, PARAMS_CREATE_IMMED, wl.buffer_iface, wl.get_version(params), 0, NULL,
@@ -925,7 +928,7 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
          * server's gbm (ours, in Xwayland) finds by the dmabuf. The fd is
          * libxcb's to close. */
         uint32_t stride = pitch_of(&desc);
-        int fd = stride <= UINT16_MAX ? fcntl(dmabuf, F_DUPFD_CLOEXEC, 0) : -1;
+        int fd = stride <= UINT16_MAX ? fcntl(bo->dmabuf_fd, F_DUPFD_CLOEXEC, 0) : -1;
         xcb_generic_error_t *e = NULL;
         if (fd >= 0) {
             pixmap = xcb.generate_id(s->x.c);

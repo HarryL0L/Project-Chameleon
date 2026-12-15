@@ -34,7 +34,12 @@
 
 int real_fstat(int fd, struct stat *st)
 {
-    return fstat(fd, st);
+    int r = fstat(fd, st);
+#ifdef CHAM_HOST_TEST
+    if (r == 0)
+        ahb_test_shared_ino(fd, st);
+#endif
+    return r;
 }
 
 /* A crash of the service ends the session's screen and input without a word
