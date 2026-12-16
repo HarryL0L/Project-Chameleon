@@ -139,15 +139,16 @@ public class PresenterActivity extends Activity
                 ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setAttributes(attrs);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        // Android 10 lays the content out behind the bars through the flags
+        // of hideSystemBars() instead.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
             getWindow().setDecorFitsSystemWindows(false);
-            // Bars are hidden through WindowInsetsController instead, and
-            // without FLAG_FULLSCREEN the keyboard's insets are reported. The
-            // window itself is not resized (decor does not fit system
-            // windows); updateSurfaceArea() decides what the keyboard does.
-            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        }
+        // Bars are hidden through WindowInsetsController (Android 10: the
+        // system UI flags) instead, and without FLAG_FULLSCREEN the keyboard's
+        // insets are reported. The window itself is not resized;
+        // updateSurfaceArea() decides what the keyboard does.
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 
         requestHighestRefreshRate();
 
@@ -220,11 +221,11 @@ public class PresenterActivity extends Activity
                 view.requestUnbufferedDispatch(sources);
                 mImeView.requestUnbufferedDispatch(sources); // the captured mouse, while it has the focus
             });
-            root.setOnApplyWindowInsetsListener((v, insets) -> {
-                onInsets(insets);
-                return insets;
-            });
         }
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            onInsets(insets);
+            return insets;
+        });
         mKeys.setLatchListener((ctrl, alt) -> {
             mCtrlKey.setActivated(ctrl);
             mAltKey.setActivated(alt);
@@ -366,12 +367,22 @@ public class PresenterActivity extends Activity
 
     /** Keeps the menu clear of the cutout and the extra keys above the IME. */
     private void onInsets(WindowInsets insets) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
-            return;
         DisplayCutout cutout = insets.getDisplayCutout();
         mCutouts = cutout != null ? cutout.getBoundingRects() : Collections.emptyList();
-        boolean imeVisible = insets.isVisible(WindowInsets.Type.ime());
-        int imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+        boolean imeVisible;
+        int imeBottom;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            imeVisible = insets.isVisible(WindowInsets.Type.ime());
+            imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+        } else {
+            // Android 10 has no inset of the keyboard's own. The bottom inset
+            // is the keyboard's or, until the bars are hidden, the navigation
+            // bar's, which is never a sixth of the window.
+            imeBottom = insets.getSystemWindowInsetBottom();
+            imeVisible = imeBottom > 0 && imeBottom * 6 > mSurface.getRootView().getHeight();
+            if (!imeVisible)
+                imeBottom = 0;
+        }
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) mExtraKeys.getLayoutParams();
         if (lp.bottomMargin != imeBottom) {
             lp.bottomMargin = imeBottom;
@@ -810,7 +821,11 @@ public class PresenterActivity extends Activity
         } else {
             getWindow().getDecorView().setSystemUiVisibility(
                     View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
-                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION);
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            // The content stays behind the bars and the
+                            // keyboard; onInsets() hears of the keyboard.
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
     }
 
