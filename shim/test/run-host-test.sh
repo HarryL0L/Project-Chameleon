@@ -237,6 +237,13 @@ CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR=/proc/self/nowhere
     readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-fail.txt"
 tree_check "a tree that can't be made says where and why" \
     'grep -q "readlink: sysfs: cannot make the card.s device tree (/proc/self/nowhere.*: .*); libdrm won.t find the card here" "$OUT/tree-fail.txt"'
+cc -O1 -Wall -Wextra -o "$OUT/own_stat_test" shim/test/own_stat_test.c
+CHAMELEON_TEST_STAT_REFUSED="$OUT/own-stat-file" LD_PRELOAD="$OUT/libchameleon.so" \
+    "$OUT/own_stat_test" "$OUT/own-stat-file" 2> "$OUT/own-stat.txt"
+grep -q "chameleon: Android refuses this program a stat of its own open file $OUT/own-stat-file; it is answered here" \
+    "$OUT/own-stat.txt" || { echo "  FAIL: the answered stat is not said"; exit 1; }
+CHAMELEON_OWN_FILES=refuse CHAMELEON_TEST_STAT_REFUSED="$OUT/own-stat-file" LD_PRELOAD="$OUT/libchameleon.so" \
+    "$OUT/own_stat_test" "$OUT/own-stat-file" refused
 cc -O1 -Wall -Wextra -o "$OUT/drm_nodes_test" shim/test/drm_nodes_test.c -lpthread
 "$OUT/drm_nodes_test"
 cc -O1 -Wall -Wextra -o "$OUT/glsl_fix_test" shim/test/glsl_fix_test.c shim/gles/glsl_fix.c

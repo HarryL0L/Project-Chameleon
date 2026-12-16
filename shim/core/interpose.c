@@ -116,6 +116,135 @@ __attribute__((visibility("hidden"))) int real_fstat(int fd, struct stat *st)
     return REAL(fstat)(fd, st);
 }
 
+/* ---- a program's own open files ---- */
+
+/* Linux lets a program stat any file it has open. Android's access rules
+ * refuse that for a few files its own libraries keep open in every program
+ * that loads them (the trace marker, the log device): write is allowed,
+ * getattr is not. A program that looks through /proc/self/fd, as Chromium
+ * does before it locks a process down, then takes the refusal for a broken
+ * system. So when the real call says EACCES for one of the program's own
+ * open files, a plain answer is given instead: a character device for a name
+ * under /dev, else a regular file. CHAMELEON_OWN_FILES=refuse leaves
+ * Android's answer. */
+
+static long own_link(int fd, char *out, size_t size)
+{
+    char path[40] = "/proc/self/fd/", digits[12];
+    int n = 0, at = 14;
+    if (fd < 0)
+        return -1;
+    do
+        digits[n++] = (char)('0' + fd % 10);
+    while ((fd /= 10) > 0);
+    while (n > 0)
+        path[at++] = digits[--n];
+    path[at] = 0;
+    long len = syscall(SYS_readlinkat, AT_FDCWD, path, out, size - 1);
+    if (len < 0)
+        return -1;
+    out[len] = 0;
+    return len;
+}
+
+static int number(const char *s)
+{
+    int n = 0;
+    if (!*s)
+        return -1;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9' || n > 100000000)
+            return -1;
+        n = n * 10 + (*s - '0');
+    }
+    return n;
+}
+
+/* The open file `path` names through /proc, as "/proc/self/fd/N",
+ * "/proc/PID/fd/N" with this process's PID, or "N" below a directory open
+ * on one of those; -1 for any other name. */
+static int own_fd(int dirfd, const char *path)
+{
+    char dir[64];
+    const char *name = path;
+    if (!path)
+        return -1;
+    if (path[0] == '/') {
+        const char *slash = strrchr(path, '/');
+        size_t len = (size_t)(slash - path);
+        if (len >= sizeof dir)
+            return -1;
+        memcpy(dir, path, len);
+        dir[len] = 0;
+        name = slash + 1;
+    } else if (dirfd < 0 || number(path) < 0 || own_link(dirfd, dir, sizeof dir) < 0) {
+        return -1;
+    }
+    if (strcmp(dir, "/proc/self/fd") != 0) {
+        size_t len = strlen(dir);
+        if (len < 10 || strncmp(dir, "/proc/", 6) != 0 || strcmp(dir + len - 3, "/fd") != 0)
+            return -1;
+        dir[len - 3] = 0;
+        if (number(dir + 6) != (int)getpid())
+            return -1;
+    }
+    return number(name);
+}
+
+#ifndef __ANDROID__
+/* The host tests' refused file: no host kernel refuses a stat like this. */
+static int test_refused(int fd)
+{
+    const char *refused = getenv("CHAMELEON_TEST_STAT_REFUSED");
+    char link[256];
+    return refused && own_link(fd, link, sizeof link) > 0 && strcmp(link, refused) == 0;
+}
+#endif
+
+/* Whether a stat call's result is worth a look: only a refusal is (the host
+ * tests refuse a file that was stat'ed fine). */
+#ifdef __ANDROID__
+#define OWN_ASKED(ret) ((ret) != 0 && errno == EACCES)
+#else
+#define OWN_ASKED(ret) ((ret) == 0 ? getenv("CHAMELEON_TEST_STAT_REFUSED") != NULL : errno == EACCES)
+#endif
+
+/* `ret` and errno are a stat call's for the open file `fd` (below 0: not
+ * one). The answer to give the program. */
+static int own_stat(int ret, int fd, struct stat *st)
+{
+    static int said;
+    char link[256];
+    if (fd < 0) {
+        if (ret != 0)
+            errno = EACCES; /* looking the name up may have changed it */
+        return ret;
+    }
+#ifndef __ANDROID__
+    if (ret == 0 && test_refused(fd)) {
+        ret = -1;
+        errno = EACCES;
+    }
+#endif
+    if (ret == 0 || errno != EACCES || !st)
+        return ret;
+    const char *keep = getenv("CHAMELEON_OWN_FILES");
+    if ((keep && strcmp(keep, "refuse") == 0) || own_link(fd, link, sizeof link) <= 0) {
+        errno = EACCES;
+        return -1;
+    }
+    memset(st, 0, sizeof *st);
+    st->st_mode = (strncmp(link, "/dev/", 5) == 0 ? S_IFCHR : S_IFREG) | 0600;
+    st->st_nlink = 1;
+    st->st_uid = getuid();
+    st->st_gid = getgid();
+    st->st_blksize = 4096;
+    if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4)
+        cham_log("Android refuses this program a stat of its own open file %s; it is answered here, as "
+                 "Linux would (CHAMELEON_OWN_FILES=refuse leaves the refusal)", link);
+    return 0;
+}
+
 /* ---- chameleon-kernel ---- */
 
 /* One connection per process, one call at a time (the service learns the
@@ -522,7 +651,8 @@ int stat(const char *path, struct stat *st)
         return 0;
     }
     resolve_stat();
-    return REAL(stat)(path, st);
+    int ret = REAL(stat)(path, st);
+    return OWN_ASKED(ret) ? own_stat(ret, own_fd(AT_FDCWD, path), st) : ret;
 }
 
 int lstat(const char *path, struct stat *st)
@@ -544,12 +674,15 @@ int fstatat(int dirfd, const char *path, struct stat *st, int flags)
         return 0;
     }
     resolve_fstatat();
-    return REAL(fstatat)(dirfd, path, st, flags);
+    int ret = REAL(fstatat)(dirfd, path, st, flags);
+    return OWN_ASKED(ret) && !(flags & AT_SYMLINK_NOFOLLOW) ? own_stat(ret, own_fd(dirfd, path), st) : ret;
 }
 
 int fstat(int fd, struct stat *st)
 {
     int ret = real_fstat(fd, st), render;
+    if (OWN_ASKED(ret))
+        ret = own_stat(ret, fd, st);
     if (ret == 0 && S_ISFIFO(st->st_mode) && card_file(fd, &render))
         fake_stat(st, render);
     return ret;

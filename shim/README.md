@@ -134,7 +134,10 @@ instead of the driver's; see below),
 over, whoever reads it; see the buffers' fences below),
 `CHAMELEON_CPUS=all` (the session on every core; by default `chameleon-init`
 puts it on the cores whose top clock is above the slowest kind's, which the
-terminal names; a list such as `CHAMELEON_CPUS=4-7` names the cores).
+terminal names; a list such as `CHAMELEON_CPUS=4-7` names the cores),
+`CHAMELEON_OWN_FILES=refuse` (a program's stat of one of its own open files
+that Android refuses stays refused; by default it is answered, as Linux
+answers it, since Chromium's GPU process stops when it is not).
 
 ## Status / limits
 
