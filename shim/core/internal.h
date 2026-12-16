@@ -330,6 +330,7 @@ enum { REPORT_INPUT_DROPPED, REPORT_COUNTS };
 void report_count(int what);
 void report_write(FILE *out);
 void link_report(FILE *out); /* link.c's part: the frames */
+void ahb_report(FILE *out);  /* ahb.c's part: the buffers */
 
 /* ---- interpose.c (libchameleon.so), main.c (chameleon-kernel) ---- */
 /* A card file's event pipe holds one page, as the kernel gives a DRM file

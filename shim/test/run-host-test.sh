@@ -47,7 +47,8 @@ for want in '^chameleon report: ' '^frames: [1-9][0-9]* commits' '^card requests
     ' x ioctl 0x.* (not one of the card.s): Invalid argument' \
     ' x framebuffer, Invalid argument: kms_test: a format no plane shows$' \
     ' x framebuffer, Invalid argument: kms_test: a row shorter than the width$' \
-    ' x framebuffer, Invalid argument: kms_test: bigger than its buffer$'; do
+    ' x framebuffer, Invalid argument: kms_test: bigger than its buffer$' \
+    '^buffers: [0-9]* known, .* looked for buffers to free [1-9][0-9]* times (.* [1-9][0-9]* freed; [1-9][0-9]* lookups did not look'; do
     if grep -q -- "$want" "$OUT/report.txt"; then
         echo "ok: the report has: $want"
     else

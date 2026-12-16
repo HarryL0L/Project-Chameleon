@@ -192,6 +192,7 @@ void report_write(FILE *out)
         fprintf(out, "screen: no DRM master now (last mode %ux%u)\n", w, h);
     }
     link_report(out);
+    ahb_report(out);
     fprintf(out, "input: %llu messages dropped because the input thread was busy\n",
             (unsigned long long)__atomic_load_n(&g_counts[REPORT_INPUT_DROPPED], __ATOMIC_RELAXED));
     pthread_mutex_lock(&g_report_lock);
