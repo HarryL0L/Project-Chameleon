@@ -47,7 +47,8 @@ for want in '^chameleon report: ' '^frames: [1-9][0-9]* commits' '^card requests
     ' x ioctl 0x.* (not one of the card.s): Invalid argument' \
     ' x framebuffer, Invalid argument: kms_test: a format no plane shows$' \
     ' x framebuffer, Invalid argument: kms_test: a row shorter than the width$' \
-    ' x framebuffer, Invalid argument: kms_test: bigger than its buffer$'; do
+    ' x framebuffer, Invalid argument: kms_test: bigger than its buffer$' \
+    '^buffers: [0-9]* known, .* looked for buffers to free [1-9][0-9]* times (.* [1-9][0-9]* freed; [1-9][0-9]* lookups did not look'; do
     if grep -q -- "$want" "$OUT/report.txt"; then
         echo "ok: the report has: $want"
     else
@@ -156,6 +157,15 @@ log_check "the terminal gets the same, and the file's place" \
     'grep -q "^to stderr$" "$OUT/dl/out.txt" && grep -q "the debug log is $DL" "$OUT/dl/out.txt"'
 log_check "no wait for a program that stays" '! grep -q "\\] late$" "$DL"'
 log_check "the pipe is gone" '[ -z "$(ls "$OUT/dl/run")" ]'
+# ...and of a session that lasts: the busiest processes every 5 s, and KWin's
+# own frame timing file summed up (and removed, having been asked for here).
+mkdir -p "$OUT/dl/home2"
+(cd "$OUT/dl/home" && XDG_RUNTIME_DIR="$OUT/dl/run" CHAMELEON_DEBUG_DIR="$OUT/dl/home2" HOME="$OUT/dl/home" \
+    "$OUT/dl/chameleon" --debug-log sh -c 'printf "h\n1000,1100,10,500,100,8000000,0,0,3000000\n1000,9000000,10,500,100,8000000,0,0,3000000\n" > "kwin perf statistics DSI-1.csv"; i=0; while [ $i -lt 400000 ]; do i=$((i + 1)); done; sleep 6' \
+    > "$OUT/dl/out2.txt" 2>&1) || true
+log_check "the busiest processes" 'grep -q "chameleon: cpu time: the last 5 s (100% = one core): .*%" "$OUT/dl/out2.txt"'
+log_check "KWin's frame timing file, summed up and removed" \
+    'grep -q "chameleon:   2 frames at 8.00 ms a refresh: 50.0% on time, 50.0% late though drawn in time" "$OUT/dl/out2.txt" && [ -z "$(ls "$OUT/dl/home" | grep csv)" ] && [ -z "$(ls "$OUT/dl/run")" ]'
 # One session at a time: the service refuses a path another one serves, and
 # the launcher says so before it starts anything of a second session.
 guard_check() {
@@ -239,6 +249,13 @@ CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR=/proc/self/nowhere
     readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-fail.txt"
 tree_check "a tree that can't be made says where and why" \
     'grep -q "readlink: sysfs: cannot make the card.s device tree (/proc/self/nowhere.*: .*); libdrm won.t find the card here" "$OUT/tree-fail.txt"'
+cc -O1 -Wall -Wextra -o "$OUT/own_stat_test" shim/test/own_stat_test.c
+CHAMELEON_TEST_STAT_REFUSED="$OUT/own-stat-file" LD_PRELOAD="$OUT/libchameleon.so" \
+    "$OUT/own_stat_test" "$OUT/own-stat-file" 2> "$OUT/own-stat.txt"
+grep -q "chameleon: Android refuses this program a stat of its own open file $OUT/own-stat-file; it is answered here" \
+    "$OUT/own-stat.txt" || { echo "  FAIL: the answered stat is not said"; exit 1; }
+CHAMELEON_OWN_FILES=refuse CHAMELEON_TEST_STAT_REFUSED="$OUT/own-stat-file" LD_PRELOAD="$OUT/libchameleon.so" \
+    "$OUT/own_stat_test" "$OUT/own-stat-file" refused
 cc -O1 -Wall -Wextra -o "$OUT/drm_nodes_test" shim/test/drm_nodes_test.c -lpthread
 "$OUT/drm_nodes_test"
 cc -O1 -Wall -Wextra -o "$OUT/glsl_fix_test" shim/test/glsl_fix_test.c shim/gles/glsl_fix.c
@@ -290,6 +307,9 @@ __EGL_VENDOR_LIBRARY_FILENAMES="$OUT/chameleon-vendor.json" CHAMELEON_ANDROID_EG
 # A driver whose fences tell no time keeps the timer query hidden.
 __EGL_VENDOR_LIBRARY_FILENAMES="$OUT/chameleon-vendor.json" CHAMELEON_ANDROID_EGL="$OUT/fake_android_gl.so" \
     CHAMELEON_ANDROID_GLES="$OUT/fake_android_gl.so" FAKE_FENCE_NO_TIME=1 "$OUT/vendor_test"
+# An OpenGL ES 3.1 driver with the border clamp under its EXT name only.
+__EGL_VENDOR_LIBRARY_FILENAMES="$OUT/chameleon-vendor.json" CHAMELEON_ANDROID_EGL="$OUT/fake_android_gl.so" \
+    CHAMELEON_ANDROID_GLES="$OUT/fake_android_gl.so" FAKE_GL_ES31=1 "$OUT/vendor_test"
 start_kernel "$OUT/runtime-vendor" "$OUT/presenter-none" 0
 __EGL_VENDOR_LIBRARY_FILENAMES="$OUT/chameleon-vendor.json" CHAMELEON_ANDROID_EGL="$OUT/fake_android_gl.so" \
     CHAMELEON_ANDROID_GLES="$OUT/fake_android_gl.so" XDG_RUNTIME_DIR="$OUT/runtime-vendor" \
@@ -455,6 +475,32 @@ vulkan_window "$OUT/runtime-vkw5" FAKE_AHB_NO_DEEP=1
     wayland_test "$OUT/runtime-wl5" ""
     vulkan_window "$OUT/runtime-vkw6"
 )
+
+# ...and in a recorded session (chameleon --debug-log): where the frames'
+# time goes, written straight into the recorder's pipe, whatever the
+# program's own output is, and summed up at the end of the file.
+FT="$OUT/frame-time"
+rm -rf "$FT" && mkdir "$FT" && mkfifo "$FT/pipe"
+"$OUT/chameleon-log" "$FT/log.txt" < "$FT/pipe" > "$FT/terminal.txt" &
+recorder=$!
+exec 9> "$FT/pipe" # held open between the programs, as the launcher's session holds it
+wayland_test "$OUT/runtime-ft" "" CHAMELEON_DEBUG_LOG="$FT/log.txt" CHAMELEON_DEBUG_PIPE="$FT/pipe" 2> /dev/null
+vulkan_window "$OUT/runtime-ft2" CHAMELEON_DEBUG_LOG="$FT/log.txt" CHAMELEON_DEBUG_PIPE="$FT/pipe" 2> /dev/null
+vulkan_window "$OUT/runtime-ft3" CHAMELEON_DEBUG_LOG="$FT/log.txt" CHAMELEON_DEBUG_PIPE="$FT/pipe" \
+    CHAMELEON_VULKAN_WSI=android 2> /dev/null
+exec 9>&-
+kill -TERM "$recorder" # the tests' services still hold the pipe: ended as the launcher ends it
+wait "$recorder"
+log_check "an EGL window's frame times" \
+    'grep -q "frame time: wayland_client_.*, an EGL window, .* frames in .*the GPU driver.s swap or submit [0-9.]*/[0-9.]*;" "$FT/log.txt"'
+log_check "an own swapchain's" 'grep -q "frame time: .*, a Vulkan window on this driver.s swapchain, .*giving the frame.s fence to chameleon-kernel" "$FT/log.txt"'
+log_check "Android's swapchain's" 'grep -q "frame time: .*, a Vulkan window on Android.s swapchain, .*taking the frame from Android.s queue" "$FT/log.txt"'
+log_check "and why: new buffers, and the GPU waited for or left to the compositor" \
+    'grep -q "frame whys: .*, a Vulkan window on this driver.s swapchain: .*times the frame.s buffer was a new one" "$FT/log.txt" && grep -Eq "frame whys: .*times the GPU was (not )?waited for here, since" "$FT/log.txt" && grep -q "^chameleon:   why: [0-9]* times " "$FT/log.txt"'
+log_check "and what the GL and EGL calls took" \
+    'grep -q "call time: wayland_client_.*: GL and EGL calls took .* ms of .* s: .* ms in [0-9]* (at most" "$FT/log.txt" && grep -q "^chameleon: what the GL and EGL calls took: wayland_client_" "$FT/log.txt"'
+log_check "summed up at the end" \
+    '[ "$(grep -c "^chameleon: where the time went: wayland_client_.*ms a frame$" "$FT/log.txt")" -ge 3 ] && grep -q "<- most of it$" "$FT/log.txt" && tail -n 1 "$FT/terminal.txt" | grep -q "the debug log is"'
 # ...and on X11: the frames go to an X server (a stand-in with DRI3 and
 # Present) as pixmaps of the session's buffers.
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -o "$OUT/x11_window_test" shim/test/x11_window_test.c \

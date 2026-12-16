@@ -47,6 +47,7 @@ struct syncobj {
     int refs;      /* handles naming it, and waits in progress */
     int fence;     /* ours, or -1 */
     int signalled; /* signalled, with no fence to show for it (fence -1) */
+    uint64_t point; /* the fence came in as this point of a timeline; 0: it did not */
     int file;      /* the memfd it travels as, -1 until HANDLE_TO_FD */
     dev_t dev;
     ino_t ino;
@@ -65,6 +66,7 @@ static void set_fence(struct syncobj *s, int fence)
         fence_retire_locked(s->fence);
     s->fence = fence;
     s->signalled = 0;
+    s->point = 0;
 }
 
 /* drm_syncobj_assign_null_handle: an already signalled fence. */
@@ -211,6 +213,9 @@ static int export_sync_file(struct fake_fd *f, struct drm_syncobj_handle *a)
         return -ENOENT; /* drm_syncobj_find_fence */
     if (s->fence < 0 && !s->signalled)
         return -EINVAL; /* no fence */
+    uint64_t point = a->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE ? a->point : 0;
+    if (point > s->point)
+        return -EINVAL; /* dma_fence_chain_find_seqno: no chain, or one that ends before the point */
     int fd = s->fence >= 0 ? fcntl(s->fence, F_DUPFD_CLOEXEC, 0) : fence_stub_locked();
     if (fd < 0) {
         static int logged;
@@ -254,9 +259,13 @@ int syncobj_handle_to_fd(struct fake_fd *f, void *d)
     struct drm_syncobj_handle *a = d;
     if (a->pad)
         return -EINVAL;
-    if (a->flags != 0 && a->flags != DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE)
+    if (a->flags & ~(DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE | DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE))
         return -EINVAL;
-    return a->flags ? export_sync_file(f, a) : handle_to_file(f, a);
+    if (a->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE)
+        return export_sync_file(f, a);
+    if (a->point)
+        return -EINVAL;
+    return handle_to_file(f, a);
 }
 
 /* fget of the caller's fd `n`: ours, or -1. */
@@ -273,10 +282,13 @@ int syncobj_fd_to_handle(struct fake_fd *f, void *d)
     struct drm_syncobj_handle *a = d;
     if (a->pad)
         return -EINVAL;
-    if (a->flags != 0 && a->flags != DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE)
+    if (a->flags & ~(DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE | DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE))
+        return -EINVAL;
+    uint64_t point = a->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE ? a->point : 0;
+    if (!(a->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE) && a->point)
         return -EINVAL;
     int fd = fetch(a->fd);
-    if (a->flags) { /* drm_syncobj_import_sync_file_fence */
+    if (a->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE) { /* drm_syncobj_import_sync_file_fence */
         if (fd < 0 || !is_sync_file(fd)) {
             if (fd >= 0)
                 close(fd);
@@ -287,7 +299,18 @@ int syncobj_fd_to_handle(struct fake_fd *f, void *d)
             close(fd);
             return -ENOENT;
         }
-        set_fence(s, fd);
+        if (point) { /* drm_syncobj_add_point: the fence goes behind what is there */
+            uint64_t was = s->point;
+            int both = s->fence >= 0 && !fence_signalled(s->fence) ? fence_merge(s->fence, fd) : -1;
+            if (both >= 0) {
+                close(fd);
+                fd = both;
+            }
+            set_fence(s, fd);
+            s->point = point > was ? point : was; /* dma_fence_chain_init */
+        } else {
+            set_fence(s, fd);
+        }
         return 0;
     }
     struct stat st;

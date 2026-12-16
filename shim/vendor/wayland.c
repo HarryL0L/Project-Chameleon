@@ -323,12 +323,27 @@ EGLBoolean cham_wl_swap(EGLDisplay dpy, EGLSurface surface, const EGLint *rects,
     pthread_mutex_lock(&s->lock);
     EGLBoolean ok = EGL_FALSE;
 
+    /* Where the frame's time goes, in a recorded session (window.h). */
+    uint64_t begin = cham_frame_begin(), t;
+    int width = 0, height = 0;
+
     /* Swap interval >= 1: at most one frame ahead of the compositor. */
-    if (s->swap_interval > 0 && cham_window_wait_frame(s->w) != 0)
+    if (s->swap_interval > 0) {
+        int lost = cham_window_wait_frame(s->w) != 0;
+        if (begin) {
+            cham_frame_time(CHAM_FT_PACE, cham_frame_now() - begin);
+            cham_frame_why(CHAM_FW_PACE);
+        }
+        if (lost)
+            goto out;
+    }
+    t = begin ? cham_frame_now() : 0;
+    EGLBoolean swapped = swap(dpy, s->android, rects, n);
+    if (begin)
+        cham_frame_time(CHAM_FT_DRIVER, cham_frame_now() - t);
+    if (!swapped)
         goto out;
-    if (!swap(dpy, s->android, rects, n))
-        goto out;
-    int dx = s->window ? s->window->dx : 0, dy = s->window ? s->window->dy : 0, width = 0, height = 0;
+    int dx = s->window ? s->window->dx : 0, dy = s->window ? s->window->dy : 0;
     /* EGL's damage rectangles start at the bottom-left corner. */
     if (cham_window_commit(s->w, s->swap_interval > 0, dx, dy, rects, n, 1, &width, &height) != 0)
         goto out;
@@ -340,6 +355,7 @@ EGLBoolean cham_wl_swap(EGLDisplay dpy, EGLSurface surface, const EGLint *rects,
     ok = EGL_TRUE;
     follow_resize(s);
 out:
+    cham_frame_end(begin, ok ? "an EGL window" : NULL, width, height);
     pthread_mutex_unlock(&s->lock);
     return ok;
 }

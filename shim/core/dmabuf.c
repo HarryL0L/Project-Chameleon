@@ -77,6 +77,8 @@ static int merge(int a, int b)
     return ioctl(a, SYNC_IOC_MERGE, &m) == 0 ? m.fence : -1;
 }
 
+int fence_merge(int a, int b) { return merge(a, b); }
+
 /* What is still pending in a slot, or -1. */
 static int pending_locked(int *slot)
 {

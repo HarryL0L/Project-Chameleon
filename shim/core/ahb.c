@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <drm_fourcc.h>
@@ -538,18 +539,60 @@ static void bo_free_locked(struct cham_bo *bo)
     free(bo);
 }
 
-/* Frees the buffers nobody holds any more. */
-static void reap_locked(void)
+/* Frees the buffers nobody holds any more. Each buffer without a handle
+ * costs a look at its dmabuf's count (a file under /proc), so only a call
+ * that makes or takes in a buffer always looks (`now`); the lookups, which
+ * come several times a frame, look ten times a second at most. A buffer
+ * kept a moment longer can't be taken for another: it holds its own dmabuf,
+ * so no other buffer comes by its identity meanwhile. */
+static struct {
+    uint64_t last, runs, skipped, looked, freed, ns, max;
+} g_reap;
+
+static void reap_locked(int now)
 {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t t0 = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+    if (!now && g_reap.last && t0 - g_reap.last < 100000000u) {
+        g_reap.skipped++;
+        return;
+    }
     for (struct cham_bo **p = &g_bos; *p;) {
         struct cham_bo *bo = *p;
+        if (bo->refs == 0)
+            g_reap.looked++;
         if (bo->refs == 0 && dmabuf_refs(bo) <= bo->base_refs) {
             *p = bo->next;
             bo_free_locked(bo);
+            g_reap.freed++;
         } else {
             p = &bo->next;
         }
     }
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t t1 = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+    g_reap.last = t1;
+    g_reap.runs++;
+    g_reap.ns += t1 - t0;
+    if (t1 - t0 > g_reap.max)
+        g_reap.max = t1 - t0;
+}
+
+void ahb_report(FILE *out)
+{
+    pthread_mutex_lock(&g_lock);
+    unsigned kept = 0, all = 0;
+    for (struct cham_bo *bo = g_bos; bo; bo = bo->next)
+        all++, kept += bo->refs == 0;
+    fprintf(out,
+            "buffers: %u known, %u of them kept only by a dmabuf someone holds; looked for buffers to free %llu "
+            "times (%.3f ms each, %.1f at most, %.1f dmabuf counts read each), %llu freed; %llu lookups did not "
+            "look\n",
+            all, kept, (unsigned long long)g_reap.runs, g_reap.runs ? (double)g_reap.ns / 1e6 / (double)g_reap.runs : 0,
+            (double)g_reap.max / 1e6, g_reap.runs ? (double)g_reap.looked / (double)g_reap.runs : 0,
+            (unsigned long long)g_reap.freed, (unsigned long long)g_reap.skipped);
+    pthread_mutex_unlock(&g_lock);
 }
 
 dev_t g_dmabuf_dev;
@@ -571,7 +614,7 @@ struct cham_bo *ahb_import(AHardwareBuffer *b, uint32_t format, int file)
         return NULL;
     }
     pthread_mutex_lock(&g_lock);
-    reap_locked();
+    reap_locked(1);
     for (struct cham_bo *bo = g_bos; bo; bo = bo->next) {
         if (bo->dmabuf_dev == dev && bo->dmabuf_ino == ino) {
             bo_ref_locked(bo);
@@ -600,7 +643,7 @@ struct cham_bo *ahb_bo_for_dmabuf(dev_t dev, ino_t ino)
 {
     struct cham_bo *found = NULL;
     pthread_mutex_lock(&g_lock);
-    reap_locked();
+    reap_locked(0);
     for (struct cham_bo *bo = g_bos; bo && !found; bo = bo->next) {
         if (bo->dmabuf_dev == dev && bo->dmabuf_ino == ino) {
             bo_ref_locked(bo);
@@ -760,7 +803,7 @@ struct cham_bo *cham_bo_create(uint32_t width, uint32_t height, uint32_t format,
         desc.usage |= AHB_USAGE_CPU_READ_OFTEN | AHB_USAGE_CPU_WRITE_OFTEN;
 
     pthread_mutex_lock(&g_lock);
-    reap_locked();
+    reap_locked(1);
     pthread_mutex_unlock(&g_lock);
     AHardwareBuffer *buffer = NULL;
     if (ahb.allocate(&desc, &buffer) != 0 || !buffer) {

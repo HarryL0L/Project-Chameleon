@@ -196,7 +196,7 @@ session running.
 - **Back from the background:** Android destroys the app's surface while it
   is hidden. The app keeps the last frame and shows it again on return.
 - The card and the input devices are compared line by line with a real
-  Linux 6.8 kernel (vkms, virtio-gpu, uinput) booted in QEMU, on every
+  Linux 7.3 kernel (vkms, virtio-gpu, uinput) booted in QEMU, on every
   push.
 
 Code: [`shim/core/`](shim/core/) · protocol: [`common/chameleon_proto.h`](common/chameleon_proto.h)

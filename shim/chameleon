@@ -25,6 +25,79 @@
 set -e
 SHIM_DIR=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 
+# In a recorded session: the busiest processes of the last 5 s, as a share
+# of one core, and each core's clock where Android lets it be read.
+cpu_lines() {
+    prev="$run/chameleon-cpu.$$"
+    hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    : > "$prev"
+    while :; do # the first round only notes where the counts stand
+        cat /proc/[0-9]*/stat 2>/dev/null | awk -v prev="$prev" -v hz="$hz" '
+            BEGIN { while ((getline l < prev) > 0) { split(l, f, " "); old[f[1]] = f[2] } }
+            {
+                o = index($0, "("); c = 0
+                for (i = length($0); i > o; i--) if (substr($0, i, 1) == ")") { c = i; break }
+                if (!c) next
+                key = substr($0, 1, o - 2) "/" substr($0, o + 1, c - o - 1)
+                gsub(/ /, "_", key)
+                split(substr($0, c + 2), f, " ")
+                t = f[12] + f[13]; now[key] = t
+                if (key in old) d[key] = t - old[key]
+            }
+            END {
+                printf "" > prev
+                for (k in now) print k, now[k] > prev
+                line = ""
+                for (j = 0; j < 8; j++) {
+                    best = ""; bv = 0
+                    for (k in d) if (d[k] > bv) { bv = d[k]; best = k }
+                    if (best == "") break
+                    nm = best; sub(/^[0-9]+\//, "", nm)
+                    line = line sprintf("%s %s %.0f%%", line == "" ? "" : ",", nm, bv * 100 / hz / 5)
+                    delete d[best]
+                }
+                if (line != "") print "chameleon: cpu time: the last 5 s (100% = one core):" line
+            }' || true
+        freq=""
+        for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq; do
+            [ -r "$f" ] || continue
+            c=${f#/sys/devices/system/cpu/cpu}
+            c=${c%%/*}
+            freq="$freq $c:$(($(cat "$f" 2>/dev/null || echo 0) / 1000))"
+        done
+        if [ -n "$freq" ]; then echo "chameleon: core clocks: now, in MHz:$freq"; fi
+        sleep 5
+    done
+}
+
+# KWin's own frame timing files of the session (written into its working
+# directory with KWIN_LOG_PERFORMANCE_DATA), summed up; $1: a file as old
+# as the session, $2: remove them after (they were asked for here).
+kwin_frames() {
+    seen=
+    for csv in "$PWD"/kwin\ perf\ statistics\ *.csv "$HOME"/kwin\ perf\ statistics\ *.csv; do
+        [ -f "$csv" ] && [ "$csv" -nt "$1" ] && [ "$csv" != "$seen" ] || continue
+        seen=$csv
+        echo "chameleon: KWin's frames (its own timing file):"
+        awk -F, 'NR > 1 && $1 > 0 && $2 > 0 && $6 > 0 {
+            n++; ref += $6
+            late = $2 > $1 + $6 / 2
+            r = ($3 > 0 && $4 > $3) ? $4 - $3 : -1
+            if (!late) ok++
+            else if ($4 > 0 && $4 <= $1 - $5) ready++
+            else slow++
+            if (r >= 0) { rn++; rs += r; if (r > rm) rm = r; if (r > $6) over++ }
+            ps += $9
+        }
+        END {
+            if (!n) { print "chameleon:   no frames in it"; exit }
+            printf "chameleon:   %d frames at %.2f ms a refresh: %.1f%% on time, %.1f%% late though drawn in time, %.1f%% late because drawing ended after the deadline\n", n, ref / n / 1e6, ok * 100 / n, ready * 100 / n, slow * 100 / n
+            if (rn) printf "chameleon:   drawing a frame (until the GPU was done) took %.2f ms on average, %.1f at most; %d frames took longer than a refresh; KWin expected %.2f ms\n", rs / rn / 1e6, rm / 1e6, over, ps / n / 1e6
+        }' "$csv" || true
+        [ -z "$2" ] || rm -f "$csv"
+    done
+}
+
 case "$1" in
 "" | -h | --help)
     sed -n '2,25s/^# \{0,1\}//p' "$0"
@@ -73,11 +146,20 @@ case "$1" in
     pipe="$run/chameleon-debug.$$"
     rm -f "$pipe"
     mkfifo -m 600 "$pipe"
+    # The libraries' own timing lines go straight into it (vendor/window.c).
+    export CHAMELEON_DEBUG_PIPE="$pipe"
     "$SHIM_DIR/chameleon-log" "$CHAMELEON_DEBUG_LOG" < "$pipe" &
     recorder=$!
     trap : INT # ^C is the session's: this waits for it to end
     status=0
+    # KWin's own frame timing too, unless the user set that up themselves.
+    asked=
+    [ -n "${KWIN_LOG_PERFORMANCE_DATA:-}" ] || { export KWIN_LOG_PERFORMANCE_DATA=1 && asked=1; }
+    since="$run/chameleon-debug-since.$$"
+    : > "$since"
     {
+        cpu_lines &
+        sampler=$!
         echo "chameleon: debug log of: $*"
         dpkg-query -W -f 'chameleon: package ${Package} ${Version}\n' chameleon 2>/dev/null || true
         echo "chameleon: system: $(uname -srm)"
@@ -87,8 +169,11 @@ case "$1" in
                 echo "chameleon: $prop: $(env -u LD_PRELOAD -u LD_LIBRARY_PATH /system/bin/getprop "$prop")"
             done
         fi
-        "$0" "$@"
-    } > "$pipe" 2>&1 || status=$?
+        "$0" "$@" || status=$?
+        kill "$sampler" 2>/dev/null || true
+        kwin_frames "$since" "$asked" || true
+    } > "$pipe" 2>&1
+    rm -f "$since" "$run/chameleon-cpu.$$"
     kill -TERM "$recorder" 2>/dev/null || true
     wait "$recorder" || true
     rm -f "$pipe"

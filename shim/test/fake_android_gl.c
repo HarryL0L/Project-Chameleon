@@ -46,6 +46,7 @@ API struct {
     /* native fences (GPU timestamps); gpu_hold: new fences stay unsignalled
      * until fake_gpu_release() */
     int fences_created, fences_destroyed, flushes, gpu_hold, query_deletes;
+    int border_fn; /* which of the eight border-colour functions ran last (1..8; +10: its EXT name) */
 } fake_state;
 
 static void *fence_signal(void *arg)
@@ -585,10 +586,13 @@ API void (*eglGetProcAddress(const char *name))(void)
 
 API const GLubyte *glGetString(GLenum name)
 {
+    int es31 = getenv("FAKE_GL_ES31") != NULL; /* an older driver, with the EXT border clamp */
     if (name == GL_EXTENSIONS)
-        return (const GLubyte *)"GL_OES_a GL_EXT_texture_format_BGRA8888 GL_EXT_disjoint_timer_query GL_OES_b";
+        return (const GLubyte *)(es31 ? "GL_OES_a GL_EXT_texture_format_BGRA8888 GL_EXT_disjoint_timer_query "
+                                        "GL_EXT_texture_border_clamp GL_OES_b"
+                                      : "GL_OES_a GL_EXT_texture_format_BGRA8888 GL_EXT_disjoint_timer_query GL_OES_b");
     if (name == GL_VERSION)
-        return (const GLubyte *)"OpenGL ES 3.2 fake";
+        return (const GLubyte *)(es31 ? "OpenGL ES 3.1 fake" : "OpenGL ES 3.2 fake");
     return (const GLubyte *)"fake";
 }
 /* Textures and framebuffers, enough for a texture to be given an EGLImage's
@@ -685,6 +689,21 @@ API void glTexParameteri(GLenum t, GLenum pname, GLint v)
         fake_state.swizzle_a_one = g_tex_2d;
 }
 API void glBindVertexArray(GLuint array) { fake_state.vao_bound = array; }
+
+/* GL_OES_texture_border_clamp isn't listed here: OpenGL ES 3.2's own names,
+ * and GL_EXT_texture_border_clamp's for FAKE_GL_ES31=1. */
+#define BORDER(n, name, object, value)                                                       \
+    API void gl##name(object o, GLenum p, value v) { (void)o, (void)p, (void)v; fake_state.border_fn = n; } \
+    API void gl##name##EXT(object o, GLenum p, value v) { (void)o, (void)p, (void)v; fake_state.border_fn = 10 + n; }
+BORDER(1, TexParameterIiv, GLenum, const GLint *)
+BORDER(2, TexParameterIuiv, GLenum, const GLuint *)
+BORDER(3, GetTexParameterIiv, GLenum, GLint *)
+BORDER(4, GetTexParameterIuiv, GLenum, GLuint *)
+BORDER(5, SamplerParameterIiv, GLuint, const GLint *)
+BORDER(6, SamplerParameterIuiv, GLuint, const GLuint *)
+BORDER(7, GetSamplerParameterIiv, GLuint, GLint *)
+BORDER(8, GetSamplerParameterIuiv, GLuint, GLuint *)
+#undef BORDER
 static void fake_image_target_texture(GLenum target, void *image)
 {
     (void)target;

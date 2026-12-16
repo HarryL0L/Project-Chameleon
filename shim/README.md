@@ -68,6 +68,25 @@ report. The file stays under 28 MiB: of a longer session its start and its
 most recent part are kept. It holds what programs printed, which can name
 files: read it before sharing it.
 
+In such a session every program with a window of Chameleon's (EGL or Vulkan,
+on Wayland or X11) also says, every 5 s, where its frames' time went: its own
+work, waiting for a buffer or a frame callback, the GPU driver's swap or
+submit, and the hand-over to the compositor in its parts (the buffer, its
+fence, a wait for the GPU, the requests). These `frame time:` lines go
+straight to the recorder, also from a program started in a terminal of the
+session, and the file ends with each program's sum under `where the time
+went:`. A `frame whys:` line beside each counts the reasons: the GPU waited
+for here or left to the compositor (and which rule decided), a buffer that
+was new, what a wait for a buffer was for. The same session also records what each program's GL and EGL calls
+took (`call time:` every 5 s, summed up at the file's end, and a `slow call:`
+line for each call of 5 ms or more; an EGL call's time includes what Chameleon
+does inside it, such as a swap's wait for the compositor), the busiest
+processes and the cores' clocks every 5 s (`cpu time:`, `core clocks:`), how
+old key events are when the readers get them (`key time:`, never which key),
+and, with KWin, its own frame timing summed up at the end
+(`KWIN_LOG_PERFORMANCE_DATA`, set for the session unless it already is). One table is kept per process, so a program with several windows gets
+their average.
+
 `chameleon --report` prints the report of the running session from another
 terminal: frames committed, shown and simulated with the time from commit to
 shown, every card request by name with its count, refusals and time, each
@@ -115,7 +134,10 @@ instead of the driver's; see below),
 over, whoever reads it; see the buffers' fences below),
 `CHAMELEON_CPUS=all` (the session on every core; by default `chameleon-init`
 puts it on the cores whose top clock is above the slowest kind's, which the
-terminal names; a list such as `CHAMELEON_CPUS=4-7` names the cores).
+terminal names; a list such as `CHAMELEON_CPUS=4-7` names the cores),
+`CHAMELEON_OWN_FILES=refuse` (a program's stat of one of its own open files
+that Android refuses stays refused; by default it is answered, as Linux
+answers it, since Chromium's GPU process stops when it is not).
 
 ## Status / limits
 
@@ -343,7 +365,8 @@ libxcb-present0 libx11-xcb1`) runs, with memfd stand-ins for `AHardwareBuffer`:
 - the session's report after `kms_test` (its requests, refusals and the
   card's reasons), the recorder of `--debug-log` keeping a long session's
   start and end under its limit, and the launcher's option with a stand-in
-  session;
+  session; the frame times of an EGL window and of a Vulkan window on either
+  swapchain, written into the recorder's pipe and summed up at the file's end;
 - typed text and `chameleon-ime` against a real libwayland-server with stub
   `wl_seat` and input-method globals (`input_test`);
 - the evdev touchscreen, keyboard, mouse and touchpad seen by the system's
@@ -392,8 +415,8 @@ running a real Linux kernel (`refvm.sh`), against uinput devices with the
 same capabilities, and the two transcripts are diffed; likewise the card
 against vkms (`kms_conformance.c`) and its render node against virtio-gpu's
 (`render_conformance.c`). Needs QEMU, a static
-busybox, cpio, zstd and curl (it downloads Ubuntu's kernel from Launchpad
-once). CI runs it on every push too.
+busybox, cpio, zstd and curl (it downloads Ubuntu's mainline build of Linux
+7.3 once). CI runs it on every push too.
 
 - the EGL vendor through the system's real glvnd, with a stand-in for
   Android's driver, both as any program and as KWin;

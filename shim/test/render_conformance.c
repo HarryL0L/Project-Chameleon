@@ -33,6 +33,17 @@
 #include <drm/drm_mode.h>
 #include <linux/dma-buf.h>
 
+/* The syncobj handle calls as Linux 7.3 has them, with a timeline point (the
+ * build machine's headers may be older). */
+struct handle_point {
+    uint32_t handle, flags;
+    int32_t fd;
+    uint32_t pad;
+    uint64_t point;
+};
+#define HANDLE_TO_FD_POINT DRM_IOWR(0xC1, struct handle_point)
+#define FD_TO_HANDLE_POINT DRM_IOWR(0xC2, struct handle_point)
+
 static void result(const char *what, int ret)
 {
     printf("%-60s %s\n", what, ret == 0 ? "ok" : strerror(errno));
@@ -311,8 +322,23 @@ int main(void)
     result("...of an unknown handle", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
     sh.flags = 0;
     result("HANDLE_TO_FD of an unknown handle", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
-    sh = (struct drm_syncobj_handle){.handle = c2.handle, .flags = 3};
+    sh = (struct drm_syncobj_handle){.handle = c2.handle, .flags = 5};
     result("...with unknown flags", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
+    sh = (struct drm_syncobj_handle){.handle = c2.handle, .flags = 3, .fd = -1};
+    result("...as a sync file of a timeline, by the older, shorter call", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
+    close(sh.fd);
+    struct handle_point hp = {.handle = c2.handle, .flags = 3, .fd = -1};
+    result("...as a sync file of a timeline's point 0", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
+    close(hp.fd);
+    hp = (struct handle_point){.handle = c2.handle, .flags = 3, .fd = -1, .point = 5};
+    result("...of point 5, which it has not", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
+    hp = (struct handle_point){.handle = c2.handle, .flags = 1, .fd = -1, .point = 5};
+    result("...with a point but not the timeline flag", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
+    close(hp.fd);
+    hp = (struct handle_point){.handle = c2.handle, .fd = -1, .point = 5};
+    result("HANDLE_TO_FD with a point", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
+    hp = (struct handle_point){.handle = c2.handle, .flags = 2, .fd = -1, .point = 5};
+    result("...with a point and the timeline flag", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
     sh = (struct drm_syncobj_handle){.handle = c2.handle, .pad = 1};
     result("...with padding set", ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh));
 
@@ -330,8 +356,33 @@ int main(void)
     close(sh.fd);
     sh.fd = 999;
     result("...of a closed fd", ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh));
-    sh.flags = 2;
+    sh.flags = 4;
     result("...with unknown flags", ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh));
+    hp = (struct handle_point){.handle = c1.handle, .flags = 3, .fd = sync, .point = 5};
+    result("FD_TO_HANDLE: the sync file in as a timeline's point 5", ioctl(fd, FD_TO_HANDLE_POINT, &hp));
+    hp = (struct handle_point){.handle = c1.handle, .flags = 3, .fd = -1, .point = 5};
+    result("  point 5 out as a sync file", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
+    close(hp.fd);
+    hp = (struct handle_point){.handle = c1.handle, .flags = 3, .fd = -1, .point = 3};
+    result("  point 3", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
+    close(hp.fd);
+    hp = (struct handle_point){.handle = c1.handle, .flags = 3, .fd = -1, .point = 6};
+    result("  point 6", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
+    w = (struct drm_syncobj_wait){.handles = (uintptr_t)hs, .count_handles = 2, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL};
+    result("  WAIT for both", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w));
+    hp = (struct handle_point){.handle = c1.handle, .flags = 3, .fd = sync, .point = 2};
+    result("...in again as point 2, an earlier one", ioctl(fd, FD_TO_HANDLE_POINT, &hp));
+    hp = (struct handle_point){.handle = c1.handle, .flags = 3, .fd = -1, .point = 5};
+    result("  point 5 out", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
+    close(hp.fd);
+    hp = (struct handle_point){.handle = c1.handle, .flags = 1, .fd = sync};
+    result("...in again with no point", ioctl(fd, FD_TO_HANDLE_POINT, &hp));
+    hp = (struct handle_point){.handle = c1.handle, .flags = 3, .fd = -1, .point = 5};
+    result("  point 5 out", ioctl(fd, HANDLE_TO_FD_POINT, &hp));
+    hp = (struct handle_point){.handle = c1.handle, .flags = 1, .fd = sync, .point = 5};
+    result("...in with a point but not the timeline flag", ioctl(fd, FD_TO_HANDLE_POINT, &hp));
+    hp = (struct handle_point){.fd = sync, .point = 5};
+    result("FD_TO_HANDLE with a point", ioctl(fd, FD_TO_HANDLE_POINT, &hp));
     close(sync);
 
     sh = (struct drm_syncobj_handle){.handle = c2.handle, .fd = -1};

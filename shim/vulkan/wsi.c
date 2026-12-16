@@ -782,7 +782,13 @@ static VkResult own_acquire(struct device *dev, struct swapchain *sc, uint64_t t
             return timeout ? VK_TIMEOUT : VK_NOT_READY;
         }
         int ms = deadline == UINT64_MAX ? -1 : (int)((deadline - now + 999999) / 1000000);
-        if (cham_window_events(s->w, ms) != 0) {
+        int lost = cham_window_events(s->w, ms) != 0;
+        if (cham_frame_timed()) {
+            cham_frame_time(CHAM_FT_WAIT_ACQUIRE, now_ns() - now);
+            cham_frame_images((int)sc->count);
+            cham_frame_why(CHAM_FW_WAIT_HELD);
+        }
+        if (lost) {
             pthread_mutex_unlock(&s->lock);
             return VK_ERROR_SURFACE_LOST_KHR;
         }
@@ -954,9 +960,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImageKHR(VkDevice device, VkSwa
 {
     struct device *dev = (struct device *)device;
     struct swapchain *sc = swapchain_for(dev, swapchain, 0);
-    if (sc && sc->own)
-        return own_acquire(dev, sc, timeout, semaphore, fence, pImageIndex);
-    return DEV_FN(&dev->o, vkAcquireNextImageKHR)(dev->o.real, swapchain, timeout, semaphore, fence, pImageIndex);
+    uint64_t t = cham_frame_timed() ? now_ns() : 0;
+    VkResult r = sc && sc->own
+                     ? own_acquire(dev, sc, timeout, semaphore, fence, pImageIndex)
+                     : DEV_FN(&dev->o, vkAcquireNextImageKHR)(dev->o.real, swapchain, timeout, semaphore, fence,
+                                                             pImageIndex);
+    if (t)
+        cham_frame_time(CHAM_FT_ACQUIRE, now_ns() - t);
+    return r;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImage2KHR(VkDevice device,
@@ -965,10 +976,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImage2KHR(VkDevice device,
 {
     struct device *dev = (struct device *)device;
     struct swapchain *sc = swapchain_for(dev, pAcquireInfo->swapchain, 0);
-    if (sc && sc->own) /* one device: its one device mask */
-        return own_acquire(dev, sc, pAcquireInfo->timeout, pAcquireInfo->semaphore, pAcquireInfo->fence,
-                           pImageIndex);
-    return DEV_FN(&dev->o, vkAcquireNextImage2KHR)(dev->o.real, pAcquireInfo, pImageIndex);
+    uint64_t t = cham_frame_timed() ? now_ns() : 0;
+    VkResult r = sc && sc->own /* one device: its one device mask */
+                     ? own_acquire(dev, sc, pAcquireInfo->timeout, pAcquireInfo->semaphore, pAcquireInfo->fence,
+                                   pImageIndex)
+                     : DEV_FN(&dev->o, vkAcquireNextImage2KHR)(dev->o.real, pAcquireInfo, pImageIndex);
+    if (t)
+        cham_frame_time(CHAM_FT_ACQUIRE, now_ns() - t);
+    return r;
 }
 
 /* Each swapchain's frame: Android's swapchains queue theirs into the
@@ -992,6 +1007,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
+    /* Where the frames' time goes, in a recorded session (vendor/window.h). */
+    uint64_t begin = cham_frame_begin(), t;
+    const char *kind = NULL;
+    int kind_w = 0, kind_h = 0;
     /* FIFO: at most one frame ahead of the compositor. */
     uint32_t android_count = 0;
     int waits_left = 1; /* the program's semaphores: for the first submit */
@@ -999,9 +1018,12 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
     for (uint32_t i = 0; i < n; i++) {
         struct swapchain *sc = scs[i] = swapchain_for(q->device, pPresentInfo->pSwapchains[i], 0);
         if (sc && sc->surface && sc->fifo) {
+            t = begin ? now_ns() : 0;
             pthread_mutex_lock(&sc->surface->lock);
             int lost = cham_window_wait_frame(sc->surface->w) != 0;
             pthread_mutex_unlock(&sc->surface->lock);
+            if (begin)
+                cham_frame_time(CHAM_FT_PACE, now_ns() - t), cham_frame_why(CHAM_FW_PACE);
             if (lost) {
                 result = VK_ERROR_SURFACE_LOST_KHR;
                 goto done;
@@ -1026,7 +1048,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
         } else {
             waits_left = 0;
         }
+        t = begin ? now_ns() : 0;
         android_result = DEV_FN(&q->o, vkQueuePresentKHR)(q->o.real, &info);
+        if (begin)
+            cham_frame_time(CHAM_FT_DRIVER, now_ns() - t);
     }
 
     for (uint32_t i = 0, a = 0; i < n; i++) {
@@ -1039,18 +1064,31 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
                 goto result;
             pthread_mutex_lock(&sc->surface->lock);
             lost = cham_window_commit(sc->surface->w, sc->fifo, 0, 0, NULL, 0, 0, &width, &height) != 0;
+            kind = sc->surface->x11 ? "a Vulkan X11 window on Android's swapchain"
+                                    : "a Vulkan window on Android's swapchain";
         } else {
             int sync_file = -1;
             uint32_t index = pPresentInfo->pImageIndices[i];
+            t = begin ? now_ns() : 0;
             one = index < sc->count ? own_submit(q, sc, index, pPresentInfo, waits_left, &sync_file)
                                     : VK_ERROR_OUT_OF_DATE_KHR;
+            if (begin)
+                cham_frame_time(CHAM_FT_DRIVER, now_ns() - t);
             waits_left = 0;
             if (one != VK_SUCCESS)
                 goto result;
             sc->images[index].acquired = 0;
             pthread_mutex_lock(&sc->surface->lock);
             lost = cham_window_show(sc->surface->w, sc->images[index].ahb, sync_file, sc->fifo, &width, &height) != 0;
+            kind = sc->surface->x11 ? (sc->copy ? "a Vulkan X11 window on this driver's swapchain with a copy"
+                                                : "a Vulkan X11 window on this driver's swapchain")
+                                    : (sc->copy ? "a Vulkan window on this driver's swapchain with a copy"
+                                                : "a Vulkan window on this driver's swapchain");
         }
+        if (lost)
+            kind = NULL;
+        else
+            kind_w = width, kind_h = height;
         /* An X11 window that has changed size: the program should make a
          * swapchain of its new size. */
         int resized = !lost && sc->surface->x11 &&
@@ -1071,6 +1109,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
             result = one;
     }
 done:
+    cham_frame_end(begin, kind, kind_w, kind_h);
     if (scs != list) {
         free(scs), free(android), free(android_index), free(android_results);
     }
