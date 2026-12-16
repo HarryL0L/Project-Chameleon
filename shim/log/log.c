@@ -14,6 +14,10 @@
  * that outlive the session still print.
  *
  * While it runs the recent part is in FILE.0 and FILE.1 next to FILE.
+ *
+ * The "frame time:" lines the session's windows print every few seconds
+ * (shim/vendor/window.c) are added up as they pass, and the file ends with
+ * where each program's frames spent their time over the whole session.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -80,6 +84,238 @@ static void record(const char *line, size_t n)
     g_part_size += n;
 }
 
+/* ---- where the time went ----
+ *
+ * A line reads "... frame time: PROGRAM[PID], WHAT SHOWS IT, WxH: N frames
+ * in S s (...); ms a frame, average/most: PART A/M; PART A/M; ...". */
+#define FT_MARK "chameleon: frame time: "
+#define FW_MARK "chameleon: frame whys: "
+enum { FT_KEYS = 48, FT_PARTS = 12, FT_WHYS = 14 };
+static struct ft {
+    char key[112];
+    double frames, secs;
+    int parts;
+    struct {
+        char name[56];
+        double ms, most; /* ms: in all frames together */
+    } part[FT_PARTS];
+    int whys;
+    struct {
+        char text[128];
+        double times;
+    } why[FT_WHYS];
+} g_ft[FT_KEYS];
+static int g_fts;
+
+/* "... call time: PROGRAM[PID]: GL and EGL calls took T ms of S s: CALL T ms
+ * in N (at most M, K of 5 ms or more); ..." */
+#define CT_MARK "chameleon: call time: "
+enum { CT_KEYS = 48, CT_CALLS = 24 };
+static struct ct {
+    char key[48];
+    double ms, secs;
+    int calls;
+    struct {
+        char name[48];
+        double ms, n, most, slow;
+    } call[CT_CALLS];
+} g_ct[CT_KEYS];
+static int g_cts;
+
+static void call_time_note(char *p)
+{
+    char *end = strstr(p, ": ");
+    double ms, secs;
+    if (!end || end - p >= (long)sizeof g_ct[0].key || sscanf(end, ": GL and EGL calls took %lf ms of %lf s:", &ms, &secs) != 2)
+        return;
+    int k = 0;
+    while (k < g_cts && (strlen(g_ct[k].key) != (size_t)(end - p) || memcmp(g_ct[k].key, p, (size_t)(end - p))))
+        k++;
+    if (k == CT_KEYS)
+        return;
+    struct ct *t = &g_ct[k];
+    if (k == g_cts) {
+        memcpy(t->key, p, (size_t)(end - p));
+        g_cts++;
+    }
+    t->ms += ms;
+    t->secs += secs;
+    p = strstr(end + 2, " s:");
+    p = p ? p + 3 : "";
+    while (*p) {
+        while (*p == ' ' || *p == ';')
+            p++;
+        char name[48];
+        double cms, n, most, slow;
+        if (sscanf(p, "%47s %lf ms in %lf (at most %lf, %lf of", name, &cms, &n, &most, &slow) != 5)
+            break;
+        int i = 0;
+        while (i < t->calls && strcmp(t->call[i].name, name))
+            i++;
+        if (i < CT_CALLS) {
+            if (i == t->calls)
+                strcpy(t->call[t->calls++].name, name);
+            t->call[i].ms += cms;
+            t->call[i].n += n;
+            t->call[i].slow += slow;
+            if (most > t->call[i].most)
+                t->call[i].most = most;
+        }
+        p += strcspn(p, ";\n");
+    }
+}
+
+static void call_time_sum(void)
+{
+    char line[400];
+    for (int k = 0; k < g_cts; k++) {
+        struct ct *t = &g_ct[k];
+        int n = snprintf(line, sizeof line,
+                         "chameleon: what the GL and EGL calls took: %s: %.0f ms of the %.1f s they were counted in\n",
+                         t->key, t->ms, t->secs);
+        write_all(g_file, line, (size_t)n);
+        write_all(1, line, (size_t)n);
+        for (int j = 0; j < 8; j++) { /* the eight that took the most */
+            int top = -1;
+            for (int i = 0; i < t->calls; i++)
+                if (t->call[i].ms > 0 && (top < 0 || t->call[i].ms > t->call[top].ms))
+                    top = i;
+            if (top < 0)
+                break;
+            n = snprintf(line, sizeof line, "chameleon:   %8.0f ms  %s, %.0f calls (at most %.1f ms, %.0f of 5 ms or more)\n",
+                         t->call[top].ms, t->call[top].name, t->call[top].n, t->call[top].most, t->call[top].slow);
+            write_all(g_file, line, (size_t)n);
+            write_all(1, line, (size_t)n);
+            t->call[top].ms = 0;
+        }
+    }
+}
+
+/* "... frame whys: PROGRAM[PID], WHAT SHOWS IT: N times WHY; N times WHY" */
+static void frame_why_note(char *p)
+{
+    char *end = strstr(p, ": ");
+    if (!end)
+        return;
+    int k = 0;
+    while (k < g_fts && (strlen(g_ft[k].key) != (size_t)(end - p) || memcmp(g_ft[k].key, p, (size_t)(end - p))))
+        k++;
+    if (k == g_fts) /* its times come first */
+        return;
+    struct ft *t = &g_ft[k];
+    p = end + 1;
+    while (*p) {
+        while (*p == ' ' || *p == ';')
+            p++;
+        double times;
+        int skip = 0;
+        if (sscanf(p, "%lf times %n", &times, &skip) != 1 || !skip)
+            break;
+        p += skip;
+        size_t len = strcspn(p, ";\n");
+        int i = 0;
+        while (i < t->whys && (strlen(t->why[i].text) != len || memcmp(t->why[i].text, p, len)))
+            i++;
+        if (i < FT_WHYS && len < sizeof t->why[0].text) {
+            if (i == t->whys) {
+                memcpy(t->why[i].text, p, len);
+                t->whys++;
+            }
+            t->why[i].times += times;
+        }
+        p += len;
+    }
+}
+
+static void frame_time_note(char *line)
+{
+    char *p = strstr(line, FT_MARK);
+    if (!p) {
+        if ((p = strstr(line, FW_MARK)))
+            frame_why_note(p + strlen(FW_MARK));
+        else if ((p = strstr(line, CT_MARK)))
+            call_time_note(p + strlen(CT_MARK));
+        return;
+    }
+    p += strlen(FT_MARK);
+    char *kind = strstr(p, ", "), *size = kind ? strstr(kind + 2, ", ") : NULL;
+    char *counts = size ? strstr(size, ": ") : NULL, *parts = counts ? strstr(counts, "average/most:") : NULL;
+    double frames, secs;
+    if (!parts || size - p >= (long)sizeof g_ft[0].key || sscanf(counts, ": %lf frames in %lf s", &frames, &secs) != 2 ||
+        frames <= 0)
+        return;
+    int k = 0;
+    while (k < g_fts && (strlen(g_ft[k].key) != (size_t)(size - p) || memcmp(g_ft[k].key, p, (size_t)(size - p))))
+        k++;
+    if (k == FT_KEYS)
+        return;
+    struct ft *t = &g_ft[k];
+    if (k == g_fts) {
+        memcpy(t->key, p, (size_t)(size - p));
+        g_fts++;
+    }
+    t->frames += frames;
+    t->secs += secs;
+    p = parts + strlen("average/most:");
+    while (*p) {
+        while (*p == ' ' || *p == ';')
+            p++;
+        char *end = p + strcspn(p, ";\n"), *num = end;
+        while (num > p && num[-1] != ' ')
+            num--;
+        double avg, most;
+        if (num == p || sscanf(num, "%lf/%lf", &avg, &most) != 2)
+            break;
+        size_t len = (size_t)(num - 1 - p);
+        int i = 0;
+        while (i < t->parts && (strlen(t->part[i].name) != len || memcmp(t->part[i].name, p, len)))
+            i++;
+        if (i < FT_PARTS && len < sizeof t->part[0].name) {
+            if (i == t->parts) {
+                memcpy(t->part[i].name, p, len);
+                t->parts++;
+            }
+            t->part[i].ms += avg * frames;
+            if (most > t->part[i].most)
+                t->part[i].most = most;
+        }
+        p = end;
+    }
+}
+
+static void frame_time_sum(void)
+{
+    char line[400];
+    for (int k = 0; k < g_fts; k++) {
+        struct ft *t = &g_ft[k];
+        double all = 0;
+        int top = 0;
+        for (int i = 0; i < t->parts; i++) {
+            all += t->part[i].ms;
+            if (t->part[i].ms > t->part[top].ms)
+                top = i;
+        }
+        int n = snprintf(line, sizeof line,
+                         "chameleon: where the time went: %s: %.0f frames in %.1f s (%.1f a second), %.3f ms a frame\n",
+                         t->key, t->frames, t->secs, t->secs > 0 ? t->frames / t->secs : 0, all / t->frames);
+        write_all(g_file, line, (size_t)n);
+        write_all(1, line, (size_t)n);
+        for (int i = 0; i < t->parts; i++) {
+            if (t->part[i].ms / t->frames < 0.0005)
+                continue;
+            n = snprintf(line, sizeof line, "chameleon:   %8.3f ms  %s (at most %.1f)%s\n", t->part[i].ms / t->frames,
+                         t->part[i].name, t->part[i].most, i == top ? "  <- most of it" : "");
+            write_all(g_file, line, (size_t)n);
+            write_all(1, line, (size_t)n);
+        }
+        for (int i = 0; i < t->whys; i++) {
+            n = snprintf(line, sizeof line, "chameleon:   why: %.0f times %s\n", t->why[i].times, t->why[i].text);
+            write_all(g_file, line, (size_t)n);
+            write_all(1, line, (size_t)n);
+        }
+    }
+}
+
 static void append(const char *path)
 {
     char buf[65536];
@@ -108,6 +344,8 @@ static void finish(void)
             append(g_older);
         append(g_newer);
     }
+    frame_time_sum();
+    call_time_sum();
     off_t size = lseek(g_file, 0, SEEK_END);
     close(g_file);
     char say[4400];
@@ -145,7 +383,7 @@ int main(int argc, char **argv)
     sigaction(SIGTERM, &term, NULL);
 
     double start = now(), stop_at = 0;
-    static char in[65536], line[4096 + 32];
+    static char in[65536], line[4096 + 34];
     size_t len = 0;       /* of the line being gathered, after its time */
     int stamp = 0;        /* the time's length at the line's start */
     int recording = g_file >= 0;
@@ -173,6 +411,8 @@ int main(int argc, char **argv)
                 if (in[i] != '\n')
                     line[stamp + len++] = '\n';
                 record(line, (size_t)stamp + len);
+                line[stamp + len] = 0;
+                frame_time_note(line + stamp);
                 len = 0;
                 stamp = 0;
             }

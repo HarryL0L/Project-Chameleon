@@ -124,8 +124,22 @@ CHAM_EXPORT void cham_crash_attach(const struct cham_crash_breadcrumbs *crumbs);
 CHAM_EXPORT extern const char *volatile cham_last_gl;
 CHAM_EXPORT extern const char *volatile cham_call_ring[CHAM_CALL_RING];
 CHAM_EXPORT extern volatile unsigned cham_call_pos;
-#define CHAM_NOTE_CALL(name) \
-    (cham_last_gl = (name), cham_call_ring[cham_call_pos++ % CHAM_CALL_RING] = (name))
+/* A noted call is also timed in a recorded session (chameleon --debug-log;
+ * bridge.c): what the GL and EGL calls of a program took, and each slow one. */
+struct cham_call_timer {
+    const char *name;
+    uint64_t t0; /* 0: not timed */
+};
+extern int cham_calls_timed;
+uint64_t cham_call_begin(void);
+void cham_call_end(struct cham_call_timer *c);
+#define CHAM_CALL_CAT2(a, b) a##b
+#define CHAM_CALL_CAT(a, b) CHAM_CALL_CAT2(a, b)
+#define CHAM_NOTE_CALL(n)                                                                                       \
+    cham_last_gl = (n);                                                                                         \
+    cham_call_ring[cham_call_pos++ % CHAM_CALL_RING] = (n);                                                     \
+    struct cham_call_timer CHAM_CALL_CAT(cham_ct_, __LINE__) __attribute__((cleanup(cham_call_end), unused)) = { \
+        (n), cham_calls_timed ? cham_call_begin() : 0}
 CHAM_EXPORT void cham_crash_note(const char *fmt, ...);
 
 /* gbm surfaces (libgbm.so) and the Android windows behind them, for the
@@ -156,6 +170,9 @@ CHAM_EXPORT struct cham_bo *cham_bo_import(int fd);
  * (poll(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE); if 0 the caller waits for the
  * fence itself before it hands the buffer on. */
 CHAM_EXPORT int cham_dmabuf_write_fence(int dmabuf, int fence);
+/* The same; *why: 0 the reader waits, 1 the reader has not asked for this
+ * buffer's fence yet, 2 CHAMELEON_SYNC_WAIT=1, 3 the service did not take it. */
+CHAM_EXPORT int cham_dmabuf_write_fence_why(int dmabuf, int fence, int *why);
 
 CHAM_EXPORT void cham_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
