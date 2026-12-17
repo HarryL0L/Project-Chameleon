@@ -384,6 +384,15 @@ has the packages and the steps to install them.
    app from v0.1.0 or from a build before 0.2.0 first: the signing key
    changed with 0.2.0, and builds signed with different keys can't replace
    each other.
+
+   On a phone that keeps the desktop on its slowest cores (Samsung's One
+   UI), take `chameleon-shareduid.apk` instead: the same app, but it shares
+   Termux's user and runs inside Termux's process, so Android counts the
+   desktop's programs as the app in front while Chameleon's window is shown.
+   It is signed with Termux's public test key, so it installs only next to
+   Termux from GitHub (not F-Droid), and only one of the two apps can be
+   installed at a time. A crash in Chameleon's window then also ends
+   Termux's app.
 3. In Termux, install the package (run `termux-setup-storage` once first, so
    Termux can read `/sdcard`):
 
@@ -428,7 +437,7 @@ answered in [`docs/FAQ.md`](docs/FAQ.md).
 
 | Path | What |
 |---|---|
-| [`android/`](android/) | The Chameleon app: presenter (C++, `ASurfaceControl`), input, settings |
+| [`android/`](android/) | The Chameleon app: presenter (C++, `ASurfaceControl`), input, settings; two flavours (standard, sharedUid) |
 | [`common/`](common/) | Socket protocol shared by both sides |
 | [`shim/core/`](shim/core/) | `chameleon-kernel`: fake KMS device, presenter link, input, screen size, clipboard, apps' GPU buffers; `libchameleon.so`: the card node, crash reporter |
 | [`shim/udev/`](shim/udev/) | `libchameleon_udev.so`: udev, the sysfs entries and the `/dev/input` nodes of Chameleon's devices |
@@ -448,13 +457,13 @@ answered in [`docs/FAQ.md`](docs/FAQ.md).
 ## Building
 
 Everything builds on GitHub Actions ([`build.yml`](.github/workflows/build.yml)).
-Each push produces one artifact with the APK and the Termux package, and
+Each push produces one artifact with the two apps and the Termux package, and
 runs the host tests and the conformance tests.
 
 Locally:
 
 ```sh
-gradle -p android assembleRelease                                     # the app
+gradle -p android assembleRelease                                     # the two apps
 CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang \
     shim/build-android.sh out/chameleon                               # the shim
 packaging/build-deb.sh out/chameleon out/ahb_probe 0.2.0 out/         # the Termux package

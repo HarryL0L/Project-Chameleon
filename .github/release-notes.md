@@ -7,16 +7,17 @@
 | File | What it is |
 |---|---|
 | `chameleon.apk` | The Chameleon app: the desktop's screen, plus touch, mouse and keyboard input |
+| `chameleon-shareduid.apk` | The same app, sharing Termux's user and running inside Termux's process: for phones that otherwise keep the desktop on their slowest cores (Samsung's One UI). Only for Termux from GitHub; see below |
 | `{{DEB}}` | The Termux side: the `chameleon` launcher and the device layer the compositor runs on |
 | `debs-aarch64-….tar` | Plasma 6.8.3 for this release, as Termux packages: KWin's Wayland compositor, a Wayland Plasma session, Xwayland built to draw on the GPU, libinput and the rest of the Plasma set. Termux's own repository doesn't have these yet |
-| `SHA256SUMS` | Checksums of `chameleon.apk` and the Chameleon `.deb` |
+| `SHA256SUMS` | Checksums of the two apps and the Chameleon `.deb` |
 
 The KDE packages are built from [BullyMaguire-lol/termux-packages `dev/kwin-wayland`](https://github.com/BullyMaguire-lol/termux-packages/tree/dev/kwin-wayland).
 
 ## Install
 
 1. Install **Termux** from GitHub or F-Droid. If you have the Play Store version, uninstall it first.
-2. Download every file above. Delete older downloads of these files from `Download` first, if there are any. Install `chameleon.apk` and open **Chameleon** once.
+2. Download the files above (one of the two apps). Delete older downloads of these files from `Download` first, if there are any. Install the app and open **Chameleon** once.
 3. In Termux:
 
    ```sh
@@ -68,6 +69,13 @@ Seen on a Mali-G77 phone on Android 13; the Vulkan parts also on an Adreno 618 o
 ## Experimental in this release
 
 - `CHAMELEON_VULKAN_DRIVER=/path/driver.so`: another GPU driver (Turnip or PanVK built for Android) below Chameleon's Vulkan driver. Needs Termux's `libadrenotools`.
+
+## Which app
+
+Install one of the two: they are the same app and can't be installed together (uninstall one to switch).
+
+- `chameleon.apk` installs next to any Termux from GitHub or F-Droid. Take this one unless your phone runs the desktop slowly.
+- `chameleon-shareduid.apk` shares Termux's user and runs inside Termux's process, so Android counts the desktop's programs as the app in front while Chameleon's window is shown. Some phones (Samsung's One UI) otherwise keep them on their slowest cores. It is signed with Termux's public test key, so it installs only next to Termux from GitHub, not F-Droid. A crash in Chameleon's window also ends Termux's app.
 
 ## Known limits
 

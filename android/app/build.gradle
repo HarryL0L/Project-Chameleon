@@ -19,9 +19,22 @@ android {
         }
     }
 
-    // The release key, from the repository's secrets in CI (build.yml).
-    // Without it (forks, local builds) Android's debug key signs instead, and
-    // such an APK can't be installed over a release.
+    // Two apps from the same code (flavours):
+    // - standard: an ordinary app that installs next to any Termux build
+    //   (GitHub, F-Droid), signed with the release key from the repository's
+    //   secrets in CI (build.yml). Without it (forks, local builds) Android's
+    //   debug key signs instead, and such an APK can't be installed over a
+    //   release.
+    // - sharedUid: shares Termux's user and runs inside Termux's process
+    //   (src/sharedUid/AndroidManifest.xml), so that Android counts the
+    //   desktop's programs (Termux's processes) as the app in front while its
+    //   window is shown; some phones (Samsung's One UI) otherwise keep them on
+    //   their slowest cores. It must be signed with the key Termux's GitHub
+    //   builds are signed with: Termux's public test key (from termux-app,
+    //   with the password Termux publishes there), so it installs only next
+    //   to such a Termux build. Its target is Termux's: the shared process
+    //   runs under whichever app started it, and Termux's own code breaks
+    //   under newer targets' rules.
     signingConfigs {
         def keystore = System.getenv("CHAMELEON_KEYSTORE")
         if (keystore) {
@@ -32,17 +45,42 @@ android {
                 keyPassword = System.getenv("CHAMELEON_KEYSTORE_PASSWORD")
             }
         }
+        termux {
+            storeFile = file("testkey_untrusted.jks")
+            storePassword = "xrj45yWGLbsO7W0v"
+            keyAlias = "alias"
+            keyPassword = "xrj45yWGLbsO7W0v"
+        }
+    }
+
+    flavorDimensions += "app"
+    productFlavors {
+        standard {
+            dimension = "app"
+            signingConfig = signingConfigs.findByName("chameleon") ?: signingConfigs.debug
+        }
+        sharedUid {
+            dimension = "app"
+            targetSdk = 28
+            signingConfig = signingConfigs.termux
+        }
     }
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.findByName("chameleon") ?: signingConfigs.debug
+            // The flavour's key, not the build type's.
+            signingConfig = null
         }
         release {
-            signingConfig = signingConfigs.findByName("chameleon") ?: signingConfigs.debug
             minifyEnabled = true
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
+    }
+
+    // Google Play's rule for new targets doesn't apply to the sharedUid app
+    // (see above).
+    lint {
+        disable "ExpiredTargetSdkVersion"
     }
 
     compileOptions {

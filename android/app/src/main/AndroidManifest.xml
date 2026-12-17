@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   An ordinary app, so it installs next to any Termux build (GitHub, F-Droid).
+  The sharedUid flavour adds src/sharedUid/AndroidManifest.xml (build.gradle).
   KWin's shim reaches it through a small broker that runs in Termux
   (Broker.java, started by the `chameleon` launcher from this APK).
 -->

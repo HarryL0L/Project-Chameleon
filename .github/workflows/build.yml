@@ -27,14 +27,16 @@ jobs:
         with:
           gradle-version: "9.8.0"
 
-      - name: Build presenter APK
+      - name: Build the two apps (APKs)
         env:
           KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
           CHAMELEON_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          # Signed with the release key when the secrets are there (not in
-          # forks or their pull requests); a release must be.
+          # The standard app is signed with the release key when the secrets
+          # are there (not in forks or their pull requests); a release must
+          # be. The sharedUid app is signed with Termux's test key, which is
+          # in the repository (android/app/build.gradle).
           if [ -n "$KEYSTORE_BASE64" ]; then
             export CHAMELEON_KEYSTORE="$RUNNER_TEMP/chameleon.jks"
             echo "$KEYSTORE_BASE64" | base64 -d > "$CHAMELEON_KEYSTORE"
@@ -45,7 +47,10 @@ jobs:
           gradle --no-daemon -p android assembleRelease
           rm -f "$RUNNER_TEMP/chameleon.jks"
           mkdir -p out
-          cp android/app/build/outputs/apk/release/app-release.apk out/chameleon.apk
+          apk=android/app/build/outputs/apk
+          cp $apk/standard/release/app-standard-release.apk out/chameleon.apk
+          cp $apk/sharedUid/release/app-sharedUid-release.apk out/chameleon-shareduid.apk
+          sh android/check-apks.sh out/chameleon.apk out/chameleon-shareduid.apk
           # The NDK the app build uses (android/app/build.gradle ndkVersion).
           echo "NDK_CC=$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" >> "$GITHUB_ENV"
 
@@ -75,9 +80,10 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: chameleon-${{ github.sha }}
-          # What gets installed, nothing else: the app and the Termux package.
+          # What gets installed, nothing else: the two apps and the Termux package.
           path: |
             out/chameleon.apk
+            out/chameleon-shareduid.apk
             out/chameleon_*_aarch64.deb
           if-no-files-found: error
 

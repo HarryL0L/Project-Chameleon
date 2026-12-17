@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The sharedUid flavour (build.gradle): this app shares Termux's user and runs
+  inside Termux's own process. It installs only next to a Termux signed with
+  Termux's test key (its GitHub builds), and no component may run in another
+  process (check-apks.sh checks the built APK).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sharedUserId="com.termux">
+
+    <application android:process="com.termux" />
+
+</manifest>

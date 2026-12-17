@@ -1,7 +1,7 @@
 name: Release
 
 # Only on request: pushing a version tag (v0.1.0), or "Run workflow" on the
-# Actions tab. Creates a draft release with the app and the Chameleon .deb;
+# Actions tab. Creates a draft release with the two apps and the Chameleon .deb;
 # attach the KDE debs to the draft, check the notes, then publish it.
 on:
   push:
@@ -68,10 +68,10 @@ jobs:
           fi
           cd out
           DEB=$(ls chameleon_*_aarch64.deb)
-          sha256sum chameleon.apk "$DEB" > SHA256SUMS
+          sha256sum chameleon.apk chameleon-shareduid.apk "$DEB" > SHA256SUMS
           sed "s/{{DEB}}/$DEB/g" ../.github/release-notes.md > notes.md
           flags=(--draft --title "Project Chameleon $VERSION" --notes-file notes.md --target "$GITHUB_SHA")
           if [ "$PRERELEASE" = true ]; then
             flags+=(--prerelease)
           fi
-          gh release create "$VERSION" "${flags[@]}" chameleon.apk "$DEB" SHA256SUMS
+          gh release create "$VERSION" "${flags[@]}" chameleon.apk chameleon-shareduid.apk "$DEB" SHA256SUMS
