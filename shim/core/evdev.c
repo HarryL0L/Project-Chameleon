@@ -841,6 +841,27 @@ static struct device *button_device(unsigned code, int down)
     return on_tablet ? t : &g_dev[DEV_MOUSE];
 }
 
+/* The app went away: what it held is let go, as the kernel does for a
+ * device that is unplugged (input_dev_release_keys) - or the desktop would
+ * see a key held for good and its programs repeat it. */
+void evdev_app_gone(void)
+{
+    touch(&g_dev[DEV_TOUCH], &g_touch, CHAM_INPUT_TOUCH_CANCEL, NULL);
+    touch(&g_dev[DEV_TOUCHPAD], &g_pad, CHAM_INPUT_TOUCH_CANCEL, NULL);
+    static const int devs[] = {DEV_KEYBOARD, DEV_MOUSE, DEV_TABLET};
+    for (size_t i = 0; i < sizeof devs / sizeof devs[0]; i++) {
+        struct device *d = &g_dev[devs[i]];
+        uint8_t held[sizeof d->state.key];
+        pthread_mutex_lock(&g_evdev_lock);
+        memcpy(held, d->state.key, sizeof held);
+        pthread_mutex_unlock(&g_evdev_lock);
+        for (unsigned code = 0; code < KEY_CNT; code++)
+            if (cham_bit_test(held, code))
+                add(d, EV_KEY, (uint16_t)code, 0);
+        flush(d);
+    }
+}
+
 int evdev_input(const struct cham_msg *m)
 {
     struct device *mouse = &g_dev[DEV_MOUSE];

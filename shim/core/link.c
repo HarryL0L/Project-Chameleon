@@ -983,6 +983,7 @@ static void *reader_main(void *arg)
         }
         pthread_mutex_unlock(&g_lock);
         close(s);
+        input_app_gone(); /* in order after its last input */
         pthread_mutex_lock(&g_lock);
         int replaced = g_replaced;
         uint64_t app_version = g_app_version;

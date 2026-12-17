@@ -229,8 +229,10 @@ void input_keysym(uint32_t sym, int down)
                  sym);
 }
 
-/* Not a presenter message: chameleon-ime connected (input_ime_connected). */
+/* Not presenter messages: chameleon-ime connected (input_ime_connected);
+ * the app went away (input_app_gone). */
 #define IME_CONNECTED 0x494d45u
+#define APP_GONE 0x41474fu
 
 static void *input_main(void *arg)
 {
@@ -278,6 +280,8 @@ static void *input_main(void *arg)
                 evdev_window(CHAM_CONFIG_WIDTH(m), CHAM_CONFIG_HEIGHT(m));
             } else if (m->type == CHAM_PING) {
                 ask_compositor(m->id != 0);
+            } else if (m->type == APP_GONE) {
+                evdev_app_gone();
             } else if (m->type == IME_CONNECTED) {
                 text_ime_attach((int)m->a);
             } else if (m->type == CHAM_INPUT && m->id == CHAM_INPUT_KEYSYM) {
@@ -310,6 +314,14 @@ static void start(void)
 void input_ime_connected(int fd)
 {
     struct cham_msg m = {IME_CONNECTED, 0, (uint64_t)fd, 0};
+    input_post(&m);
+}
+
+/* From the presenter link's thread, after the app's input: the app went
+ * away, so the keys, buttons and touches it held are let go. */
+void input_app_gone(void)
+{
+    struct cham_msg m = {APP_GONE, 0, 0, 0};
     input_post(&m);
 }
 

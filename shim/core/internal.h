@@ -159,6 +159,7 @@ void evdev_start(void);
 void evdev_uevent(uint32_t what);
 /* Takes an input message for a device (input thread); 0 if none. */
 int evdev_input(const struct cham_msg *m);
+void evdev_app_gone(void); /* input thread: the app went away, release what it held */
 /* The app's whole window (CHAM_WINDOW, input thread): the touchpad spans it. */
 void evdev_window(uint32_t width, uint32_t height);
 /* Whether the keyboard device has this Linux key code. */
@@ -188,6 +189,7 @@ void text_ime_readable(void);
 void input_keysym(uint32_t sym, int down);
 /* evdev.c's server: chameleon-ime connected (any thread). */
 void input_ime_connected(int fd);
+void input_app_gone(void);
 
 /* ---- kms.c: the fake KMS device ---- */
 struct gem_handle {

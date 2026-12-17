@@ -665,10 +665,57 @@ int main(void)
     pthread_join(typist, NULL);
     CHECK(forks == 300, "fork while events arrive: the child closes its fds and exits (%d of 300)", forks);
 
+    /* The app goes away with a key, a button and a finger down: the kernel
+     * lets go of what an unplugged device held; so does chameleon-kernel.
+     * The finger is read from the touchscreen itself: libinput holds
+     * touches back while the tablet's pointer (used above) is near. */
+    int ts = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    send_input(c, CHAM_INPUT_KEY, KEY_BACKSPACE, 1);
+    send_input(c, CHAM_INPUT_MOUSE_BUTTON, BTN_LEFT, 1);
+    send_input(c, CHAM_INPUT_TOUCH_DOWN, 9, CHAM_INPUT_POS(32768, 32768));
+    send_input(c, CHAM_INPUT_TOUCH_FRAME, 0, 0);
+    int held = 0;
+    for (int i = 0; li && i < 50 && !held && (ev = wait_event(li, LIBINPUT_EVENT_KEYBOARD_KEY)); i++) {
+        struct libinput_event_keyboard *k = libinput_event_get_keyboard_event(ev);
+        held = libinput_event_keyboard_get_key(k) == KEY_BACKSPACE &&
+               libinput_event_keyboard_get_key_state(k) == LIBINPUT_KEY_STATE_PRESSED;
+        libinput_event_destroy(ev);
+    }
+    CHECK(held, "Backspace held");
+    close(c);
+    c = -1;
+    int let_go = 0;
+    for (int i = 0; li && i < 50 && !let_go && (ev = wait_event(li, LIBINPUT_EVENT_KEYBOARD_KEY)); i++) {
+        struct libinput_event_keyboard *k = libinput_event_get_keyboard_event(ev);
+        let_go = libinput_event_keyboard_get_key(k) == KEY_BACKSPACE &&
+                 libinput_event_keyboard_get_key_state(k) == LIBINPUT_KEY_STATE_RELEASED;
+        libinput_event_destroy(ev);
+    }
+    CHECK(let_go, "the app went away: Backspace released");
+    int button_up = 0;
+    for (int i = 0; li && i < 50 && !button_up && (ev = wait_event(li, LIBINPUT_EVENT_POINTER_BUTTON)); i++) {
+        struct libinput_event_pointer *b = libinput_event_get_pointer_event(ev);
+        button_up = libinput_event_pointer_get_button(b) == BTN_LEFT &&
+                    libinput_event_pointer_get_button_state(b) == LIBINPUT_BUTTON_STATE_RELEASED;
+        libinput_event_destroy(ev);
+    }
+    CHECK(button_up, "the app went away: its mouse button released");
+    int down = 0, lifted = 0;
+    struct pollfd tp = {ts, POLLIN, 0};
+    for (int i = 0; ts >= 0 && i < 100 && !lifted && poll(&tp, 1, 20) >= 0; i++) {
+        struct input_event e;
+        while (read(ts, &e, sizeof e) == (ssize_t)sizeof e) {
+            if (e.type == EV_KEY && e.code == BTN_TOUCH)
+                e.value ? (void)(down = 1) : (void)(lifted = down);
+        }
+    }
+    CHECK(ts >= 0 && lifted, "the app went away: its finger lifted (touchscreen: down %d)", down);
+    if (ts >= 0)
+        close(ts);
+
     if (li)
         libinput_unref(li);
     udev_unref(udev);
-    close(c);
     close(fd);
     printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
     return failures != 0;
