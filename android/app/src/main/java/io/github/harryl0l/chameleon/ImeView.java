@@ -28,6 +28,21 @@ final class ImeView extends View {
         setFocusableInTouchMode(true);
     }
 
+    /**
+     * Keys of a hardware keyboard go to the desktop before the keyboard app
+     * sees them, as a PC's keyboard reaches the compositor directly. A
+     * keyboard app that takes them (Gboard with its on-screen keyboard
+     * hidden) turns letters into text and may pass a key's press on but keep
+     * its release, which leaves the key held on the desktop.
+     */
+    @Override
+    public boolean dispatchKeyEventPreIme(KeyEvent event) {
+        if (getContext() instanceof PresenterActivity
+                && ((PresenterActivity) getContext()).onShortcutKey(event))
+            return true;
+        return super.dispatchKeyEventPreIme(event);
+    }
+
     @Override
     public boolean onCheckIsTextEditor() {
         return true;
