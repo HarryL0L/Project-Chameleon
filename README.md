@@ -383,13 +383,13 @@ repository doesn't have that KWin yet; the
 [release page](https://github.com/HarryL0L/Project-Chameleon/releases/latest)
 has the packages and the steps to install them.
 
-1. Download `chameleon.apk` and the `chameleon` package from the
+1. Download `chameleon-shareduid.apk` and the `chameleon` package from the
    [latest release](https://github.com/HarryL0L/Project-Chameleon/releases/latest).
    For a development build, take the `chameleon-<commit>` artifact of the
    latest
    [Actions run](https://github.com/HarryL0L/Project-Chameleon/actions/workflows/build.yml)
    and unzip it.
-2. Install `chameleon.apk` and open **Chameleon**. Uninstall a Chameleon
+2. Install `chameleon-shareduid.apk` and open **Chameleon**. Uninstall a Chameleon
    app from v0.1.0 or from a build before 0.2.0 first: the signing key
    changed with 0.2.0, and builds signed with different keys can't replace
    each other.

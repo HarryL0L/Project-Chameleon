@@ -28,24 +28,12 @@ jobs:
           gradle-version: "9.8.0"
 
       - name: Build presenter APK
-        env:
-          KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
-          CHAMELEON_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
-          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          # Signed with the release key when the secrets are there (not in
-          # forks or their pull requests); a release must be.
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            export CHAMELEON_KEYSTORE="$RUNNER_TEMP/chameleon.jks"
-            echo "$KEYSTORE_BASE64" | base64 -d > "$CHAMELEON_KEYSTORE"
-          elif [ -n "$RELEASE_VERSION" ]; then
-            echo "::error::a release needs the signing secrets"
-            exit 1
-          fi
+          # Signed with Termux's test key, which is in the repository on this
+          # branch (android/app/build.gradle): no secrets needed.
           gradle --no-daemon -p android assembleRelease
-          rm -f "$RUNNER_TEMP/chameleon.jks"
           mkdir -p out
-          cp android/app/build/outputs/apk/release/app-release.apk out/chameleon.apk
+          cp android/app/build/outputs/apk/release/app-release.apk out/chameleon-shareduid.apk
           # The NDK the app build uses (android/app/build.gradle ndkVersion).
           echo "NDK_CC=$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" >> "$GITHUB_ENV"
 
@@ -77,7 +65,7 @@ jobs:
           name: chameleon-${{ github.sha }}
           # What gets installed, nothing else: the app and the Termux package.
           path: |
-            out/chameleon.apk
+            out/chameleon-shareduid.apk
             out/chameleon_*_aarch64.deb
           if-no-files-found: error
 
