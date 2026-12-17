@@ -240,6 +240,23 @@ static void surface_region(struct wl_client *c, struct wl_resource *r, struct wl
 {
     (void)c, (void)r, (void)region;
 }
+/* The buffer's first pixel as who is handed its file sees it: through the
+ * session's buffer of that file, as a compositor's import does (the file
+ * itself is the memory only where the kernel's dmabufs can be told apart). */
+static int first_pixel(int fd, uint8_t out[4])
+{
+    int (*pixels_fd)(int) = dlsym(RTLD_DEFAULT, "cham_test_pixels_fd");
+    int mem = pixels_fd ? pixels_fd(fd) : -1;
+    uint8_t *pixels = mem >= 0 ? mmap(NULL, 4, PROT_READ, MAP_SHARED, mem, 0) : MAP_FAILED;
+    if (pixels != MAP_FAILED) {
+        memcpy(out, pixels, 4);
+        munmap(pixels, 4);
+    }
+    if (mem >= 0)
+        close(mem);
+    return pixels != MAP_FAILED;
+}
+
 static void surface_commit(struct wl_client *c, struct wl_resource *r)
 {
     (void)c;
@@ -256,11 +273,7 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r)
     s->pending = NULL;
     if (s->current) { /* what a compositor would sample */
         struct buffer *b = wl_resource_get_user_data(s->current);
-        uint8_t *pixels = mmap(NULL, 4, PROT_READ, MAP_SHARED, b->fd, 0);
-        if (pixels != MAP_FAILED) {
-            memcpy(srv.shown, pixels, 4);
-            munmap(pixels, 4);
-        }
+        first_pixel(b->fd, srv.shown);
         /* ...after asking whether it is finished, as KWin does */
         struct pollfd ready = {.fd = b->fd, .events = POLLIN};
         srv.last_ready = poll(&ready, 1, 0);

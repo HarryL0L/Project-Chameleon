@@ -123,6 +123,8 @@ static void host_release(AHardwareBuffer *b)
     free(b->nh);
     free(b);
 }
+/* The tests' compositors read a buffer's pixels through this. */
+int ahb_host_pixels_fd(const AHardwareBuffer *b) { return fcntl(b->nh->data[0], F_DUPFD_CLOEXEC, 0); }
 static void host_describe(const AHardwareBuffer *b, ahb_desc *d) { *d = b->desc; }
 static const native_handle *host_handle(const AHardwareBuffer *b) { return b->nh; }
 /* Stand-in for AHardwareBuffer_recvHandleFromUnixSocket: one packet holding
@@ -355,7 +357,7 @@ int bo_send(const struct cham_bo *bo, int sock)
     /* Also the test driver's buffers (gbm surfaces), which aren't ours. */
     ahb_desc d = {.width = bo->width, .height = bo->height, .layers = 1, .format = ahb_format(bo->format),
                   .stride = bo->stride / cham_format_cpp(bo->format)};
-    return host_send_desc(&d, bo->dmabuf_fd, sock);
+    return host_send_desc(&d, bo->pixels_fd, sock);
 #else
     return ahb_send(bo->ahb, sock);
 #endif
@@ -387,6 +389,29 @@ uint32_t ahb_drm_format(const AHardwareBuffer *b)
     return drm_format(d.format);
 }
 
+/* ---- kernels whose dmabufs can't be told apart ----
+ * Buffers are known everywhere by their dmabuf's file (device and inode), as
+ * the kernel knows its own. Before Linux 5.3 (and its backports) every
+ * dmabuf shares one anonymous inode, so there a buffer goes by a small file
+ * of its own instead, handed out wherever its dmabuf would be: both ends of
+ * every hand-over are this code, and the pixels travel as the
+ * AHardwareBuffer. The file is no memory: a program that maps it, or gives
+ * it to a driver that isn't ours, gets nothing of the buffer. */
+#define STAND_IN_NAME "chameleon-buffer"
+
+static int shared_inodes(int dmabuf)
+{
+#ifdef CHAM_HOST_TEST
+    (void)dmabuf;
+    return getenv("CHAM_TEST_SHARED_INO") != NULL;
+#else
+    char path[64], link[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", dmabuf);
+    ssize_t n = readlink(path, link, sizeof link - 1);
+    return n > 0 && (link[n] = 0, strcmp(link, "anon_inode:dmabuf") == 0);
+#endif
+}
+
 int ahb_dmabuf_identity(const AHardwareBuffer *b, dev_t *dev, ino_t *ino)
 {
     const native_handle *nh = ahb.get_native_handle(b);
@@ -400,7 +425,7 @@ int ahb_dmabuf_identity(const AHardwareBuffer *b, dev_t *dev, ino_t *ino)
 }
 
 static struct cham_bo *bo_new(AHardwareBuffer *buffer, const native_handle *nh, uint32_t width, uint32_t height,
-                              uint32_t stride, uint32_t format);
+                              uint32_t stride, uint32_t format, int file);
 
 /* ---- buffers whose dmabuf outlives them ----
  * As in the kernel, a dmabuf someone still holds keeps its buffer: KWin 6.8
@@ -408,7 +433,8 @@ static struct cham_bo *bo_new(AHardwareBuffer *buffer, const native_handle *nh, 
  * AHardwareBuffer can't be rebuilt from a dmabuf, so a buffer stays (refs 0)
  * while its dmabuf has more references than the buffer holds itself: the
  * kernel's own count (fdinfo "count:", every process, mapping and driver
- * import), or where the kernel shows none, the fds of this process. That is
+ * import), or where there is none (a file standing in for the dmabuf, below),
+ * its fds in every process of the session. That is
  * chameleon-kernel's job for every buffer it knows, as the kernel's for its
  * GEM objects; a process keeps its own buffer so only while chameleon-kernel
  * doesn't have it (two keepers would keep each other alive). */
@@ -428,28 +454,6 @@ static int fdinfo_count(int fd)
     buf[n] = 0;
     const char *c = strstr(buf, "\ncount:");
     return c ? atoi(c + 7) : -1;
-}
-
-/* This process's fds of the file (dev, ino). */
-static int fds_of(dev_t dev, ino_t ino)
-{
-    int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
-    if (!d) {
-        if (dfd >= 0)
-            close(dfd);
-        return -1;
-    }
-    int n = 0;
-    struct dirent *e;
-    struct stat st;
-    while ((e = readdir(d))) {
-        int fd = atoi(e->d_name);
-        if (e->d_name[0] != '.' && fd != dfd && real_fstat(fd, &st) == 0 && st.st_dev == dev && st.st_ino == ino)
-            n++;
-    }
-    closedir(d);
-    return n;
 }
 
 /* The fds of the file (dev, ino) in every process that can be looked into.
@@ -488,12 +492,8 @@ static int dmabuf_refs(const struct cham_bo *bo)
 #ifdef CHAM_HOST_TEST
     return fds_everywhere(bo->dmabuf_dev, bo->dmabuf_ino);
 #endif
-    int n = fdinfo_count(bo->dmabuf_fd);
-    static int logged;
-    if (!logged++)
-        cham_log("buffers: a handed-out dmabuf keeps its buffer while %s", n >= 0 ? "the kernel counts other references"
-                                                                         : "fds of this process refer to it");
-    return n >= 0 ? n : fds_of(bo->dmabuf_dev, bo->dmabuf_ino);
+    int n = bo->stand_in ? -1 : fdinfo_count(bo->dmabuf_fd);
+    return n >= 0 ? n : fds_everywhere(bo->dmabuf_dev, bo->dmabuf_ino);
 }
 
 /* The references the buffer holds itself: our dup and the handle's fds of
@@ -597,11 +597,19 @@ void ahb_report(FILE *out)
 
 dev_t g_dmabuf_dev;
 
-struct cham_bo *ahb_import(AHardwareBuffer *b, uint32_t format)
+struct cham_bo *ahb_import(AHardwareBuffer *b, uint32_t format, int file)
 {
     dev_t dev;
     ino_t ino;
-    if (!cham_format_supported(format) || ahb_dmabuf_identity(b, &dev, &ino) != 0) {
+    const native_handle *h = ahb_load() ? ahb.get_native_handle(b) : NULL;
+    struct stat fst;
+    if (!h || file < 0 || !shared_inodes(find_dmabuf_fd(h)) || real_fstat(file, &fst) != 0)
+        file = -1; /* the dmabuf itself tells the buffer */
+    if (file >= 0) {
+        dev = fst.st_dev;
+        ino = fst.st_ino;
+    }
+    if (!cham_format_supported(format) || (file < 0 && ahb_dmabuf_identity(b, &dev, &ino) != 0)) {
         ahb.release(b);
         return NULL;
     }
@@ -618,7 +626,8 @@ struct cham_bo *ahb_import(AHardwareBuffer *b, uint32_t format)
     pthread_mutex_unlock(&g_lock);
     ahb_desc d;
     ahb.describe(b, &d);
-    struct cham_bo *bo = bo_new(b, ahb.get_native_handle(b), d.width, d.height, d.stride * cham_format_cpp(format), format);
+    struct cham_bo *bo = bo_new(b, ahb.get_native_handle(b), d.width, d.height, d.stride * cham_format_cpp(format),
+                                format, file);
     if (!bo) {
         ahb.release(b);
         return NULL;
@@ -663,15 +672,33 @@ int ahb_is_dmabuf(int fd)
     link[n] = 0;
     /* The kernel's names for a dmabuf: its own filesystem's (5.3+, and
      * backported), or the anonymous inode's before. */
-    return strncmp(link, "/dmabuf:", 8) == 0 || strcmp(link, "anon_inode:dmabuf") == 0;
+    return strncmp(link, "/dmabuf:", 8) == 0 || strcmp(link, "anon_inode:dmabuf") == 0 ||
+           strncmp(link, "/memfd:" STAND_IN_NAME, 7 + sizeof STAND_IN_NAME - 1) == 0;
 }
 
 /* A bo for `buffer` (whose reference it takes over on success). */
 static struct cham_bo *bo_new(AHardwareBuffer *buffer, const native_handle *nh, uint32_t width, uint32_t height,
-                              uint32_t stride, uint32_t format)
+                              uint32_t stride, uint32_t format, int file)
 {
     int src = nh ? find_dmabuf_fd(nh) : -1;
-    int fd = src >= 0 ? fcntl(src, F_DUPFD_CLOEXEC, 0) : -1;
+    int stand_in = src >= 0 && shared_inodes(src);
+    int fd = -1;
+    if (!stand_in) {
+        fd = src >= 0 ? fcntl(src, F_DUPFD_CLOEXEC, 0) : -1;
+    } else if (file >= 0) { /* the one it already goes by */
+        fd = fcntl(file, F_DUPFD_CLOEXEC, 0);
+    } else {
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            cham_log("buffers: this kernel's dmabufs can't be told apart (before Linux 5.3); "
+                     "each buffer goes by a file of its own instead");
+        fd = (int)syscall(__NR_memfd_create, STAND_IN_NAME, 1u /* MFD_CLOEXEC */);
+        /* as long as the buffer, for who asks a dmabuf its size */
+        if (fd >= 0 && ftruncate(fd, (off_t)(stride ? stride : width * cham_format_cpp(format)) * height) != 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
     struct stat st;
     if (fd < 0 || real_fstat(fd, &st) != 0) {
         cham_log("gralloc handle has no usable dmabuf fd");
@@ -698,6 +725,8 @@ static struct cham_bo *bo_new(AHardwareBuffer *buffer, const native_handle *nh, 
     bo->stride = stride;
     bo->ahb = buffer;
     bo->dmabuf_fd = fd;
+    bo->stand_in = stand_in;
+    bo->pixels_fd = src;
     bo->dmabuf_dev = st.st_dev;
     bo->dmabuf_ino = st.st_ino;
     __atomic_store_n(&g_dmabuf_dev, st.st_dev, __ATOMIC_RELAXED);
@@ -716,7 +745,7 @@ static struct cham_bo *bo_new(AHardwareBuffer *buffer, const native_handle *nh, 
 struct cham_bo *cham_bo_wrap(AHardwareBuffer *ahb, const void *native_handle, uint32_t width, uint32_t height,
                              uint32_t stride, uint32_t format, void (*release)(AHardwareBuffer *))
 {
-    struct cham_bo *bo = bo_new(ahb, native_handle, width, height, stride, format);
+    struct cham_bo *bo = bo_new(ahb, native_handle, width, height, stride, format, -1);
     if (bo)
         bo->release = release;
     return bo;
@@ -784,7 +813,7 @@ struct cham_bo *cham_bo_create(uint32_t width, uint32_t height, uint32_t format,
     }
     ahb.describe(buffer, &desc);
 
-    struct cham_bo *bo = bo_new(buffer, ahb.get_native_handle(buffer), width, height, desc.stride * cham_format_cpp(format), format);
+    struct cham_bo *bo = bo_new(buffer, ahb.get_native_handle(buffer), width, height, desc.stride * cham_format_cpp(format), format, -1);
     if (!bo)
         ahb.release(buffer);
     else

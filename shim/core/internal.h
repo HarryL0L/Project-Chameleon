@@ -28,13 +28,31 @@ AHardwareBuffer *ahb_recv(int sock);
  * often it arrives (matched by dmabuf). Takes over `b`'s reference; returns
  * the bo with a reference for the caller, or NULL. It stays while its
  * dmabuf is held anywhere, as a GEM object. */
-struct cham_bo *ahb_import(AHardwareBuffer *b, uint32_t format);
+/* `file` (not taken over; -1 none) is the file the buffer goes by where the
+ * kernel's dmabufs can't be told apart (see ahb.c). */
+struct cham_bo *ahb_import(AHardwareBuffer *b, uint32_t format, int file);
 /* The known bo whose dmabuf `fd` is, with a reference for the caller, or NULL. */
 struct cham_bo *ahb_bo_for_fd(int fd);
 struct cham_bo *ahb_bo_for_dmabuf(dev_t dev, ino_t ino); /* the same, by the dmabuf's identity */
 /* The device number every dmabuf's stat() gives (they share a filesystem);
  * 0 until this process has had a buffer. */
 extern dev_t g_dmabuf_dev;
+#ifdef CHAM_HOST_TEST
+/* The tests' stand-in for a kernel before 5.3, whose dmabufs all share one
+ * inode: with CHAM_TEST_SHARED_INO set, the stand-in buffers' files do. */
+static inline void ahb_test_shared_ino(int fd, struct stat *st)
+{
+    char path[64], link[64];
+    if (!getenv("CHAM_TEST_SHARED_INO"))
+        return;
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(path, link, sizeof link - 1);
+    if (n > 0 && (link[n] = 0, strncmp(link, "/memfd:fake-ahb", 15) == 0)) {
+        st->st_dev = 0xd;
+        st->st_ino = 4242;
+    }
+}
+#endif
 int ahb_is_dmabuf(int fd); /* a dmabuf at all (as /proc names it) */
 void ahb_acquire(AHardwareBuffer *b);
 void ahb_release(AHardwareBuffer *b);
@@ -246,7 +264,8 @@ enum {
     CARD_ATTACH,   /* + an fd: -> a = the file it is (CARD_FILE_*), or -EBADF */
     CARD_IOCTL,    /* id = file, a = request (+ the number of an fd sent with it << 32,
                     * plus one), b = the argument's address */
-    CARD_IMPORT,   /* id = file, a = DRM format, then the AHardwareBuffer: -> a = GEM handle */
+    CARD_IMPORT,   /* id = file, a = DRM format (+ the file the buffer goes by, where that isn't its
+                    * dmabuf), then the AHardwareBuffer: -> a = GEM handle */
     CARD_WAYLAND,  /* then a packet with a Wayland socket path a process bound; no answer */
     CARD_BUFFER_AHB, /* + a dmabuf fd: -> a = 1 and then the AHardwareBuffer of the
                       * session's buffer behind it (any process's gbm buffer, an

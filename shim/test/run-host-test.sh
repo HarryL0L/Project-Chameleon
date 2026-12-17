@@ -66,6 +66,18 @@ done
     CHAMELEON_DRM_PATH="$OUT/card13" CHAMELEON_SOCKET="$OUT/presenter2" XDG_RUNTIME_DIR="$OUT/runtime-kms2" \
         LD_LIBRARY_PATH="$OUT/names" LD_PRELOAD="$OUT/libchameleon.so" "$OUT/kms_test"
 )
+# And on a kernel whose dmabufs all share one inode (before Linux 5.3): each
+# buffer goes by a file of its own.
+(
+    export CHAM_TEST_SHARED_INO=1
+    start_kernel "$OUT/runtime-kms3" "$OUT/presenter3" 5
+    CHAMELEON_DRM_PATH="$OUT/card14" CHAMELEON_SOCKET="$OUT/presenter3" XDG_RUNTIME_DIR="$OUT/runtime-kms3" \
+        LD_LIBRARY_PATH="$OUT/names" LD_PRELOAD="$OUT/libchameleon.so" "$OUT/kms_test" 2> "$OUT/kms3.txt"
+    if ! grep -q "this kernel's dmabufs can't be told apart" "$OUT/kms3.txt"; then
+        echo "FAIL: buffers on a kernel with one inode for every dmabuf don't go by files of their own"
+        exit 1
+    fi
+)
 if XDG_RUNTIME_DIR="$OUT/nowhere" "$OUT/chameleon-kernel" --report 2>/dev/null; then
     echo "FAIL: a report without a session"
     exit 1
@@ -456,6 +468,14 @@ vulkan_window "$OUT/runtime-vkw3" CHAMELEON_VULKAN_WSI=android
 vulkan_window "$OUT/runtime-vkw4" FAKE_NO_LINEAR=1
 # ...and on a phone that makes no 10-bit buffers: none offered, none made.
 vulkan_window "$OUT/runtime-vkw5" FAKE_AHB_NO_DEEP=1
+# ...and on a kernel whose dmabufs can't be told apart: EGL and Vulkan
+# windows' buffers go by files of their own.
+(
+    export CHAM_TEST_SHARED_INO=1
+    wayland_test "$OUT/runtime-wl5" ""
+    vulkan_window "$OUT/runtime-vkw6"
+)
+
 # ...and in a recorded session (chameleon --debug-log): where the frames'
 # time goes, written straight into the recorder's pipe, whatever the
 # program's own output is, and summed up at the end of the file.

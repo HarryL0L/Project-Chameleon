@@ -113,7 +113,12 @@ static int is_fake_path(const char *path)
 __attribute__((visibility("hidden"))) int real_fstat(int fd, struct stat *st)
 {
     resolve_fstat();
-    return REAL(fstat)(fd, st);
+    int r = REAL(fstat)(fd, st);
+#ifdef CHAM_HOST_TEST
+    if (r == 0)
+        ahb_test_shared_ino(fd, st);
+#endif
+    return r;
 }
 
 /* ---- a program's own open files ---- */
@@ -455,7 +460,8 @@ uint32_t cham_bo_handle_open(struct cham_bo *bo, int fd)
         return 0;
     struct cham_msg req = {CARD_IMPORT, id, bo->format, 0};
     lock_conn();
-    int64_t ret = call_locked(req, -1, bo, NULL);
+    /* with the file it goes by, where that isn't its dmabuf */
+    int64_t ret = call_locked(req, bo->stand_in ? bo->dmabuf_fd : -1, bo, NULL);
     unlock_conn();
     if (ret > 0)
         __atomic_store_n(&bo->in_service, 1, __ATOMIC_RELAXED);
@@ -478,6 +484,20 @@ AHardwareBuffer *cham_buffer_ahb_acquire(int dmabuf)
     return b;
 }
 
+#ifdef CHAM_HOST_TEST
+/* For the tests' stand-in compositors: the memory of the session buffer
+ * that `dmabuf` is the file of, as a file to map; -1 if it is none. */
+int ahb_host_pixels_fd(const AHardwareBuffer *b);
+CHAM_EXPORT int cham_test_pixels_fd(int dmabuf)
+{
+    AHardwareBuffer *b = cham_buffer_ahb_acquire(dmabuf);
+    int fd = b ? ahb_host_pixels_fd(b) : -1;
+    if (b)
+        ahb_release(b);
+    return fd;
+}
+#endif
+
 void cham_buffer_ahb_release(AHardwareBuffer *b)
 {
     ahb_release(b);
@@ -493,7 +513,7 @@ struct cham_bo *cham_bo_import(int dmabuf)
         errno = ahb_is_dmabuf(dmabuf) ? ENODEV : EINVAL; /* as PRIME_FD_TO_HANDLE */
         return NULL;
     }
-    bo = ahb_import(b, ahb_drm_format(b)); /* takes over b's reference */
+    bo = ahb_import(b, ahb_drm_format(b), dmabuf); /* takes over b's reference */
     if (!bo)
         errno = EINVAL; /* a format gbm doesn't make */
     return bo;

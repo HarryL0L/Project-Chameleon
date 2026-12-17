@@ -303,7 +303,7 @@ static void handle(struct caller *c, const struct cham_msg *m, int fd)
     case CARD_IMPORT: {
         AHardwareBuffer *b = ahb_recv(c->sock); /* read it whatever happens next */
         struct fake_fd *f = file_get(m->id);
-        struct cham_bo *bo = f && b ? ahb_import(b, (uint32_t)m->a) : NULL;
+        struct cham_bo *bo = f && b ? ahb_import(b, (uint32_t)m->a, fd) : NULL;
         if (!bo && b && !f)
             ahb_release(b);
         uint32_t handle = bo ? kms_gem_import(f, bo) : 0;
