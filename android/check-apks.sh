@@ -26,7 +26,7 @@ manifest() { "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$1"; }
 # The signer's certificate digest; apksigner's own words if it gives none.
 cert() {
 	out=$("$tools/apksigner" verify --print-certs "$1" 2>&1) || true
-	digest=$(echo "$out" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+	digest=$(echo "$out" | sed -n 's/^.*[Ss]igner.* certificate SHA-256 digest: //p' | head -n 1)
 	if [ -z "$digest" ]; then
 		echo "check-apks: apksigner read no signer from $1:" >&2
 		echo "$out" >&2
