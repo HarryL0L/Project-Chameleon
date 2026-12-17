@@ -11,7 +11,9 @@ android {
         applicationId = "io.github.harryl0l.chameleon"
         // ASurfaceControl / ASurfaceTransaction need API 29.
         minSdk = 29
-        targetSdk = 34
+        // Termux's target: the shared process runs under whichever app started
+        // it, and Termux's own code breaks under newer targets' rules.
+        targetSdk = 28
         versionCode = 2
         versionName = "0.2.0"
         ndk {
@@ -19,30 +21,33 @@ android {
         }
     }
 
-    // The release key, from the repository's secrets in CI (build.yml).
-    // Without it (forks, local builds) Android's debug key signs instead, and
-    // such an APK can't be installed over a release.
+    // This branch's app shares Termux's user and runs in Termux's process, so it
+    // must be signed with the key Termux's GitHub builds are signed with:
+    // Termux's public test key (from termux-app, with the password Termux
+    // publishes there). It installs only next to such a Termux build.
     signingConfigs {
-        def keystore = System.getenv("CHAMELEON_KEYSTORE")
-        if (keystore) {
-            chameleon {
-                storeFile = file(keystore)
-                storePassword = System.getenv("CHAMELEON_KEYSTORE_PASSWORD")
-                keyAlias = "chameleon"
-                keyPassword = System.getenv("CHAMELEON_KEYSTORE_PASSWORD")
-            }
+        termux {
+            storeFile = file("testkey_untrusted.jks")
+            storePassword = "xrj45yWGLbsO7W0v"
+            keyAlias = "alias"
+            keyPassword = "xrj45yWGLbsO7W0v"
         }
     }
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.findByName("chameleon") ?: signingConfigs.debug
+            signingConfig = signingConfigs.termux
         }
         release {
-            signingConfig = signingConfigs.findByName("chameleon") ?: signingConfigs.debug
+            signingConfig = signingConfigs.termux
             minifyEnabled = true
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
+    }
+
+    // Google Play's rule for new targets doesn't apply to this app (see targetSdk).
+    lint {
+        disable "ExpiredTargetSdkVersion"
     }
 
     compileOptions {

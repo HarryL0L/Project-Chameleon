@@ -4,3 +4,5 @@ app/build/
 app/.cxx/
 local.properties
 *.jks
+# Termux's public test key (this branch signs with it); every other key stays out.
+!app/testkey_untrusted.jks

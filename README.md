@@ -367,6 +367,15 @@ whole stack as a session's programs see it, the card, OpenGL ES and Vulkan.
 
 ## Getting started
 
+> [!NOTE]
+> This is the shared-uid branch, kept apart from main and experimental: it
+> builds the app that shares Termux's user and runs inside Termux's process. Android then counts the desktop's programs as the app in
+> front while Chameleon's window is shown; some phones (Samsung's One UI)
+> otherwise keep them on their slowest cores. It is signed with Termux's
+> public test key, so it installs only next to Termux from GitHub (not
+> F-Droid or Play), and it replaces the normal Chameleon app: uninstall that
+> first. A crash in Chameleon's window then also ends Termux's app.
+
 You need Termux (from [GitHub](https://github.com/termux/termux-app/releases)
 or [F-Droid](https://f-droid.org/packages/com.termux/)) with KWin's Wayland
 compositor installed, and a phone that meets the list above. Termux's own
