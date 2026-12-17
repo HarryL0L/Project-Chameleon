@@ -7,19 +7,41 @@
 # Needs aapt2 and apksigner from the Android SDK's build-tools.
 set -eu
 standard=$1 shared=$2
-tools=$(ls -d "${ANDROID_HOME:?}"/build-tools/* | sort -V | tail -n 1)
+# The newest build-tools whose apksigner runs here (a newer one may need a
+# newer Java than the one installed).
+tools=
+for d in $(ls -d "${ANDROID_HOME:?}"/build-tools/* | sort -rV); do
+	if [ -x "$d/aapt2" ] && "$d/apksigner" --version >/dev/null 2>&1; then
+		tools=$d
+		break
+	fi
+done
+[ -n "$tools" ] || { echo "check-apks: no build-tools with a working apksigner" >&2; exit 1; }
+echo "check-apks: using $tools"
 termux_cert=b6da01480eefd5fbf2cd3771b8d1021ec791304bdd6c4bf41d3faabad48ee5e1
 fail=0
 bad() { echo "check-apks: $*" >&2; fail=1; }
 
 manifest() { "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$1"; }
-cert() { "$tools/apksigner" verify --print-certs "$1" 2>/dev/null |
-	sed -n 's/^Signer #1 certificate SHA-256 digest: //p'; }
+# The signer's certificate digest; apksigner's own words if it gives none.
+cert() {
+	out=$("$tools/apksigner" verify --print-certs "$1" 2>&1) || true
+	digest=$(echo "$out" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+	if [ -z "$digest" ]; then
+		echo "check-apks: apksigner read no signer from $1:" >&2
+		echo "$out" >&2
+		echo none
+	else
+		echo "$digest"
+	fi
+}
 
 m=$(manifest "$standard")
 echo "$m" | grep -q sharedUserId && bad "the standard app shares a user"
 echo "$m" | grep -q 'android:process' && bad "the standard app names a process"
-[ "$(cert "$standard")" = "$termux_cert" ] && bad "the standard app is signed with Termux's test key"
+c=$(cert "$standard")
+[ "$c" = none ] && bad "the standard app's signer can't be read"
+[ "$c" = "$termux_cert" ] && bad "the standard app is signed with Termux's test key"
 
 m=$(manifest "$shared")
 echo "$m" | grep -q 'sharedUserId.*="com.termux"' || bad "the sharedUid app doesn't share Termux's user"
