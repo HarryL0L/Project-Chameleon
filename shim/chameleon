@@ -304,6 +304,13 @@ if [ "${CHAMELEON_VULKAN:-1}" != 0 ] && [ -f "$SHIM_DIR/libvulkan_chameleon.so" 
     fi
 fi
 
+# Compositors that get their screen and input devices through libseat
+# (sway, Weston, ...) need its noop backend here: the card and the input
+# devices are the session's own, and there is no seatd or logind to ask.
+# libseat never picks noop by itself. A backend the user named stays.
+: "${LIBSEAT_BACKEND:=noop}"
+export LIBSEAT_BACKEND
+
 # The app can't open the socket in $PREFIX/tmp that chameleon-kernel
 # connects to. A broker from the app's APK does, running here as the Termux
 # user, and hands each connection to the app. It exits with this process

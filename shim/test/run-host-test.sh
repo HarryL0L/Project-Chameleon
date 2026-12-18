@@ -394,6 +394,15 @@ if [ -z "$SELECT" ] || [ "$(gpus)" != 3 ] || [ "$(gpus VK_LOADER_DRIVERS_SELECT=
     exit 1
 fi
 echo "  ok    the session's driver filter ($SELECT): 2 of 3 drivers, the card's and the software one"
+# libseat's backend: the launcher names noop unless the user named one.
+SEAT=$(sed -n '/^: "\${LIBSEAT_BACKEND:=/,/^export LIBSEAT_BACKEND$/p' shim/chameleon)
+seat() { env -u LIBSEAT_BACKEND "$@" sh -c "$SEAT"'
+printf %s "$LIBSEAT_BACKEND"'; }
+if [ -z "$SEAT" ] || [ "$(seat)" != noop ] || [ "$(seat LIBSEAT_BACKEND=seatd)" != seatd ]; then
+    echo "the session's libseat backend: FAILED"
+    exit 1
+fi
+echo "  ok    the session's libseat backend: noop, or the one the user named"
 # CHAMELEON_VULKAN_DRIVER: Android's Vulkan is opened through libadrenotools
 # (a stand-in here, found below $PREFIX as on a phone) with the named file as
 # its driver, given as a directory and a name, and with a directory that has

@@ -138,6 +138,9 @@ terminal names; a list such as `CHAMELEON_CPUS=4-7` names the cores),
 `CHAMELEON_OWN_FILES=refuse` (a program's stat of one of its own open files
 that Android refuses stays refused; by default it is answered, as Linux
 answers it, since Chromium's GPU process stops when it is not).
+`LIBSEAT_BACKEND` is set to `noop` unless already set: compositors that
+open their devices through libseat (sway, Weston) find no seatd or logind
+in a session, and libseat never picks `noop` by itself.
 
 ## Status / limits
 
