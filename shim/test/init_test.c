@@ -2,18 +2,22 @@
 /*
  * chameleon-init: the session's command runs below it, a process that
  * detaches from its parent becomes init's child and is reaped by it, signals
- * and the exit status pass through; the session goes on the faster cores.
+ * and the exit status pass through; what is left when the command exits is
+ * stopped, chameleon-kernel last; the session goes on the faster cores.
  *
  *   init_test PATH/chameleon-init
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "check.h"
@@ -22,6 +26,54 @@ static void on_term(int sig)
 {
     (void)sig;
     _exit(9);
+}
+
+static void polite_term(int sig)
+{
+    (void)sig;
+    static const char said[] = "polite got SIGTERM\n";
+    if (write(1, said, sizeof said - 1) < 0)
+        _exit(1);
+    _exit(0);
+}
+
+static int gone(pid_t pid)
+{
+    for (int i = 0; i < 2000; i++) {
+        if (kill(pid, 0) != 0 && errno == ESRCH)
+            return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+
+static double now(void);
+
+/* What comes through fd until its end, or for 3 s at most: a broken init
+ * leaves programs holding it open. */
+static void read_for(int fd, char *buf, size_t size)
+{
+    size_t len = 0;
+    double until = now() + 3;
+    buf[0] = 0;
+    while (len < size - 1) {
+        int left = (int)((until - now()) * 1000);
+        struct pollfd p = {fd, POLLIN, 0};
+        if (left <= 0 || poll(&p, 1, left) <= 0)
+            break;
+        ssize_t n = read(fd, buf + len, size - 1 - len);
+        if (n <= 0)
+            break;
+        len += (size_t)n;
+        buf[len] = 0;
+    }
+}
+
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
 }
 
 /* The command chameleon-init runs in the tests. */
@@ -78,6 +130,44 @@ static int session(const char *what)
     }
     if (!strcmp(what, "killed"))
         raise(SIGKILL);
+    if (!strcmp(what, "kernel")) { /* the stand-in chameleon-kernel: follows init */
+        pid_t init = atoi(getenv("CHAMELEON_INIT"));
+        while (kill(init, 0) == 0)
+            usleep(5000);
+        const char *p = getenv("TEST_POLITE"), *s = getenv("TEST_STUBBORN");
+        int others = (p ? gone(atoi(p)) : 1) && (s ? gone(atoi(s)) : 1);
+        printf("kernel outlived init, the others were gone %d\n", others);
+        return 0;
+    }
+    if (!strcmp(what, "leftovers") || !strcmp(what, "kernelonly")) {
+        char num[16], kernel[PATH_MAX];
+        snprintf(kernel, sizeof kernel, "%s", getenv("TEST_KERNEL"));
+        if (!strcmp(what, "leftovers")) {
+            pid_t polite = fork();
+            if (polite == 0) {
+                signal(SIGTERM, polite_term);
+                for (;;)
+                    pause();
+            }
+            pid_t stubborn = fork();
+            if (stubborn == 0) {
+                signal(SIGTERM, SIG_IGN);
+                for (;;)
+                    pause();
+            }
+            snprintf(num, sizeof num, "%d", (int)polite);
+            setenv("TEST_POLITE", num, 1);
+            snprintf(num, sizeof num, "%d", (int)stubborn);
+            setenv("TEST_STUBBORN", num, 1);
+            printf("stubborn %d polite %d\n", (int)stubborn, (int)polite);
+        }
+        if (fork() == 0) {
+            execl(kernel, kernel, "session", "kernel", (char *)NULL);
+            _exit(126);
+        }
+        usleep(50000); /* all of them running before the command goes */
+        return 5;
+    }
     return 1;
 }
 
@@ -211,6 +301,50 @@ int main(int argc, char **argv)
     pid = start(init, argv[0], "killed", &out);
     CHECK(status_of(pid) == 128 + SIGKILL, "a killed command: status 128 + the signal");
     close(out);
+
+    /* The end: init next to a stand-in chameleon-kernel (a copy of this test). */
+    char end_dir[] = "/tmp/init_end.XXXXXX", end_init[PATH_MAX], end_kernel[PATH_MAX], cmd[3 * PATH_MAX];
+    if (mkdtemp(end_dir)) {
+        snprintf(end_init, sizeof end_init, "%s/chameleon-init", end_dir);
+        snprintf(end_kernel, sizeof end_kernel, "%s/chameleon-kernel", end_dir);
+        snprintf(cmd, sizeof cmd, "cp '%s' '%s' && cp '%s' '%s'", init, end_init, argv[0], end_kernel);
+        CHECK(system(cmd) == 0, "copies for the end checks");
+        setenv("TEST_KERNEL", end_kernel, 1);
+
+        double t = now();
+        pid = start(end_init, argv[0], "leftovers", &out);
+        int st = status_of(pid);
+        double took = now() - t;
+        char said[512];
+        read_for(out, said, sizeof said);
+        close(out);
+        int stubborn = 0, polite = 0;
+        char *at = strstr(said, "stubborn ");
+        if (at)
+            sscanf(at, "stubborn %d polite %d", &stubborn, &polite);
+        CHECK(st == 5, "with programs left: still the command's exit status (%d)", st);
+        CHECK(strstr(said, "polite got SIGTERM") != NULL, "a program left over gets SIGTERM when the command exits");
+        CHECK(stubborn > 0 && gone(stubborn), "one ignoring SIGTERM is killed");
+        CHECK(took > 4.5 && took < 8, "after about 5 s (%.1f s)", took);
+        CHECK(strstr(said, "kernel outlived init, the others were gone 1") != NULL,
+              "chameleon-kernel isn't stopped by init, and outlives it and the rest (%s)", said);
+        if (stubborn > 0) /* what a broken init left behind */
+            kill(stubborn, SIGKILL);
+        if (polite > 0)
+            kill(polite, SIGKILL);
+
+        t = now();
+        pid = start(end_init, argv[0], "kernelonly", &out);
+        st = status_of(pid);
+        took = now() - t;
+        read_for(out, said, sizeof said);
+        close(out);
+        CHECK(st == 5 && took < 1.5, "only chameleon-kernel left: init exits at once (%.1f s)", took);
+        CHECK(strstr(said, "kernel outlived init") != NULL, "and the kernel stops after it");
+        unlink(end_init);
+        unlink(end_kernel);
+        rmdir(end_dir);
+    }
 
     pid = start(init, "/nonexistent/command", "x", &out);
     CHECK(status_of(pid) == 127, "a command that can't run: 127");

@@ -10,8 +10,11 @@
  * "orphan process"): chameleon-kernel, the portals, the sound server.
  *
  * It reaps what it adopted, passes SIGTERM and SIGHUP on to the command and
- * exits with the command's status. What still runs then goes to Android's
- * init, as it did before.
+ * exits with the command's status. When the command has exited it stops what
+ * is left below it, as systemd stops a session's units: SIGTERM, a few
+ * seconds to finish, SIGKILL for what is still there. chameleon-kernel is
+ * left alone: it follows init and stops last, as a machine's GPU outlives the
+ * desktop on it, so a compositor still shutting down keeps its card.
  *
  * Before the command starts it puts the session on the phone's faster cores:
  * those whose top clock (cpufreq's cpuinfo_max_freq) is above the slowest
@@ -22,7 +25,9 @@
  * such as CHAMELEON_CPUS=4-7 names the cores.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -30,6 +35,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static pid_t g_command;
@@ -156,7 +162,137 @@ static void pick_cores(void)
 
 static void pass_on(int sig)
 {
-    kill(g_command, sig);
+    if (g_command > 0)
+        kill(g_command, sig);
+}
+
+/* How long what is left gets to finish after SIGTERM. */
+#define STOP_SECONDS 5
+
+struct proc {
+    pid_t pid, parent;
+    int zombie;
+};
+
+/* Every process now, with its parent; *count of them, NULL if /proc can't
+ * be read. */
+static struct proc *processes(size_t *count)
+{
+    DIR *d = opendir("/proc");
+    if (!d)
+        return NULL;
+    struct proc *all = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        char *end;
+        long pid = strtol(e->d_name, &end, 10);
+        if (*end || pid <= 0)
+            continue;
+        char path[64], text[512];
+        snprintf(path, sizeof path, "/proc/%ld/stat", pid);
+        FILE *f = fopen(path, "re");
+        if (!f)
+            continue;
+        size_t len = fread(text, 1, sizeof text - 1, f);
+        fclose(f);
+        text[len] = 0;
+        /* "pid (name) state parent ...": the name may hold anything. */
+        char *close = strrchr(text, ')'), state;
+        int parent;
+        if (!close || sscanf(close + 1, " %c %d", &state, &parent) != 2)
+            continue;
+        if (n == cap) {
+            struct proc *more = realloc(all, (cap = cap ? cap * 2 : 256) * sizeof *all);
+            if (!more)
+                break;
+            all = more;
+        }
+        all[n++] = (struct proc){(pid_t)pid, parent, state == 'Z'};
+    }
+    closedir(d);
+    *count = n;
+    return all ? all : calloc(1, sizeof *all);
+}
+
+/* chameleon-kernel next to this program. */
+static char g_kernel[PATH_MAX];
+
+static int is_kernel(pid_t pid)
+{
+    char path[64], exe[PATH_MAX];
+    snprintf(path, sizeof path, "/proc/%d/exe", (int)pid);
+    ssize_t n = readlink(path, exe, sizeof exe - 1);
+    if (n <= 0)
+        return 0;
+    exe[n] = 0;
+    return g_kernel[0] && !strcmp(exe, g_kernel);
+}
+
+/* Sends sig to every live process below init but chameleon-kernel; how many. */
+static int signal_left(int sig)
+{
+    size_t n;
+    struct proc *all = processes(&n);
+    if (!all)
+        return 0;
+    pid_t self = getpid();
+    /* Below init: its parent is init or below it. Marked pass by pass. */
+    char *below = calloc(n ? n : 1, 1);
+    for (int changed = 1; below && changed;) {
+        changed = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (below[i])
+                continue;
+            int mine = all[i].parent == self;
+            for (size_t j = 0; !mine && j < n; j++)
+                mine = below[j] && all[j].pid == all[i].parent;
+            if (mine)
+                below[i] = changed = 1;
+        }
+    }
+    int count = 0;
+    for (size_t i = 0; below && i < n; i++)
+        if (below[i] && !all[i].zombie && !is_kernel(all[i].pid) && kill(all[i].pid, sig) == 0)
+            count++;
+    free(below);
+    free(all);
+    return count;
+}
+
+static void reap(void)
+{
+    while (waitpid(-1, NULL, WNOHANG) > 0)
+        ;
+}
+
+/* What is left once the command exited: asked to stop, then stopped. */
+static void stop_left(void)
+{
+    ssize_t n = readlink("/proc/self/exe", g_kernel, sizeof g_kernel - 1);
+    char *slash = n > 0 ? memrchr(g_kernel, '/', (size_t)n) : NULL;
+    if (slash && (size_t)(slash - g_kernel) + sizeof "/chameleon-kernel" <= sizeof g_kernel)
+        strcpy(slash + 1, "chameleon-kernel");
+    else
+        g_kernel[0] = 0;
+
+    reap();
+    if (!signal_left(SIGTERM))
+        return;
+    struct timespec tick = {0, 100 * 1000 * 1000};
+    for (int i = 0; i < STOP_SECONDS * 10; i++) {
+        nanosleep(&tick, NULL);
+        reap();
+        if (!signal_left(0))
+            return;
+    }
+    int killed = signal_left(SIGKILL);
+    fprintf(stderr, "chameleon: init: %d program%s of the session didn't stop within %d s of SIGTERM; killed\n",
+            killed, killed == 1 ? "" : "s", STOP_SECONDS);
+    for (int i = 0; i < 10 && signal_left(0); i++) {
+        nanosleep(&tick, NULL);
+        reap();
+    }
 }
 
 int main(int argc, char **argv)
@@ -206,7 +342,10 @@ int main(int argc, char **argv)
         pid_t pid = waitpid(-1, &status, 0);
         if (pid < 0 && errno != EINTR)
             return 1;
-        if (pid == g_command)
+        if (pid == g_command) {
+            g_command = 0;
+            stop_left();
             return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        }
     }
 }

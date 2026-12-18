@@ -327,9 +327,10 @@ CLASSPATH="$APK" env -u LD_PRELOAD -u LD_LIBRARY_PATH \
     >"$XDG_RUNTIME_DIR/chameleon-broker.log" 2>&1 &
 
 # The card, the input devices and the link to the app, as the kernel would
-# be (shim/core/main.c): it answers before the command starts, and exits
-# with this process too.
-if ! env -u LD_PRELOAD -u LD_LIBRARY_PATH "$SHIM_DIR/chameleon-kernel" "$$"; then
+# be (shim/core/main.c): it answers before the command starts. It exits with
+# the session's init, which first stops what is left of the session, so a
+# compositor still shutting down keeps its card to the end.
+if ! env -u LD_PRELOAD -u LD_LIBRARY_PATH "$SHIM_DIR/chameleon-kernel" "${CHAMELEON_INIT:-$$}"; then
     echo "chameleon: chameleon-kernel didn't start" >&2
     exit 1
 fi
