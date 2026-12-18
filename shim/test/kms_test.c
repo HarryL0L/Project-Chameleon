@@ -67,13 +67,21 @@ static uint64_t now_ns(void)
 
 static const char *g_sock_path;
 static int g_presents, g_buffers_added, g_copy_mode, g_accepts;
+/* The first pixel of every frame the app got, in the order it got them. */
+#define STUB_SEEN 16384
+static uint32_t g_seen[STUB_SEEN];
+static int g_seen_n;
 static volatile int g_stop_presenter;
 /* Set by the test: Android holds the frames it got (no FRAME_DONE until
  * cleared), the app is frozen (presents get no answer), the app's connection
  * drops, the app sends a CONFIG with these flags (-1: none). */
 static volatile int g_hold_latch, g_frozen, g_drop, g_send_flags = -1;
 static volatile int g_no_surface; /* ...that CONFIG is 0x0: the app's surface is gone */
-static volatile int g_slow_copy_ms; /* the "blit" fence of a RELEASE signals this late */
+static volatile int g_slow_copy_ms; /* the "blit" fence of a RELEASE signals this late (one frame) */
+/* The test asks the app to send a PING (g_sync_asked); the service answers
+ * with a PONG after the messages it sent before, so once the app has read
+ * the PONG it has read and handled everything sent until then. */
+static int g_sync_asked, g_sync_answered;
 static volatile int g_no_latch; /* FRAME_DONE says -1: Android latched nothing (nothing changed) */
 /* A display with its own vsync (VSYNC_PERIOD from g_vsync0): Android latches
  * a frame VSYNC_LATCH before a vsync, late by up to 3 ms (its load), shows it
@@ -226,6 +234,7 @@ static void *presenter_main(void *arg)
     int64_t displayed = -1;
     uint64_t held = 0; /* the newest frame Android holds, 0 for none */
     int placed = 0;    /* a CHAM_PLANE came for the next PRESENT */
+    int sync_sent = 0; /* the newest PING sent on this connection */
     while (!g_stop_presenter) {
         if (g_send_flags >= 0) {
             struct cham_msg flags = cfg;
@@ -234,6 +243,12 @@ static void *presenter_main(void *arg)
                 flags.a = 0;
             cham_send(c, &flags, -1);
             g_send_flags = -1;
+        }
+        int ask = __atomic_load_n(&g_sync_asked, __ATOMIC_SEQ_CST);
+        if (ask != sync_sent) {
+            struct cham_msg ping = {CHAM_PING, 0, (uint64_t)ask, 0};
+            cham_send(c, &ping, -1);
+            sync_sent = ask;
         }
         if (held && !g_hold_latch) {
             struct cham_msg done = {CHAM_FRAME_DONE, 0, held, now_ns()};
@@ -247,6 +262,7 @@ static void *presenter_main(void *arg)
             g_accepts++;
             cham_send(c, &cfg, -1);
             g_drop = 0;
+            sync_sent = -1;
             continue;
         }
         struct pollfd p[2] = {{c, POLLIN, 0}, {l, POLLIN, 0}};
@@ -260,6 +276,7 @@ static void *presenter_main(void *arg)
             close(c);
             c = accept(l, NULL, NULL);
             g_accepts++;
+            sync_sent = -1;
             continue;
         }
         if (!(p[0].revents & POLLIN))
@@ -270,7 +287,9 @@ static void *presenter_main(void *arg)
             break;
         if (fd >= 0)
             close(fd);
-        if (m.type == CHAM_HELLO) {
+        if (m.type == CHAM_PONG) {
+            __atomic_store_n(&g_sync_answered, (int)m.a, __ATOMIC_SEQ_CST);
+        } else if (m.type == CHAM_HELLO) {
             g_copy_mode = (m.b & CHAM_HELLO_COPY) != 0;
         } else if (m.type == CHAM_BUFFER_ADD) {
             stub_add(c, m.id);
@@ -299,11 +318,16 @@ static void *presenter_main(void *arg)
         } else if (m.type == CHAM_PRESENT && !g_frozen) {
             g_present_placed = placed;
             placed = 0;
-            if (m.id != CHAM_PRESENT_UNCHANGED)
+            if (m.id != CHAM_PRESENT_UNCHANGED) {
                 g_present_slot = m.id;
+                int n = __atomic_load_n(&g_seen_n, __ATOMIC_SEQ_CST);
+                if (n < STUB_SEEN && m.id < STUB_SLOTS && g_held_fd[m.id] >= 0 &&
+                    pread(g_held_fd[m.id], &g_seen[n], sizeof g_seen[n], 0) == sizeof g_seen[n])
+                    __atomic_store_n(&g_seen_n, n + 1, __ATOMIC_SEQ_CST);
+            }
             g_presents++;
             g_unchanged_presents += m.id == CHAM_PRESENT_UNCHANGED;
-            int slow_copy_ms = g_slow_copy_ms;
+            int slow_copy_ms = __atomic_exchange_n(&g_slow_copy_ms, 0, __ATOMIC_SEQ_CST);
             struct cham_msg queued = {CHAM_FRAME_QUEUED, 0, m.a, now_ns()};
             cham_send(c, &queued, -1); /* "copied": the flip may complete on the next tick */
             if (g_vsync0) {
@@ -464,6 +488,60 @@ static void flip_to(int fd, uint32_t plane_id, uint32_t p_fb, uint32_t fb)
 static double ms_since(uint64_t t)
 {
     return (now_ns() - t) / 1e6;
+}
+
+/* Waits until the app has read every message the service sent so far (2 s
+ * at most); 0 if it never says so. */
+static int stub_sync(void)
+{
+    int n = __atomic_add_fetch(&g_sync_asked, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 2000; i++) {
+        if (__atomic_load_n(&g_sync_answered, __ATOMIC_SEQ_CST) == n)
+            return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+
+/* The app sends a CONFIG with these flags, and the service has taken it
+ * (and everything it sent back has been read) once this returns 1. */
+static int stub_config(int flags)
+{
+    g_send_flags = flags;
+    for (int i = 0; i < 2000 && g_send_flags >= 0; i++)
+        usleep(1000);
+    return g_send_flags < 0 && stub_sync();
+}
+
+/* Where the app got a frame whose first pixel is v, from position `from` of
+ * its list on (waiting up to 1 s for it: the app reads a frame when its
+ * thread runs, which may be after the frame's flip completed); -1 if never. */
+static int seen_at(uint32_t v, int from)
+{
+    for (int t = 0; t <= 1000; t++) {
+        int n = __atomic_load_n(&g_seen_n, __ATOMIC_SEQ_CST);
+        for (int i = from; i < n; i++)
+            if (g_seen[i] == v)
+                return i;
+        if (t < 1000)
+            usleep(1000);
+    }
+    return -1;
+}
+
+/* How often the app got a frame whose first pixel is v. */
+static int seen_count(uint32_t v)
+{
+    int n = __atomic_load_n(&g_seen_n, __ATOMIC_SEQ_CST), c = 0;
+    for (int i = 0; i < n; i++)
+        c += g_seen[i] == v;
+    return c;
+}
+
+/* Gives a framebuffer's buffer a first pixel of its own. */
+static int mark(struct gbm_bo *bo, uint32_t v)
+{
+    return bo && gbm_bo_write(bo, &v, sizeof v) == 0;
 }
 
 static int wait_flip(int fd, int timeout_ms)
@@ -919,8 +997,7 @@ int main(int argc, char **argv)
     CHECK(late && ms > 200 && ms < 400, "...until the watchdog completes it (%.0f ms)", ms);
     g_hold_latch = 0;
     usleep(150000);
-    g_send_flags = CHAM_CONFIG_BACK_PRESSURE | CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE;
-    usleep(150000);
+    stub_config(CHAM_CONFIG_BACK_PRESSURE | CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE);
     flip_to(fd, plane_id, p_fb, fbs[2]);
     wait_flip(fd, 100);
     usleep(50000);
@@ -936,8 +1013,7 @@ int main(int argc, char **argv)
     CHECK(!early && late, "...a third waits (%.0f ms)", ms_since(t));
     g_hold_latch = 0;
     usleep(150000);
-    g_send_flags = CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE;
-    usleep(150000);
+    stub_config(CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE);
 
     /* A flip needs the frame before it copied, not its own: the first one
      * after the app froze still completes, the next waits for the watchdog. */
@@ -962,11 +1038,10 @@ int main(int argc, char **argv)
     g_probe_max_ms = 0;
     g_stop_probe = 0;
     pthread_create(&probe, NULL, probe_main, (void *)(intptr_t)fd);
-    g_slow_copy_ms = 80;
+    g_slow_copy_ms = 80; /* taken by the app with the next frame */
     t = now_ns();
     flip_to(fd, plane_id, p_fb, fbs[2]); /* its copy is still running when the app releases it */
     ok = wait_flip(fd, 300);
-    g_slow_copy_ms = 0;
     if (ok && ms_since(t) < 70) { /* completed before the release came: the next flip waits */
         flip_to(fd, plane_id, p_fb, fbs[0]);
         ok = wait_flip(fd, 300);
@@ -1131,13 +1206,14 @@ int main(int argc, char **argv)
             drmModeAtomicAddProperty((req), cursor_id, cp[i_], v[i_]);                                  \
     } while (0)
         const uint32_t flip = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, test = DRM_MODE_ATOMIC_TEST_ONLY;
+        stub_sync();
         int msgs = g_cursor_msgs, unchanged = g_unchanged_presents;
         req = drmModeAtomicAlloc();
         drmModeAtomicAddProperty(req, plane_id, p_fb, fbs[1]);
         CURSOR(req, cfb, 100, 120, 64, 64, 64, 64);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_cursor_msgs == msgs + 1 && (g_cursor_id & CHAM_CURSOR_NEW) && CHAM_INPUT_DX(g_cursor_a) == 100 &&
                   CHAM_INPUT_DY(g_cursor_a) == 120 && CHAM_CURSOR_RECT_W(g_cursor_b) == 64 &&
                   CHAM_CURSOR_RECT_H(g_cursor_b) == 64 && g_unchanged_presents == unchanged,
@@ -1147,7 +1223,7 @@ int main(int argc, char **argv)
         CURSOR(req, cfb, -20, 300, 64, 64, 64, 64);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_cursor_msgs == msgs + 1 && !(g_cursor_id & CHAM_CURSOR_NEW) && CHAM_INPUT_DX(g_cursor_a) == -20 &&
                   CHAM_INPUT_DY(g_cursor_a) == 300 && g_unchanged_presents == unchanged + 1,
               "the cursor alone moved (partly off the screen): no new image, the frame stays, the flip completes");
@@ -1159,7 +1235,7 @@ int main(int argc, char **argv)
         int busy = drmModeAtomicCommit(fd, req, flip, NULL) != 0 && errno == EBUSY;
         ok = ok && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && busy && g_cursor_msgs == msgs && g_unchanged_presents == unchanged + 2,
               "a commit that changes nothing: no message, flip completes; another while it's pending: EBUSY");
         req = drmModeAtomicAlloc();
@@ -1209,22 +1285,19 @@ int main(int argc, char **argv)
         /* The app without a surface (in the background, maybe frozen) gets
          * no cursor messages; it gets the cursor when its surface is back. */
         g_no_surface = 1;
-        g_send_flags = CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE;
-        usleep(150000);
+        ok = stub_config(CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE);
         msgs = g_cursor_msgs;
-        ok = 1;
         for (int i = 0; i < 5 && ok; i++) {
             req = drmModeAtomicAlloc();
             drmModeAtomicAddProperty(req, cursor_id, cp[2], (uint64_t)(30 + i));
             ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 500);
             drmModeAtomicFree(req);
         }
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_cursor_msgs == msgs, "no surface: the cursor's moves aren't sent (%d messages)", g_cursor_msgs - msgs);
         g_no_surface = 0;
-        g_send_flags = CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE;
-        usleep(150000);
-        CHECK(g_cursor_msgs > msgs && (g_cursor_id & CHAM_CURSOR_NEW) && g_cursor_id != CHAM_CURSOR_HIDE &&
+        ok = stub_config(CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE);
+        CHECK(ok && g_cursor_msgs > msgs && (g_cursor_id & CHAM_CURSOR_NEW) && g_cursor_id != CHAM_CURSOR_HIDE &&
                   CHAM_INPUT_DX(g_cursor_a) == 34,
               "the surface is back: the cursor where it is now, its image again");
         ok = 1;
@@ -1238,7 +1311,7 @@ int main(int argc, char **argv)
         CURSOR(req, 0, 0, 0, 0, 0, 0, 0);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_cursor_id == CHAM_CURSOR_HIDE, "cursor off: the app hides it");
         /* A framebuffer closed while it is on the plane, its buffer destroyed,
          * lives until the plane lets go; the app must still hear that the
@@ -1256,7 +1329,7 @@ int main(int argc, char **argv)
             CURSOR(req, cfb2, 7, 7, 64, 64, 64, 64);
             ok = ok && drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
             drmModeAtomicFree(req);
-            usleep(20000);
+            stub_sync();
             ok = ok && g_cursor_id != CHAM_CURSOR_HIDE && drmModeCloseFB(fd, cfb2) == 0;
             if (cbo2)
                 gbm_bo_destroy(cbo2);
@@ -1264,19 +1337,19 @@ int main(int argc, char **argv)
             CURSOR(req, 0, 0, 0, 0, 0, 0, 0);
             ok = ok && drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
             drmModeAtomicFree(req);
-            usleep(20000);
+            stub_sync();
             CHECK(ok && g_cursor_id == CHAM_CURSOR_HIDE, "a closed framebuffer's cursor off: the app hides it too");
         }
         req = drmModeAtomicAlloc();
         CURSOR(req, cfb, 5, 5, 64, 64, 64, 64);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         ok = ok && (g_cursor_id & CHAM_CURSOR_NEW) && g_cursor_id != CHAM_CURSOR_HIDE;
         msgs = g_cursor_msgs;
         unchanged = g_unchanged_presents;
         drmModeRmFB(fd, cfb);
-        usleep(20000);
+        stub_sync();
         uint64_t cfb_now = 9;
         prop_id(fd, cursor_id, DRM_MODE_OBJECT_PLANE, "FB_ID", &cfb_now);
         CHECK(ok && g_cursor_id == CHAM_CURSOR_HIDE && g_cursor_msgs == msgs + 1 && g_unchanged_presents == unchanged + 1 &&
@@ -1305,12 +1378,13 @@ int main(int argc, char **argv)
 #define RECT_IS(v, x, y, w, h) \
     (CHAM_CURSOR_RECT_X(v) == (x) && CHAM_CURSOR_RECT_Y(v) == (y) && CHAM_CURSOR_RECT_W(v) == (w) && CHAM_CURSOR_RECT_H(v) == (h))
         const uint32_t flip = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, test = DRM_MODE_ATOMIC_TEST_ONLY;
+        stub_sync();
         int msgs = g_plane_msgs, presents = g_presents;
         req = drmModeAtomicAlloc();
         PLANE(req, fbs[1], 0, 0, 400, 300, 100, 200, 400, 300);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_plane_msgs == msgs + 1 && g_present_placed && g_presents == presents + 1 &&
                   g_plane_id == (1080u | 1800u << 16) && RECT_IS(g_plane_a, 0, 0, 400, 300) &&
                   RECT_IS(g_plane_b, 100, 200, 400, 300),
@@ -1320,7 +1394,7 @@ int main(int argc, char **argv)
         PLANE(req, fbs[2], 0, 0, 200, 100, -100, -50, 400, 200);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_plane_msgs == msgs + 1 && g_present_placed && RECT_IS(g_plane_a, 50, 25, 150, 75) &&
                   RECT_IS(g_plane_b, 0, 0, 300, 150),
               "scaled 2x, hanging off the top left: clipped, the source with it (50,25 150x75 -> 0,0 300x150)");
@@ -1329,7 +1403,7 @@ int main(int argc, char **argv)
         PLANE(req, fbs[0], 0, 0, 1080, 1800, 0, 0, 1200, 1900);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_plane_msgs == msgs + 1 && RECT_IS(g_plane_a, 0, 0, 972, 1705) && RECT_IS(g_plane_b, 0, 0, 1080, 1800),
               "bigger than the screen: the part on it (972x1705 of the buffer, scaled)");
         msgs = g_plane_msgs;
@@ -1337,7 +1411,7 @@ int main(int argc, char **argv)
         PLANE(req, fbs[1], 0, 0, 100, 100, 2000, 10, 100, 100);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_plane_msgs == msgs + 1 && CHAM_CURSOR_RECT_W(g_plane_b) == 0,
               "off the screen: nothing of it on the frame (black)");
         req = drmModeAtomicAlloc();
@@ -1356,29 +1430,27 @@ int main(int argc, char **argv)
         PLANE(req, fbs[2], 0, 0, 1080, 1800, 0, 0, 1080, 1800);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_plane_msgs == msgs && !g_present_placed && g_presents == presents + 1,
               "the whole screen again: a plain frame");
         /* An app that doesn't show such frames keeps what it shows. */
-        g_send_flags = CHAM_CONFIG_CURSOR;
-        usleep(150000);
+        ok = stub_config(CHAM_CONFIG_CURSOR);
         msgs = g_plane_msgs;
         presents = g_presents;
         req = drmModeAtomicAlloc();
         PLANE(req, fbs[1], 0, 0, 400, 300, 100, 200, 400, 300);
-        ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
+        ok = ok && drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_plane_msgs == msgs && g_presents == presents,
               "an older app: not shown (its flip still completes), no message it doesn't know");
         req = drmModeAtomicAlloc();
         PLANE(req, fbs[2], 0, 0, 1080, 1800, 0, 0, 1080, 1800);
         ok = drmModeAtomicCommit(fd, req, flip, NULL) == 0 && wait_flip(fd, 200);
         drmModeAtomicFree(req);
-        usleep(20000);
+        stub_sync();
         CHECK(ok && g_presents == presents + 1, "...and a whole frame again is");
-        g_send_flags = CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE;
-        usleep(150000);
+        stub_config(CHAM_CONFIG_CURSOR | CHAM_CONFIG_PLANE);
 #undef PLANE
 #undef RECT_IS
     }
@@ -1400,9 +1472,10 @@ int main(int argc, char **argv)
             ok = ok && lb[i] && drmModeAddFB(fd, lmode.hdisplay, lmode.vdisplay, 24, 32, gbm_bo_get_stride(lb[i]),
                                               gbm_bo_get_handle(lb[i]).u32, &lfb[i]) == 0;
         }
+        stub_sync();
         int presents = g_presents;
         ok = ok && drmModeSetCrtc(fd, lcrtc, lfb[0], 0, 0, &lconn, 1, &lmode) == 0;
-        usleep(100000);
+        stub_sync();
         CHECK(ok && g_presents == presents + 1, "legacy: SETCRTC shows its framebuffer (%d presents)",
               g_presents - presents);
         /* The first flips after a modeset may complete at once: the busy
@@ -1413,30 +1486,42 @@ int main(int argc, char **argv)
         /* A flip stays pending while Android hasn't shown the frame before
          * it (the app holds its frames): the busy checks don't depend on how
          * soon this thread runs again. The first flip below completes (the
-         * frame before it was shown); the second waits until the app lets go. */
+         * frame before it was shown); the second waits until the app lets go.
+         * Each frame is known by a first pixel of its own, so what the app
+         * got is checked by order, not by counts taken at two moments. */
+        int from = __atomic_load_n(&g_seen_n, __ATOMIC_SEQ_CST);
+        ok = ok && mark(lb[1], 0x10000001) && mark(lb[0], 0x10000002);
         g_hold_latch = 1;
         ok = ok && drmModePageFlip(fd, lcrtc, lfb[1], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0 && wait_flip(fd, 1000);
-        presents = g_presents;
         ok = ok && drmModePageFlip(fd, lcrtc, lfb[0], DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0;
         int busy = drmModePageFlip(fd, lcrtc, lfb[1], DRM_MODE_PAGE_FLIP_EVENT, NULL) != 0 && errno == EBUSY;
         g_hold_latch = 0;
         ok = ok && wait_flip(fd, 1000);
-        CHECK(ok && busy && g_presents == presents + 1, "...PAGE_FLIP shows the next, one at a time, and its event comes");
+        int f1 = seen_at(0x10000001, from), f2 = f1 >= 0 ? seen_at(0x10000002, f1 + 1) : -1;
+        CHECK(ok && busy && f1 >= 0 && f2 > f1 && seen_count(0x10000001) == 1 && seen_count(0x10000002) == 1,
+              "...PAGE_FLIP shows the next, one at a time, and its event comes (frames got: %d then %d)", f1 - from,
+              f2 - from);
         usleep(50000);
+        /* lb[1] gets a new first pixel only once the app has got its last
+         * frame of lb[1]'s old one (that frame was read in order before). */
+        from = __atomic_load_n(&g_seen_n, __ATOMIC_SEQ_CST);
+        ok = ok && mark(lb[1], 0x20000001) && mark(lb[0], 0x20000002);
         g_hold_latch = 1;
-        ok = drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) == 0;
+        ok = ok && drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) == 0;
         usleep(100000);
-        presents = g_presents;
         ok = ok && drmModePageFlip(fd, lcrtc, lfb[0], 0, NULL) == 0;
         busy = drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) != 0 && errno == EBUSY;
         g_hold_latch = 0;
         usleep(100000);
         struct pollfd lp = {fd, POLLIN, 0};
+        int e1 = seen_at(0x20000001, from), e2 = e1 >= 0 ? seen_at(0x20000002, e1 + 1) : -1;
+        ok = ok && e2 > e1 && mark(lb[1], 0x20000003);
         ok = ok && poll(&lp, 1, 0) == 0 && drmModePageFlip(fd, lcrtc, lfb[1], 0, NULL) == 0;
-        usleep(100000);
-        CHECK(ok && busy && g_presents == presents + 2,
-              "...a flip without an event completes too: busy until then, nothing to read (%d presents)",
-              g_presents - presents);
+        int e3 = e2 >= 0 ? seen_at(0x20000003, e2 + 1) : -1;
+        CHECK(ok && busy && e1 >= 0 && e2 > e1 && e3 > e2 && seen_count(0x20000001) == 1 &&
+                  seen_count(0x20000002) == 1 && seen_count(0x20000003) == 1,
+              "...a flip without an event completes too: busy until then, nothing to read (frames got: %d, %d, %d)",
+              e1 - from, e2 - from, e3 - from);
 
         /* The vblank counter runs at the mode's rate. */
         drmVBlank vb = {.request = {.type = DRM_VBLANK_RELATIVE, .sequence = 1}};
@@ -1452,30 +1537,32 @@ int main(int argc, char **argv)
               lmode.vrefresh, vb.reply.sequence - seq1);
 
         /* The cursor, the old way: an image, moves, off. */
+        stub_sync();
         int msgs = g_cursor_msgs;
         presents = g_presents;
         ok = lcur && drmModeSetCursor(fd, lcrtc, gbm_bo_get_handle(lcur).u32, 64, 64) == 0;
-        usleep(50000);
+        stub_sync();
         CHECK(ok && g_cursor_msgs == msgs + 1 && (g_cursor_id & CHAM_CURSOR_NEW) && g_cursor_id != CHAM_CURSOR_HIDE &&
                   g_presents == presents + 1,
               "...SetCursor: the app gets the image");
         msgs = g_cursor_msgs;
         ok = drmModeMoveCursor(fd, lcrtc, 30, 40) == 0;
-        usleep(50000);
+        stub_sync();
         CHECK(ok && g_cursor_msgs == msgs + 1 && !(g_cursor_id & CHAM_CURSOR_NEW) && CHAM_INPUT_DX(g_cursor_a) == 30 &&
                   CHAM_INPUT_DY(g_cursor_a) == 40,
               "...MoveCursor: the same image at 30,40");
         ok = drmModeSetCursor(fd, lcrtc, 0, 0, 0) == 0;
-        usleep(50000);
+        stub_sync();
         CHECK(ok && g_cursor_id == CHAM_CURSOR_HIDE, "...SetCursor without an image: hidden");
 
         /* DPMS: the screen off and on again with what it showed. */
         uint32_t p_dpms = prop_id(fd, lconn, DRM_MODE_OBJECT_CONNECTOR, "DPMS", NULL);
+        stub_sync();
         presents = g_presents;
         ok = p_dpms && drmModeConnectorSetProperty(fd, lconn, p_dpms, DRM_MODE_DPMS_OFF) == 0;
         int refused = drmModePageFlip(fd, lcrtc, lfb[0], 0, NULL) != 0 && errno == EINVAL;
         ok = ok && drmModeConnectorSetProperty(fd, lconn, p_dpms, DRM_MODE_DPMS_ON) == 0;
-        usleep(100000);
+        stub_sync();
         CHECK(ok && refused && g_presents == presents + 1,
               "...DPMS off and on: no flips while off, the frame shown again after (%d presents)",
               g_presents - presents);
@@ -1487,7 +1574,7 @@ int main(int argc, char **argv)
         /* on again, for what follows */
         ok = drmModeSetCrtc(fd, lcrtc, fbs[0], 0, 0, &lconn, 1, &lmode) == 0;
         CHECK(ok, "...and on again");
-        usleep(100000); /* the app reads that frame's message before the next test closes its connection */
+        stub_sync(); /* the app reads that frame's message before the next test closes its connection */
         for (int i = 0; i < 2; i++) {
             drmModeRmFB(fd, lfb[i]);
             if (lb[i])
@@ -1518,10 +1605,11 @@ int main(int argc, char **argv)
             px = calloc(w * h, 4);
         for (uint32_t i = 0; i < w * h; i++)
             px[i] = 0x00112233; /* XRGB with nothing in X */
+        stub_sync();
         int presents = g_presents;
         ok = drmModeAddFB(fd, w, h, 24, 32, pitch, handle, &dfb) == 0 &&
              drmModeSetCrtc(fd, dcrtc, dfb, 0, 0, &dconn, 1, &dmode) == 0;
-        usleep(100000);
+        stub_sync();
         uint32_t slot = g_present_slot;
         CHECK(ok && g_presents == presents + 1 && stub_pixel(slot, w, 0, 0) == 0xff112233 &&
                   stub_pixel(slot, w, w - 1, h - 1) == 0xff112233,
@@ -1532,23 +1620,23 @@ int main(int argc, char **argv)
             for (uint32_t x = 0; x < w; x++)
                 px[y * w + x] = 0x00445566;
         px[30 * w] = 0x00778899;
-        usleep(100000);
+        stub_sync();
         CHECK(g_presents == presents + 1 && stub_pixel(slot, w, 5, 10) == 0xff112233,
               "...drawing into it alone changes nothing on screen");
         drmModeClip clip = {0, 10, (unsigned short)w, 20};
         ok = drmModeDirtyFB(fd, dfb, &clip, 1) == 0;
-        usleep(100000);
+        stub_sync();
         CHECK(ok && g_presents == presents + 2 && g_present_slot == slot && stub_pixel(slot, w, 5, 10) == 0xff445566 &&
                   stub_pixel(slot, w, w - 1, 19) == 0xff445566 && stub_pixel(slot, w, 0, 30) == 0xff112233 &&
                   stub_pixel(slot, w, 0, 9) == 0xff112233,
               "...DIRTYFB shows the rows it names, at once");
         ok = drmModeDirtyFB(fd, dfb, NULL, 0) == 0;
-        usleep(100000);
+        stub_sync();
         CHECK(ok && g_presents == presents + 3 && stub_pixel(slot, w, 0, 30) == 0xff778899,
               "...DIRTYFB without rectangles shows all of it");
         px[0] = 0x00abcdef;
         ok = drmModePageFlip(fd, dcrtc, dfb, DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0 && wait_flip(fd, 1000);
-        usleep(50000);
+        stub_sync();
         CHECK(ok && stub_pixel(slot, w, 0, 0) == 0xffabcdef, "...a page flip shows it as it is then");
 
         /* A cursor image from a dumb buffer, as programs without GBM make it. */
@@ -1560,9 +1648,10 @@ int main(int argc, char **argv)
         ok = ok && cpx != MAP_FAILED;
         for (uint32_t i = 0; ok && i < 64 * 64; i++)
             cpx[i] = 0x80ff0000;
+        stub_sync();
         int msgs = g_cursor_msgs;
         ok = ok && drmModeSetCursor(fd, dcrtc, chandle, 64, 64) == 0;
-        usleep(50000);
+        stub_sync();
         uint32_t cslot = g_cursor_id & ~(uint32_t)CHAM_CURSOR_NEW;
         CHECK(ok && g_cursor_msgs == msgs + 1 && (g_cursor_id & CHAM_CURSOR_NEW) &&
                   stub_pixel(cslot, 64, 63, 63) == 0x80ff0000,
@@ -1618,7 +1707,7 @@ int main(int argc, char **argv)
             munmap(px, size);
         CHECK(ok && mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, (off_t)offset) == MAP_FAILED && errno == EINVAL,
               "...and once that is gone too, nothing is at its offset");
-        usleep(100000); /* the app reads that frame's message before the next test closes its connection */
+        stub_sync(); /* the app reads that frame's message before the next test closes its connection */
         drmModeFreeConnector(dc);
         drmModeFreeResources(res);
     }
