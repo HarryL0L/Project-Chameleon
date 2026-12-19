@@ -68,16 +68,6 @@ static void load(void)
         set_present_wait(cham_egl_present_wait);
 }
 
-/* A program may unload this library (glvnd, a module dlclose()d): the wait
- * libchameleon.so keeps must not point into it any more. */
-__attribute__((destructor)) static void unload(void)
-{
-    void (*set_present_wait)(void (*)(int));
-    *(void **)&set_present_wait = dlsym(RTLD_DEFAULT, "cham_set_present_wait");
-    if (set_present_wait)
-        set_present_wait(NULL);
-}
-
 static void *real(const char *name)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;

@@ -24,14 +24,17 @@ KERNEL_SRC="shim/core/main.c shim/core/card.c shim/core/kms.c shim/core/link.c s
 "$CC" $CFLAGS -shared -o "$OUT/libgbm.so" shim/gbm/gbm.c -L"$OUT" -lchameleon -Wl,-soname,libgbm.so
 # glvnd EGL vendor (EGL + GLES on Android's driver); not linked to
 # libchameleon.so, since it is loaded into every program glvnd routes to it.
+# Both drivers stay loaded once loaded (-z nodelete): they hand addresses of
+# their own code to libchameleon.so and Android's libraries (buffer release,
+# GPU wait, listeners), which a dlclose() would leave pointing nowhere.
 "$CC" $CFLAGS -shared -o "$OUT/libEGL_chameleon.so" shim/vendor/vendor.c shim/vendor/bridge.c shim/vendor/wayland.c shim/vendor/window.c shim/egl/egl.c \
     shim/gles/gles.c shim/gles/gles_forward.c shim/gles/glsl_fix.c -ldl \
-    -Wl,--version-script=shim/vendor/vendor.map -Wl,-soname,libEGL_chameleon.so
+    -Wl,--version-script=shim/vendor/vendor.map -Wl,-soname,libEGL_chameleon.so -Wl,-z,nodelete
 # The card's Vulkan driver for the Vulkan loader, on Android's (vk_forward.h
 # is generated: shim/vulkan/gen_vk.py), with the windows' code of the EGL
 # vendor and, like it, not linked to libchameleon.so.
 "$CC" $CFLAGS -shared -o "$OUT/libvulkan_chameleon.so" shim/vulkan/vulkan.c shim/vulkan/wsi.c shim/vendor/window.c \
-    shim/vendor/bridge.c -ldl -lm -Wl,--version-script=shim/vulkan/vulkan.map -Wl,-soname,libvulkan_chameleon.so
+    shim/vendor/bridge.c -ldl -lm -Wl,--version-script=shim/vulkan/vulkan.map -Wl,-soname,libvulkan_chameleon.so -Wl,-z,nodelete
 # Chameleon's input method, started by the compositor (packaging/kwinrc).
 "$CC" $CFLAGS -o "$OUT/chameleon-ime" shim/ime/ime.c -ldl
 # The session's init: adopts and reaps the programs that detach in it.
@@ -51,6 +54,12 @@ if [ "$(cat "$OUT/.exports")" != "__egl_Main" ]; then
     cat "$OUT/.exports" >&2
     exit 1
 fi
+for f in libEGL_chameleon.so libvulkan_chameleon.so; do
+    if ! "${NM%nm}readelf" -d "$OUT/$f" | grep -q 'FLAGS_1.*NODELETE'; then
+        echo "build-android.sh: $f must stay loaded once loaded (-z nodelete)" >&2
+        exit 1
+    fi
+done
 if "$NM" -D --undefined-only "$OUT/libEGL_chameleon.so" | grep -q 'cham_'; then
     echo "build-android.sh: libEGL_chameleon.so must not depend on libchameleon.so" >&2
     exit 1

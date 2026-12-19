@@ -298,8 +298,27 @@ cc -O1 -g -Wall -Wextra -fPIC -shared -Wl,-Bsymbolic -o "$OUT/fake_android_gl.so
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fPIC -fvisibility=hidden -Ishim/include \
     -Ishim/include/libdrm $(pkg-config --cflags libdrm) -shared -o "$OUT/libEGL_chameleon.so" \
     shim/vendor/vendor.c shim/vendor/bridge.c shim/vendor/wayland.c shim/vendor/window.c shim/egl/egl.c shim/gles/gles.c shim/gles/gles_forward.c \
-    shim/gles/glsl_fix.c -ldl -Wl,--version-script=shim/vendor/vendor.map
+    shim/gles/glsl_fix.c -ldl -Wl,--version-script=shim/vendor/vendor.map -Wl,-z,nodelete
 cc -O1 -g -Wall -Wextra -o "$OUT/vendor_test" shim/test/vendor_test.c -lEGL -lGLESv2 -ldl
+# The drivers hand addresses of their own code to other libraries, so a
+# dlclose() must leave them loaded.
+cat > "$OUT/stay.c" <<'EOT'
+#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        void *h = dlopen(argv[i], RTLD_NOW | RTLD_LOCAL);
+        if (!h || dlclose(h) || !dlopen(argv[i], RTLD_NOW | RTLD_NOLOAD)) {
+            printf("FAIL: %s is unloaded by dlclose()\n", argv[i]);
+            return 1;
+        }
+        printf("ok: %s stays loaded after dlclose()\n", argv[i]);
+    }
+    return 0;
+}
+EOT
+cc -O1 -g -Wall -Wextra -o "$OUT/stay" "$OUT/stay.c" -ldl
 printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "%s"}}\n' "$OUT/libEGL_chameleon.so" \
     > "$OUT/chameleon-vendor.json"
 __EGL_VENDOR_LIBRARY_FILENAMES="$OUT/chameleon-vendor.json" CHAMELEON_ANDROID_EGL="$OUT/fake_android_gl.so" \
@@ -350,8 +369,9 @@ wayland_test "$OUT/runtime-wl4" "" CHAMELEON_SYNC_WAIT=1 FENCE_TEST_FORCE_WAIT=1
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fPIC -fvisibility=hidden -Ishim/include \
     -Ishim/include/libdrm $(pkg-config --cflags libdrm) -shared -o "$OUT/libvulkan_chameleon.so" \
     shim/vulkan/vulkan.c shim/vulkan/wsi.c shim/vendor/window.c shim/vendor/bridge.c -ldl -lm -lpthread \
-    -Wl,--version-script=shim/vulkan/vulkan.map
+    -Wl,--version-script=shim/vulkan/vulkan.map -Wl,-z,nodelete
 cc -O1 -g -Wall -Wextra -fPIC -shared -o "$OUT/fake_android_vulkan.so" shim/test/fake_android_vulkan.c -ldl
+"$OUT/stay" "$OUT/libEGL_chameleon.so" "$OUT/libvulkan_chameleon.so" || exit 1
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -o "$OUT/vulkan_test" shim/test/vulkan_test.c -lvulkan -ldl
 printf '{"file_format_version": "1.0.1", "ICD": {"library_path": "%s", "api_version": "1.4.0"}}\n' \
     "$OUT/libvulkan_chameleon.so" > "$OUT/chameleon-vulkan.json"
