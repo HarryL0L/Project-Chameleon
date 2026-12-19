@@ -423,6 +423,15 @@ if [ -z "$SEAT" ] || [ "$(seat)" != noop ] || [ "$(seat LIBSEAT_BACKEND=seatd)" 
     exit 1
 fi
 echo "  ok    the session's libseat backend: noop, or the one the user named"
+# The session's type: tty, as after a console login, unless the user named one.
+STYPE=$(sed -n '/^: "\${XDG_SESSION_TYPE:=/,/^export XDG_SESSION_TYPE$/p' shim/chameleon)
+stype() { env -u XDG_SESSION_TYPE "$@" sh -c "$STYPE"'
+printf %s "$XDG_SESSION_TYPE"'; }
+if [ -z "$STYPE" ] || [ "$(stype)" != tty ] || [ "$(stype XDG_SESSION_TYPE=x11)" != x11 ]; then
+    echo "the session's type: FAILED"
+    exit 1
+fi
+echo "  ok    the session's type: tty, or the one the user named"
 # CHAMELEON_VULKAN_DRIVER: Android's Vulkan is opened through libadrenotools
 # (a stand-in here, found below $PREFIX as on a phone) with the named file as
 # its driver, given as a directory and a name, and with a directory that has

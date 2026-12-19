@@ -141,6 +141,10 @@ answers it, since Chromium's GPU process stops when it is not).
 `LIBSEAT_BACKEND` is set to `noop` unless already set: compositors that
 open their devices through libseat (sway, Weston) find no seatd or logind
 in a session, and libseat never picks `noop` by itself.
+`XDG_SESSION_TYPE` is set to `tty` unless already set, as a console login
+sets it: Plasma, Hyprland and GNOME change it to `wayland` themselves, and
+an X server started in a session keeps `tty`, as after `startx`
+(`XDG_SESSION_TYPE=x11 chameleon ...` names it `x11`).
 
 ## Status / limits
 

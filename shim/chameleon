@@ -261,7 +261,11 @@ esac
 # This session gets its displays from its own compositor, not from an outer
 # X/Wayland server; with neither set, compositors pick their DRM backend.
 unset WAYLAND_DISPLAY DISPLAY
-export XDG_SESSION_TYPE=wayland
+# Starting a session from a shell is a console login, which Linux calls a
+# "tty" session; desktops that run on Wayland say so themselves (Plasma,
+# Hyprland, GNOME), an X server's session stays "tty" as after startx.
+: "${XDG_SESSION_TYPE:=tty}"
+export XDG_SESSION_TYPE
 
 # EGL for the whole session: the Chameleon vendor first - it takes the
 # compositor's GBM display and Wayland windows under a compositor running
