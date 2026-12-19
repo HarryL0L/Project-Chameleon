@@ -176,6 +176,7 @@ static struct {
     AHardwareBuffer *(*buffer_ahb_acquire)(int);
     void (*buffer_ahb_release)(AHardwareBuffer *);
     void *(*gbm_window_get)(void *, uint32_t *);
+    AHardwareBuffer *(*gbm_bo_ahb_acquire)(void *, uint32_t *);
     /* for EGL_MESA_image_dma_buf_export */
     struct cham_bo *(*bo_create)(uint32_t, uint32_t, uint32_t, uint32_t);
     void (*bo_unref)(struct cham_bo *);
@@ -197,6 +198,7 @@ static void resolve(void)
     *(void **)&core.buffer_ahb_acquire = dlsym(RTLD_DEFAULT, "cham_buffer_ahb_acquire");
     *(void **)&core.buffer_ahb_release = dlsym(RTLD_DEFAULT, "cham_buffer_ahb_release");
     *(void **)&core.gbm_window_get = dlsym(RTLD_DEFAULT, "cham_gbm_window_get");
+    *(void **)&core.gbm_bo_ahb_acquire = dlsym(RTLD_DEFAULT, "cham_gbm_bo_ahb_acquire");
     *(void **)&core.bo_create = dlsym(RTLD_DEFAULT, "cham_bo_create");
     *(void **)&core.bo_unref = dlsym(RTLD_DEFAULT, "cham_bo_unref");
     *(void **)&core.bo_export_fd = dlsym(RTLD_DEFAULT, "cham_bo_export_fd");
@@ -268,6 +270,11 @@ void cham_buffer_ahb_release(AHardwareBuffer *b)
 void *cham_gbm_window(void *native, uint32_t *format)
 {
     return cham_core_present() && core.gbm_window_get ? core.gbm_window_get(native, format) : NULL;
+}
+
+AHardwareBuffer *cham_gbm_bo_ahb(void *native, uint32_t *format)
+{
+    return cham_core_present() && core.gbm_bo_ahb_acquire ? core.gbm_bo_ahb_acquire(native, format) : NULL;
 }
 
 const uint32_t *cham_formats(int *count)

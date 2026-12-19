@@ -790,6 +790,51 @@ void *cham_gbm_window_get(void *surface, uint32_t *format)
     return window;
 }
 
+struct gbm_bo_entry {
+    void *gbm_bo;
+    struct cham_bo *cb;
+    struct gbm_bo_entry *next;
+};
+static struct gbm_bo_entry *g_gbm_bos; /* under g_lock */
+
+void cham_gbm_bo_set(void *gbm_bo, struct cham_bo *cb)
+{
+    pthread_mutex_lock(&g_lock);
+    struct gbm_bo_entry **e = &g_gbm_bos;
+    while (*e && (*e)->gbm_bo != gbm_bo)
+        e = &(*e)->next;
+    if (*e && !cb) {
+        struct gbm_bo_entry *gone = *e;
+        *e = gone->next;
+        free(gone);
+    } else if (*e) {
+        (*e)->cb = cb;
+    } else if (cb) {
+        struct gbm_bo_entry *n = malloc(sizeof *n);
+        if (n) {
+            *n = (struct gbm_bo_entry){gbm_bo, cb, g_gbm_bos};
+            g_gbm_bos = n;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+AHardwareBuffer *cham_gbm_bo_ahb_acquire(void *gbm_bo, uint32_t *format)
+{
+    AHardwareBuffer *b = NULL;
+    pthread_mutex_lock(&g_lock);
+    for (struct gbm_bo_entry *e = g_gbm_bos; gbm_bo && e; e = e->next) {
+        if (e->gbm_bo == gbm_bo && e->cb->ahb) {
+            b = e->cb->ahb;
+            *format = e->cb->format;
+            ahb_acquire(b);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return b;
+}
+
 struct cham_bo *cham_bo_create(uint32_t width, uint32_t height, uint32_t format, uint32_t usage)
 {
     uint32_t afmt = cham_format_supported(format) ? ahb_format(format) : 0;

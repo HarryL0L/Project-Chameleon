@@ -52,5 +52,9 @@ void cham_crash_arm(void);
 /* bridge.c: the Android window behind one of Chameleon's gbm surfaces (and
  * its DRM format), NULL for any other native window. */
 void *cham_gbm_window(void *native, uint32_t *format);
+/* The AHardwareBuffer behind a gbm_bo of Chameleon's gbm, with a reference
+ * the caller drops (cham_buffer_ahb_release), and its DRM format; NULL if
+ * `native` is no such buffer. */
+AHardwareBuffer *cham_gbm_bo_ahb(void *native, uint32_t *format);
 
 #endif

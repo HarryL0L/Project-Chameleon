@@ -151,6 +151,15 @@ CHAM_EXPORT void cham_gbm_window_set(void *surface, void *window, uint32_t forma
 /* The window behind `surface` and its DRM format; NULL if not a gbm surface. */
 CHAM_EXPORT void *cham_gbm_window_get(void *surface, uint32_t *format);
 
+/* gbm buffers (libgbm.so) and the session buffers behind them, for the
+ * EGL vendor's EGL_NATIVE_PIXMAP_KHR images (a gbm_bo is the native
+ * pixmap on the GBM platform, as with Mesa). cb NULL forgets the bo. */
+CHAM_EXPORT void cham_gbm_bo_set(void *gbm_bo, struct cham_bo *cb);
+/* The AHardwareBuffer behind `gbm_bo`, with a reference the caller drops
+ * (cham_buffer_ahb_release), and its DRM format; NULL if `gbm_bo` is not
+ * a live gbm buffer of this process. */
+CHAM_EXPORT AHardwareBuffer *cham_gbm_bo_ahb_acquire(void *gbm_bo, uint32_t *format);
+
 /* Formats gbm allocates and EGL imports (DRM fourcc). */
 CHAM_EXPORT const uint32_t *cham_formats(int *count);
 

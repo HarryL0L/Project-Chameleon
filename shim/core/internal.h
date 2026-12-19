@@ -361,5 +361,7 @@ void ahb_report(FILE *out);  /* ahb.c's part: the buffers */
  * can be a card file. */
 #define CHAM_CARD_PIPE_SIZE ((int)sysconf(_SC_PAGESIZE))
 int real_fstat(int fd, struct stat *st);
+/* wlsync.c: waits for this thread's GPU work (the EGL vendor's wait). */
+void cham_present_wait_now(void);
 
 #endif

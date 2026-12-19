@@ -1808,10 +1808,12 @@ static int get_fb2(struct fake_fd *f, struct drm_mode_fb_cmd2 *c)
     return fb_handle(f, fb, &c->handles[0]);
 }
 
-/* drm_mode_dirtyfb_ioctl. A GPU buffer's framebuffer has no way to be told
- * of changes (no .dirty): the card shows it when it is flipped to. A dumb
- * buffer's is copied again, the rows the rectangles name or all of it, and
- * shown if it is on a plane. */
+/* drm_mode_dirtyfb_ioctl. The card can't read a framebuffer all the time,
+ * so it must be told of changes, as virtio-gpu and USB displays are
+ * (drm_atomic_helper_dirtyfb): a dumb buffer's is copied again, the rows
+ * the rectangles name or all of it, and any framebuffer on a plane is shown
+ * again now. A GPU buffer's caller has waited for its GPU work first
+ * (interpose.c), as the kernel's implicit fences would order it. */
 static int dirty_fb(const struct drm_mode_fb_dirty_cmd *c)
 {
     const struct fb *fb = fb_find(c->fb_id);
@@ -1833,11 +1835,9 @@ static int dirty_fb(const struct drm_mode_fb_dirty_cmd *c)
         if (r.y2 > y2)
             y2 = r.y2;
     }
-    if (!fb->mem)
-        return -ENOSYS;
     if (c->flags & DRM_MODE_FB_DIRTY_ANNOTATE_COPY) /* pairs of source and destination: all of it */
         y1 = 0, y2 = UINT32_MAX;
-    if (y1 < y2)
+    if (fb->mem && y1 < y2)
         dumb_show(fb, y1, y2);
     int on = g_state.active && state_mode(&g_state) && g_state.dpms == 0;
     if (fb->id == g_state.cursor.fb && g_has_cursor && g_cursor_bo && on)

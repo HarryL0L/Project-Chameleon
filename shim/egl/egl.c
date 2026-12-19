@@ -7,6 +7,8 @@
  *  - EGL_EXT_image_dma_buf_import(_modifiers): a dmabuf that belongs to a
  *    Chameleon gbm_bo is imported as its AHardwareBuffer
  *    (EGL_NATIVE_BUFFER_ANDROID)
+ *  - EGL_NATIVE_PIXMAP_KHR images of a Chameleon gbm_bo (the GBM platform's
+ *    native pixmap, as with Mesa) are made from its AHardwareBuffer
  *  - EGL_MESA_image_dma_buf_export: an EGLImage of a GL texture is a session
  *    buffer's, exported as its dmabuf
  *  - eglTerminate is a no-op, because the Android display is process-wide
@@ -64,6 +66,16 @@ static void load(void)
     *(void **)&set_present_wait = dlsym(RTLD_DEFAULT, "cham_set_present_wait");
     if (set_present_wait)
         set_present_wait(cham_egl_present_wait);
+}
+
+/* A program may unload this library (glvnd, a module dlclose()d): the wait
+ * libchameleon.so keeps must not point into it any more. */
+__attribute__((destructor)) static void unload(void)
+{
+    void (*set_present_wait)(void (*)(int));
+    *(void **)&set_present_wait = dlsym(RTLD_DEFAULT, "cham_set_present_wait");
+    if (set_present_wait)
+        set_present_wait(NULL);
 }
 
 static void *real(const char *name)
@@ -1042,6 +1054,23 @@ static EGLImageKHR EGLAPIENTRY shim_eglCreateImageKHR(EGLDisplay dpy, EGLContext
     CHAM_NOTE_CALL("eglCreateImageKHR");
     if (target == EGL_LINUX_DMA_BUF_EXT)
         return import_dmabuf(dpy, attribs);
+    if (target == EGL_NATIVE_PIXMAP_KHR) {
+        /* On the GBM platform the native pixmap is a gbm_bo, as Mesa takes it
+         * (Xorg's glamor makes its screen's images this way): one of
+         * Chameleon's gbm buffers is its AHardwareBuffer. Anything else goes
+         * on to the driver. */
+        uint32_t format = 0;
+        AHardwareBuffer *ahb = cham_gbm_bo_ahb(buffer, &format);
+        if (ahb) {
+            EGLImageKHR image = ahb_image(dpy, ahb);
+            cham_buffer_ahb_release(ahb); /* the image holds its own */
+            if (image != EGL_NO_IMAGE_KHR &&
+                (format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XBGR8888 ||
+                 format == DRM_FORMAT_XBGR2101010))
+                opaque_add(image);
+            return image;
+        }
+    }
     if (target == EGL_GL_TEXTURE_2D_KHR) {
         int handled;
         EGLImageKHR image = texture_image(dpy, ctx, (GLuint)(uintptr_t)buffer, attribs, &handled);

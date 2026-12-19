@@ -86,6 +86,7 @@ static struct gbm_bo *create(struct gbm_device *gbm, uint32_t width, uint32_t he
     bo->cb = cb;
     bo->handle = cham_bo_handle_open(cb, gbm->fd);
     bo->modifier = modifier;
+    cham_gbm_bo_set(bo, cb);
     return bo;
 }
 
@@ -178,6 +179,7 @@ struct gbm_bo *gbm_bo_import(struct gbm_device *gbm, uint32_t type, void *buffer
     bo->cb = cb;
     bo->handle = cham_bo_handle_open(cb, gbm->fd);
     bo->modifier = DRM_FORMAT_MOD_INVALID;
+    cham_gbm_bo_set(bo, cb);
     return bo;
 }
 
@@ -187,6 +189,7 @@ void gbm_bo_destroy(struct gbm_bo *bo)
         return;
     if (bo->destroy_user_data)
         bo->destroy_user_data(bo, bo->user_data);
+    cham_gbm_bo_set(bo, NULL);
     if (bo->handle)
         cham_bo_handle_close(bo->device->fd, bo->handle);
     cham_bo_unref(bo->cb);
@@ -456,6 +459,7 @@ static struct gbm_bo *surface_bo(struct gbm_surface *s, AHardwareBuffer *ahb, in
     bo->cb = cb;
     bo->handle = cham_bo_handle_open(cb, s->device->fd);
     bo->modifier = DRM_FORMAT_MOD_INVALID;
+    cham_gbm_bo_set(bo, cb);
     s->bos[free_index] = bo;
     *index = free_index;
     return bo;

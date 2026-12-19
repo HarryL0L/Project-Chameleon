@@ -6,7 +6,8 @@
  *  - on the host (default build) against Chameleon's card, buffers from
  *    Chameleon's gbm (run with libchameleon.so preloaded);
  *  - in a real kernel (built with -DREF_KERNEL, run in the reference VM)
- *    against vkms, buffers from dumb buffers.
+ *    against vkms (DIRTYFB against virtio-gpu, a card that must be told of
+ *    changes), buffers from dumb buffers.
  * Only device-independent outcomes are printed (errors, counts, what was
  * written), so run-conformance.sh can diff the two: argument copying and
  * struct sizes, partly filled arrays, EFAULT, blob reads, PRIME flags, the

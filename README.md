@@ -120,7 +120,7 @@ is running.
 | `chameleon-kernel` | the kernel | One process per session. Serves the card `/dev/dri/card0` with atomic modesetting, a primary and a cursor plane and vsync-timed page flips; its render node `renderD128`; the evdev input devices; and the link to the app. |
 | `libchameleon.so`, `libchameleon_udev.so` | device nodes, udev, sysfs | Preloaded into every program of the session. Opening the card, its ioctls, `/dev/input/event*`, udev listings and hotplug events all behave as on Linux and are answered by `chameleon-kernel`. |
 | `libgbm.so` | Mesa's libgbm | Every `gbm_bo` is an `AHardwareBuffer`. Its dma-buf is the one inside the gralloc handle, so the usual gbm → PRIME → framebuffer → EGL import path works unchanged. |
-| `libEGL_chameleon.so` | Mesa's EGL driver | A glvnd vendor on Android's `libEGL` and `libGLESv2`. Adds the GBM and Wayland platforms, dma-buf import and export, and the card as an `EGLDevice`. |
+| `libEGL_chameleon.so` | Mesa's EGL driver | A glvnd vendor on Android's `libEGL` and `libGLESv2`. Adds the GBM and Wayland platforms, dma-buf import and export, images of `gbm_bo`s as native pixmaps (Xorg's glamor), and the card as an `EGLDevice`. |
 | `libvulkan_chameleon.so` | Mesa's Vulkan driver | A driver for the Vulkan loader on Android's `libvulkan`. Names the card's nodes and gives programs Wayland and X11 windows. |
 | `chameleon-ime` | an on-screen keyboard | The Android keyboard as the compositor's input method (`input-method-v1`). |
 | `chameleon-init` | `systemd --user` | The session's first process. Adopts and reaps programs that detach, so none becomes an orphan of Android's init (some phones' process cleaners kill those). Stops what is left when the session ends, before the card goes. Puts the session on the phone's faster cores. |
@@ -173,7 +173,10 @@ session running.
   them: `SETCRTC`, `PAGE_FLIP`, the legacy cursor, `SETPLANE`, DPMS and the
   other properties by `SETPROPERTY`, `ADDFB`/`GETFB`, and waiting for or
   counting vblanks. A program that sets a mode and flips pages the old way
-  runs as its own display master.
+  runs as its own display master. A framebuffer drawn into while it is
+  shown (Xorg's front buffer) is shown again when `DIRTYFB` says it
+  changed, as on cards that must be told (virtio-gpu); its GPU work is
+  finished first.
 - Dumb buffers work: memory a program maps through the card and draws into
   on the CPU, without GBM or EGL. The card copies it into a buffer Android
   can show when its framebuffer goes on screen and when `DIRTYFB` says it

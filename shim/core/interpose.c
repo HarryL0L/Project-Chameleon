@@ -925,6 +925,8 @@ int ioctl(int fd, int request, ...)
                 return 0;
             }
         }
+        if (id && (unsigned int)request == DRM_IOCTL_MODE_DIRTYFB)
+            cham_present_wait_now(); /* the card copies what was drawn: it must be finished */
         if (id) {
             struct cham_msg req = {CARD_IOCTL, id, (unsigned int)request, (uint64_t)(uintptr_t)arg};
             int fences[2] = {-1, -1};

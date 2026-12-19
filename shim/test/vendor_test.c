@@ -17,7 +17,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+
+#include "../include/libdrm/drm.h"
+#include "../include/libdrm/drm_mode.h"
 
 #include "check.h"
 
@@ -270,7 +274,10 @@ static struct {
     void (*surface_destroy)(void *);
     uint32_t (*bo_width)(void *), (*bo_format)(void *);
     union { uint32_t u32; uint64_t u64; } (*bo_handle)(void *);
+    void *(*bo_create)(void *, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*bo_destroy)(void *);
 } gbm;
+static void *gbm_device;
 
 /* EGL on the GBM platform the way Weston's GL renderer uses it: a window
  * surface on a gbm_surface, swaps, and the swapped buffer locked for KMS. */
@@ -288,6 +295,8 @@ static void gbm_surface_checks(EGLDisplay dpy, EGLConfig config)
     G(bo_width, "gbm_bo_get_width");
     G(bo_format, "gbm_bo_get_format");
     G(bo_handle, "gbm_bo_get_handle");
+    G(bo_create, "gbm_bo_create");
+    G(bo_destroy, "gbm_bo_destroy");
 #undef G
     CHECK(gbm.create_device && gbm.bo_handle, "Chameleon's libgbm");
     if (!gbm.create_device || !gbm.bo_handle)
@@ -295,6 +304,7 @@ static void gbm_surface_checks(EGLDisplay dpy, EGLConfig config)
     const char *path = getenv("CHAMELEON_DRM_PATH");
     int card = open(path ? path : "/dev/dri/card0", O_RDWR | O_CLOEXEC); /* gbm's GEM handles live in the card file */
     void *dev = gbm.create_device(card);
+    gbm_device = dev;
     void *surface = gbm.surface_create(dev, 64, 32, 0x34324241 /* AB24 */, 5 /* SCANOUT | RENDERING */);
     void *other = gbm.surface_create(dev, 64, 32, 0x34324258 /* XB24 */, 5);
     CHECK(surface && other, "gbm_surface_create");
@@ -326,6 +336,58 @@ static void gbm_surface_checks(EGLDisplay dpy, EGLConfig config)
     eglDestroySurface(dpy, es);
     gbm.surface_destroy(surface);
     gbm.surface_destroy(other);
+}
+
+/* Xorg's glamor (modesetting): the image of a gbm_bo, the GBM platform's
+ * native pixmap, as Mesa makes it (EGL_NATIVE_PIXMAP_KHR). */
+static void pixmap_checks(EGLDisplay dpy, struct fake_state *st)
+{
+    printf("gbm buffers as native pixmaps\n");
+    PFNEGLCREATEIMAGEKHRPROC create_khr = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+    void (*target_texture)(GLenum, void *) =
+        (void (*)(GLenum, void *))eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    CHECK(gbm_device && gbm.bo_create && gbm.bo_destroy && create_khr && target_texture, "gbm_bo_create, eglCreateImageKHR");
+    if (!gbm_device || !gbm.bo_create || !gbm.bo_destroy || !create_khr || !target_texture)
+        return;
+    void *argb = gbm.bo_create(gbm_device, 64, 32, 0x34325241 /* AR24 */, 5 /* SCANOUT | RENDERING */);
+    void *xrgb = gbm.bo_create(gbm_device, 64, 32, 0x34325258 /* XR24 */, 5);
+    CHECK(argb && xrgb, "gbm_bo_create");
+    int images = st->native_images;
+    EGLImageKHR a = create_khr(dpy, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR, argb, NULL);
+    CHECK(a != EGL_NO_IMAGE_KHR && a != (EGLImageKHR)0x42 && st->native_images == images + 1,
+          "a gbm_bo's image is its AHardwareBuffer's");
+    EGLImageKHR x = create_khr(dpy, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR, xrgb, NULL);
+    GLuint ta = texture(GL_RGBA, GL_RGBA, 8, 8), tx = texture(GL_RGBA, GL_RGBA, 8, 8);
+    st->swizzle_a_one = 0;
+    glBindTexture(GL_TEXTURE_2D, ta);
+    target_texture(GL_TEXTURE_2D, a);
+    CHECK(st->swizzle_a_one == 0, "a texture of an ARGB8888 gbm_bo keeps its alpha");
+    glBindTexture(GL_TEXTURE_2D, tx);
+    target_texture(GL_TEXTURE_2D, x);
+    CHECK(x != EGL_NO_IMAGE_KHR && st->swizzle_a_one == tx, "a texture of an XRGB8888 gbm_bo reads alpha as 1");
+    int stranger;
+    CHECK(create_khr(dpy, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR, &stranger, NULL) == (EGLImageKHR)0x42 &&
+              st->create_image_target == EGL_NATIVE_PIXMAP_KHR,
+          "a pointer that is no gbm buffer of Chameleon's goes on to the driver");
+    eglDestroyImage(dpy, a);
+    eglDestroyImage(dpy, x);
+    gbm.bo_destroy(argb);
+    CHECK(create_khr(dpy, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR, argb, NULL) == (EGLImageKHR)0x42,
+          "...as does a destroyed gbm_bo");
+    gbm.bo_destroy(xrgb);
+    CHECK(st->native_images == st->images_destroyed, "every image destroyed (%d made, %d destroyed)",
+          st->native_images, st->images_destroyed);
+
+    /* Xorg's front buffer: before the card is told it changed (DIRTYFB),
+     * the GPU work drawn into it is finished, as implicit fences order it. */
+    const char *path = getenv("CHAMELEON_DRM_PATH");
+    int card = open(path ? path : "/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    int waits = st->fence_waits_flushed;
+    struct drm_mode_fb_dirty_cmd dirty = {.fb_id = 12345};
+    int r = ioctl(card, DRM_IOCTL_MODE_DIRTYFB, &dirty);
+    CHECK(r < 0 && st->fence_waits_flushed == waits + 1,
+          "DIRTYFB waits for this thread's GPU work first (%d waits)", st->fence_waits_flushed - waits);
+    close(card);
 }
 
 int main(void)
@@ -521,6 +583,7 @@ int main(void)
     if (session) {
         export_checks(dpy, ctx, st);
         gbm_surface_checks(dpy, config);
+        pixmap_checks(dpy, st);
     } else {
         GLuint tex = texture(GL_RGBA, GL_RGBA, 8, 8);
         CHECK(eglCreateImage(dpy, ctx, EGL_GL_TEXTURE_2D, (EGLClientBuffer)(uintptr_t)tex, NULL) == (EGLImage)0x42,

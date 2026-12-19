@@ -148,6 +148,15 @@ CHAM_EXPORT void cham_set_present_wait(void (*wait)(int dmabuf))
     atomic_store(&g_wait, wait);
 }
 
+/* A framebuffer the card is told changed (DIRTYFB): the GPU work this
+ * thread's context queued is finished first, or none if it has no context. */
+void cham_present_wait_now(void)
+{
+    void (*wait)(int) = atomic_load(&g_wait);
+    if (wait)
+        wait(-1);
+}
+
 /* ---- the request path ---- */
 
 CHAM_EXPORT struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,

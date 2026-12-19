@@ -15,7 +15,7 @@ OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 CFLAGS="-O1 -g -Wall -Wextra -Wno-missing-field-initializers -fPIC -DCHAM_HOST_TEST $(pkg-config --cflags libdrm)"
 cc $CFLAGS -shared -fvisibility=hidden -Ishim/include/libdrm -o "$OUT/libchameleon.so" shim/core/interpose.c \
-    shim/core/crash.c shim/core/ahb.c -ldl -lpthread -Wl,-soname,libchameleon.so
+    shim/core/crash.c shim/core/ahb.c shim/core/wlsync.c -ldl -lpthread -Wl,-soname,libchameleon.so
 cc $CFLAGS -Ishim/include/libdrm -o "$OUT/chameleon-kernel" shim/core/main.c shim/core/card.c shim/core/kms.c \
     shim/core/link.c shim/core/evdev.c shim/core/input.c shim/core/keymap.c shim/core/clipboard.c shim/core/text.c \
     shim/core/ahb.c shim/core/wlpath.c shim/core/dmabuf.c shim/core/syncobj.c shim/core/report.c -ldl -lpthread
@@ -67,12 +67,22 @@ CHAMELEON_DRM_PATH="$OUT/card0" XDG_RUNTIME_DIR="$OUT/runtime-kms" \
 REFVM_DRM= sh shim/test/refvm.sh "$CACHE" "$OUT/vm" ./kms_probe > "$OUT/kms-kernel.txt"
 grep -q '^@@@ exit 0$' "$OUT/kms-kernel.txt" || { echo "the reference VM run failed:"; cat "$OUT/kms-kernel.txt"; exit 1; }
 sed -i '/^@@@ exit/d' "$OUT/kms-kernel.txt"
+# DIRTYFB is compared with virtio-gpu: Chameleon's card, like virtio-gpu's,
+# must be told when a framebuffer changed (.dirty), which vkms has no need of
+# (it reads framebuffers itself) and answers ENOSYS.
+REFVM_DRM=virtio sh shim/test/refvm.sh "$CACHE" "$OUT/vm" ./kms_probe > "$OUT/kms-virtio.txt"
+grep -q '^@@@ exit 0$' "$OUT/kms-virtio.txt" || { echo "the reference VM run failed:"; cat "$OUT/kms-virtio.txt"; exit 1; }
+section() { awk '/^== /{on = ($0 == "== DIRTYFB")} on' "$1"; }
+section "$OUT/kms-virtio.txt" > "$OUT/dirty-virtio.txt"
+[ -s "$OUT/dirty-virtio.txt" ] || { echo "virtio-gpu gave no DIRTYFB section"; exit 1; }
+awk -v f="$OUT/dirty-virtio.txt" '/^== /{if (on) skip = 0; on = ($0 == "== DIRTYFB"); if (on) {while ((getline l < f) > 0) print l; skip = 1}} !skip' \
+    "$OUT/kms-kernel.txt" > "$OUT/kms-kernel2.txt" && mv "$OUT/kms-kernel2.txt" "$OUT/kms-kernel.txt"
 # Known difference: FIONREAD on the card is answered by its pipe (a byte
 # count) instead of ENOTTY, so that this ioctl, frequent on sockets, never
 # pays for a look at the card.
 sed -i 's/^\(FIONREAD  *\)Inappropriate ioctl for device$/\1ok/' "$OUT/kms-kernel.txt"
 if diff -u "$OUT/kms-kernel.txt" "$OUT/kms-chameleon.txt" > "$OUT/kms-diff.txt"; then
-    echo "PASSED: Chameleon's card matches vkms ($(wc -l < "$OUT/kms-kernel.txt") lines)"
+    echo "PASSED: Chameleon's card matches vkms, DIRTYFB virtio-gpu ($(wc -l < "$OUT/kms-kernel.txt") lines)"
 else
     echo "FAILED: card differences from the kernel (- vkms, + Chameleon):"
     cat "$OUT/kms-diff.txt"

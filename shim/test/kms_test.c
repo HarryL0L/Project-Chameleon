@@ -1478,6 +1478,15 @@ int main(int argc, char **argv)
         stub_sync();
         CHECK(ok && g_presents == presents + 1, "legacy: SETCRTC shows its framebuffer (%d presents)",
               g_presents - presents);
+        /* Drawn into while shown (Xorg's front buffer): the card is told
+         * with DIRTYFB and shows it again, as a card that must be told does. */
+        {
+            int from0 = __atomic_load_n(&g_seen_n, __ATOMIC_SEQ_CST);
+            int told = mark(lb[0], 0x10000003) && drmModeDirtyFB(fd, lfb[0], NULL, 0) == 0;
+            stub_sync();
+            CHECK(told && seen_at(0x10000003, from0) >= 0,
+                  "legacy: DIRTYFB of a GPU buffer's framebuffer shows what was drawn since");
+        }
         /* The first flips after a modeset may complete at once: the busy
          * check wants the card in step with its vblanks. */
         for (int i = 0; i < 3; i++)
