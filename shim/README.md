@@ -290,8 +290,11 @@ an X server started in a session keeps `tty`, as after `startx`
   `CHAMELEON_VULKAN_WSI=android`, the swapchain is Android's own on the same
   kind of window an EGL surface has (an `AImageReader`), each presented
   image going on to the compositor from there.
-  Its formats are 8-bit RGBA, plain or sRGB (no BGRA: Android's buffers
-  have none); FIFO waits for the compositor's frame callback, mailbox
+  Its formats are 8-bit RGBA, plain or sRGB; 10-bit RGBA on Wayland
+  windows where the phone makes such buffers; and 8-bit BGRA, plain or
+  sRGB, where the phone makes BGRA buffers and the driver draws into them
+  (a driver such as panvk; Android's own Mali driver doesn't), handed on as
+  XRGB8888 / ARGB8888. FIFO waits for the compositor's frame callback, mailbox
   doesn't; its size is the swapchain's. Android stores an opaque window's
   images as RGBA all the same, so the compositor's dmabuf import reads
   alpha as 1 from a buffer declared XBGR or XRGB, as a driver importing

@@ -521,7 +521,8 @@ static const void *in_chain(const void *chain, VkStructureType type)
 }
 
 /* Android's drivers say whether an image on an Android buffer is possible;
- * FAKE_NO_LINEAR plays one that draws into no linear image. */
+ * FAKE_NO_LINEAR plays one that draws into no linear image, FAKE_NO_BGRA
+ * one that names no Vulkan format for a BGRA buffer (the stock Mali). */
 static VKAPI_ATTR VkResult VKAPI_CALL image_format_props2(VkPhysicalDevice physical,
                                                          const VkPhysicalDeviceImageFormatInfo2 *info,
                                                          VkImageFormatProperties2 *props)
@@ -533,6 +534,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL image_format_props2(VkPhysicalDevice physi
     if (!image_format2)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (getenv("FAKE_NO_LINEAR") && info->tiling == VK_IMAGE_TILING_LINEAR)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (getenv("FAKE_NO_BGRA") && (info->format == VK_FORMAT_B8G8R8A8_UNORM || info->format == VK_FORMAT_B8G8R8A8_SRGB))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     VkPhysicalDeviceImageFormatInfo2 plain = *info;
     plain.pNext = NULL;
@@ -574,7 +577,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device, const VkImag
     const VkImageFormatListCreateInfo *list = in_chain(external->pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
     if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && list)
         for (uint32_t i = 0; i < list->viewFormatCount; i++)
-            if (list->pViewFormats[i] == VK_FORMAT_R8G8B8A8_SRGB)
+            if (list->pViewFormats[i] == VK_FORMAT_R8G8B8A8_SRGB || list->pViewFormats[i] == VK_FORMAT_B8G8R8A8_SRGB)
                 fake_vulkan_state.srgb_viewable++;
     VkResult r = DEVICE_FN(device, vkCreateImage)(device, &mine, allocator, image);
     if (r != VK_SUCCESS)

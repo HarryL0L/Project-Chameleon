@@ -290,6 +290,9 @@ typedef struct ANativeWindow ANativeWindow;
 #define AHB_FORMAT_R8G8B8A8 1
 #define AHB_FORMAT_R8G8B8X8 2
 #define AHB_FORMAT_R10G10B10A2 0x2b
+/* Not one of the formats the NDK names, but Android's allocator makes it
+ * (HAL_PIXEL_FORMAT_BGRA_8888), as for the session's ARGB8888 buffers. */
+#define AHB_FORMAT_B8G8R8A8 5
 #define AHB_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
 #define AHB_USAGE_GPU_COLOR_OUTPUT (1ULL << 9)
 #define AHB_USAGE_CPU_READ_RARELY 2ULL
@@ -1095,11 +1098,13 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
     struct stat st;
     if (dmabuf < 0 || fstat(dmabuf, &st) != 0)
         return NULL;
-    /* A 10-bit buffer (a 10-bit swapchain's) is told as one, with or
-     * without alpha as the window's 8-bit ones are. */
+    /* A 10-bit or BGRA buffer (a swapchain's of that format) is told as
+     * one, with or without alpha as the window's RGBA ones are. */
     uint32_t format = s->drm_format;
     if (desc.format == AHB_FORMAT_R10G10B10A2)
         format = format == DRM_FORMAT_XBGR8888 ? DRM_FORMAT_XBGR2101010 : DRM_FORMAT_ABGR2101010;
+    else if (desc.format == AHB_FORMAT_B8G8R8A8)
+        format = format == DRM_FORMAT_XBGR8888 ? DRM_FORMAT_XRGB8888 : DRM_FORMAT_ARGB8888;
     struct buffer *free_slot = NULL;
     for (int i = 0; i < MAX_BUFFERS; i++) {
         struct buffer *b = &s->buffers[i];
@@ -1409,27 +1414,29 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
 /* Rare CPU use makes gralloc keep plain rows of pixels: a driver loaded
  * below ours (a Mesa build) can't read the GPU-only layout gralloc would
  * pick otherwise. */
-static ahb_desc own_desc(int width, int height, int deep)
+static ahb_desc own_desc(int width, int height, enum cham_buffer_kind kind)
 {
     return (ahb_desc){.width = (uint32_t)width, .height = (uint32_t)height, .layers = 1,
-                      .format = deep ? AHB_FORMAT_R10G10B10A2 : AHB_FORMAT_R8G8B8A8,
+                      .format = kind == CHAM_BUFFER_DEEP   ? AHB_FORMAT_R10G10B10A2
+                                : kind == CHAM_BUFFER_BGRA ? AHB_FORMAT_B8G8R8A8
+                                                           : AHB_FORMAT_R8G8B8A8,
                       .usage = AHB_USAGE_GPU_SAMPLED_IMAGE | AHB_USAGE_GPU_COLOR_OUTPUT |
                                AHB_USAGE_CPU_READ_RARELY | AHB_USAGE_CPU_WRITE_RARELY};
 }
 
-int cham_window_deep_buffers(void)
+int cham_window_makes(enum cham_buffer_kind kind)
 {
     if (!cham_window_available() || !android.is_supported)
         return 0;
-    ahb_desc desc = own_desc(64, 64, 1);
+    ahb_desc desc = own_desc(64, 64, kind);
     return android.is_supported(&desc) != 0;
 }
 
-void *cham_window_new_buffer(int width, int height, int deep)
+void *cham_window_new_buffer(int width, int height, enum cham_buffer_kind kind)
 {
     if (!cham_window_available() || !android.allocate)
         return NULL;
-    ahb_desc desc = own_desc(width, height, deep);
+    ahb_desc desc = own_desc(width, height, kind);
     AHardwareBuffer *ahb = NULL;
     if (android.allocate(&desc, &ahb) != 0) {
         cham_log("wayland: cannot allocate a %dx%d buffer", width, height);

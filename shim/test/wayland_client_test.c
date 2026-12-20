@@ -677,11 +677,20 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
      * swapchain may show them. */
     const char *wsi_env = getenv("CHAMELEON_VULKAN_WSI");
     int deep = !getenv("FAKE_AHB_NO_DEEP") && !(wsi_env && strcmp(wsi_env, "android") == 0);
-    CHECK(r == VK_SUCCESS && n == 2u + deep && formats[0].format == VK_FORMAT_R8G8B8A8_UNORM &&
+    CHECK(r == VK_SUCCESS && n >= 2u + deep && formats[0].format == VK_FORMAT_R8G8B8A8_UNORM &&
               formats[1].format == VK_FORMAT_R8G8B8A8_SRGB &&
               (!deep || formats[2].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32),
           deep ? "formats: 8-bit RGBA, plain and sRGB, and 10-bit RGBA (%u)"
                : "formats: 8-bit RGBA, plain and sRGB; no 10-bit (%u)", n);
+    /* BGRA where the phone makes such buffers and the driver draws into
+     * them as plain rows (panvk does, the stock Mali doesn't). */
+    int bgra = !getenv("FAKE_AHB_NO_BGRA") && !getenv("FAKE_NO_BGRA") && !getenv("FAKE_NO_LINEAR") &&
+               !(wsi_env && strcmp(wsi_env, "android") == 0);
+    uint32_t at = 2u + deep;
+    CHECK(n == at + 2u * bgra &&
+              (!bgra || (formats[at].format == VK_FORMAT_B8G8R8A8_UNORM &&
+                         formats[at + 1].format == VK_FORMAT_B8G8R8A8_SRGB)),
+          bgra ? "...and 8-bit BGRA, plain and sRGB, after them" : "...and no BGRA (%u)", n);
     n = 1;
     r = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, vk_surface, &n, formats);
     CHECK(r == VK_INCOMPLETE && n == 1, "...a list that doesn't fit is cut and says so");
@@ -944,6 +953,49 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
     } else {
         CHECK(r == VK_ERROR_INITIALIZATION_FAILED, "a 10-bit swapchain this can't show: refused (%d)", r);
         swapchain = VK_NULL_HANDLE;
+    }
+
+    /* BGRA, which Wine and DXVK ask for whether listed or not: buffers of
+     * BGRA pixels, told as XRGB8888, or refused with a reason. */
+    static const VkFormat k_bgra[2] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
+    for (int f = 0; f < 2; f++) {
+        old = swapchain;
+        scci.imageFormat = k_bgra[f];
+        scci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        scci.oldSwapchain = old;
+        created = srv.buffers_created;
+        commits = srv.commits;
+        r = vkCreateSwapchainKHR(vk_dev, &scci, NULL, &swapchain);
+        vkDestroySwapchainKHR(vk_dev, old, NULL);
+        if (!bgra) {
+            CHECK(r == VK_ERROR_INITIALIZATION_FAILED, "a BGRA swapchain this can't show: refused (%d)", r);
+            swapchain = VK_NULL_HANDLE;
+            continue;
+        }
+        image_count = 16;
+        vkGetSwapchainImagesKHR(vk_dev, swapchain, &image_count, images);
+        right = 0;
+        if (f == 0) {
+            for (int i = 0; i < 3 && r == VK_SUCCESS; i++) {
+                r = vk_frame(swapchain, images, k_colours[i][0], k_colours[i][1], k_colours[i][2]);
+                wl_display_roundtrip(display);
+                /* BGRA in memory: blue first */
+                right += shown((int)k_colours[i][2] * 255, (int)k_colours[i][1] * 255, (int)k_colours[i][0] * 255);
+            }
+            CHECK(r == VK_SUCCESS && srv.commits == commits + 3 && right == 3,
+                  "a BGRA swapchain: 3 frames shown in their colours, blue first (%d, %d right)", r, right);
+            CHECK(srv.buffers_created > created && srv.last_format == DRM_FORMAT_XRGB8888 &&
+                      srv.last_stride == 320 && srv.buffers_unknown == 0,
+                  "its buffers reach KWin as XRGB8888 (opaque), %dx%d stride %d", srv.last_width,
+                  srv.last_height, srv.last_stride);
+        } else {
+            /* A clear of a plain image under an sRGB swapchain is encoded
+             * (the sRGB fix-up) whatever the order of the channels. */
+            r = vk_frame(swapchain, images, 0.5f, 0.5f, 0.5f);
+            wl_display_roundtrip(display);
+            CHECK(r == VK_SUCCESS && shown(188, 188, 188) && srv.last_format == DRM_FORMAT_XRGB8888,
+                  "a BGRA sRGB swapchain: a frame cleared to 0.5 shown as 188 (%d)", r);
+        }
     }
 
     vkDestroySwapchainKHR(vk_dev, swapchain, NULL);

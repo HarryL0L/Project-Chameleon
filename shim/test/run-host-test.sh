@@ -506,6 +506,9 @@ vulkan_window "$OUT/runtime-vkw3" CHAMELEON_VULKAN_WSI=android
 vulkan_window "$OUT/runtime-vkw4" FAKE_NO_LINEAR=1
 # ...and on a phone that makes no 10-bit buffers: none offered, none made.
 vulkan_window "$OUT/runtime-vkw5" FAKE_AHB_NO_DEEP=1
+# ...and with a driver that names no Vulkan format for a BGRA buffer (the
+# stock Mali): no BGRA offered, a BGRA swapchain refused.
+vulkan_window "$OUT/runtime-vkw7" FAKE_NO_BGRA=1
 # ...and on a kernel whose dmabufs can't be told apart: EGL and Vulkan
 # windows' buffers go by files of their own.
 (

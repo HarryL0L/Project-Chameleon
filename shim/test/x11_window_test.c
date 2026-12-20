@@ -475,7 +475,10 @@ int main(void)
     VkPresentModeKHR modes[8];
     uint32_t nm = 8;
     vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &nm, modes);
-    CHECK(n == 2 && formats[0].format == VK_FORMAT_R8G8B8A8_UNORM && nm == 2,
+    const char *wsi_env = getenv("CHAMELEON_VULKAN_WSI");
+    int bgra = !(wsi_env && strcmp(wsi_env, "android") == 0);
+    CHECK(n == 2u + 2u * bgra && formats[0].format == VK_FORMAT_R8G8B8A8_UNORM &&
+              (!bgra || formats[2].format == VK_FORMAT_B8G8R8A8_UNORM) && nm == 2,
           "formats and present modes as a Wayland window's (%u, %u)", n, nm);
 
     float priority = 1;
@@ -571,6 +574,25 @@ int main(void)
     }
     CHECK(r == VK_SUCCESS && right == 4 && srv.pixmaps_made > made && srv.last_width == 96 && srv.last_height == 48,
           "a mailbox swapchain of 96x48: 4 frames shown, as new pixmaps of that size (%d)", r);
+
+    /* BGRA: pixmaps of BGRA buffers, the X server's pixel order. */
+    if (bgra) {
+        old = swapchain;
+        scci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        scci.oldSwapchain = old;
+        r = vkCreateSwapchainKHR(vk_dev, &scci, NULL, &swapchain);
+        vkDestroySwapchainKHR(vk_dev, old, NULL);
+        image_count = 16;
+        vkGetSwapchainImagesKHR(vk_dev, swapchain, &image_count, images);
+        right = 0;
+        for (int i = 0; i < 3 && r == VK_SUCCESS; i++) {
+            r = vk_frame(swapchain, images, k_colours[i][0], k_colours[i][1], k_colours[i][2]);
+            const float bgr[3] = {k_colours[i][2], k_colours[i][1], k_colours[i][0]}; /* blue first in memory */
+            right += shown(bgr);
+        }
+        CHECK(r == VK_SUCCESS && right == 3, "a BGRA swapchain: 3 frames on the X server, blue first (%d, %d right)",
+              r, right);
+    }
 
     vkDestroySwapchainKHR(vk_dev, swapchain, NULL);
     vkDestroySemaphore(vk_dev, vk_acquired, NULL);

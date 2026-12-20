@@ -100,6 +100,7 @@ struct swapchain {
     int fifo;
     /* A swapchain of the driver's own images: */
     int own, copy, deep; /* deep: 10-bit buffers */
+    int bgra;            /* BGRA buffers (a BGRA swapchain) */
     int srgb_view;       /* sRGB: plain images viewed as sRGB, no copy */
     VkImage temp[2];     /* sRGB images for blits and resolves (srgb_view), made when needed */
     VkDeviceMemory temp_memory[2];
@@ -113,6 +114,23 @@ struct swapchain {
 };
 
 static int own_wanted(void);
+static int own_linear_ok(struct physical *physical, VkFormat format, VkImageUsageFlags usage, int srgb_view);
+
+static int is_bgra(VkFormat f)
+{
+    return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+/* Whether a window's swapchain may be BGRA: the phone makes BGRA buffers
+ * and the driver draws into them as plain rows (asked as for the swapchain's
+ * images, with the views an sRGB one would have). Android's own swapchain
+ * offers no BGRA; Linux drivers do, and programs often ask for it. */
+static int bgra_ok(struct physical *physical)
+{
+    return own_wanted() && cham_window_makes(CHAM_BUFFER_BGRA) &&
+           own_linear_ok(physical, VK_FORMAT_B8G8R8A8_UNORM,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1);
+}
 
 int cham_wsi_available(void)
 {
@@ -342,7 +360,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysi
     VkResult result = real(p->real, surface, &n, NULL);
     if (result != VK_SUCCESS)
         return result;
-    VkSurfaceFormatKHR *all = malloc((n + 1) * sizeof *all);
+    VkSurfaceFormatKHR *all = malloc((n + 2) * sizeof *all);
     if (!all)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     result = real(p->real, surface, &n, all);
@@ -351,12 +369,16 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysi
         return result;
     }
     struct surface *s = surface_for(((struct physical *)physicalDevice)->instance, surface, 0);
-    int deep = s && !s->x11 && own_wanted() && cham_window_deep_buffers();
+    int deep = s && !s->x11 && own_wanted() && cham_window_makes(CHAM_BUFFER_DEEP);
     for (uint32_t i = 0; i < n; i++)
         if ((all[i].format == VK_FORMAT_R8G8B8A8_UNORM || all[i].format == VK_FORMAT_R8G8B8A8_SRGB ||
              (deep && all[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)) &&
             all[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
             all[kept++] = all[i];
+    if (s && bgra_ok((struct physical *)physicalDevice)) {
+        all[kept++] = (VkSurfaceFormatKHR){VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+        all[kept++] = (VkSurfaceFormatKHR){VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    }
     return give(all, kept, sizeof *all, pSurfaceFormatCount, pSurfaceFormats);
 }
 
@@ -486,15 +508,22 @@ static void own_free(struct device *dev, struct swapchain *sc)
     sc->ready = VK_NULL_HANDLE;
 }
 
-/* The format of the images on the buffers: 8-bit RGBA (also under an
- * sRGB swapchain), or 10-bit. */
+/* The format of the images on the buffers: 8-bit RGBA or BGRA (also under
+ * an sRGB swapchain), or 10-bit. */
 static VkFormat shown_format(const struct swapchain *sc)
 {
-    return sc->deep ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
+    return sc->deep ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                    : sc->bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
 }
 
 /* The formats an sRGB swapchain's plain images are viewed as. */
-static const VkFormat k_both[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+static const VkFormat k_rgba_both[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+static const VkFormat k_bgra_both[2] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
+
+static const VkFormat *both_of(VkFormat unorm)
+{
+    return is_bgra(unorm) ? k_bgra_both : k_rgba_both;
+}
 
 /* One image: its buffer, brought into the driver, and when copying, an
  * image of the program's own to draw into. */
@@ -502,14 +531,15 @@ static VkResult own_image(struct device *dev, struct swapchain *sc, const VkSwap
                           const VkPhysicalDeviceMemoryProperties *mem, struct image *im)
 {
     VkDevice d = dev->o.real;
-    im->ahb = cham_window_new_buffer((int)sc->width, (int)sc->height, sc->deep);
+    im->ahb = cham_window_new_buffer((int)sc->width, (int)sc->height,
+                                     sc->deep ? CHAM_BUFFER_DEEP : sc->bgra ? CHAM_BUFFER_BGRA : CHAM_BUFFER_RGBA);
     if (!im->ahb)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     VkExternalMemoryImageCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
                                                 .handleTypes =
                                                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
     VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
-                                        .viewFormatCount = 2, .pViewFormats = k_both};
+                                        .viewFormatCount = 2, .pViewFormats = both_of(shown_format(sc))};
     if (sc->srgb_view)
         external.pNext = &list;
     VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &external,
@@ -568,14 +598,14 @@ static VkResult own_image(struct device *dev, struct swapchain *sc, const VkSwap
 /* Why not, or NULL: the swapchain is made of the driver's own images. */
 /* The buffers are plain rows of pixels (see cham_window_new_buffer), so the
  * images on them are linear; ask the driver whether it draws into those. */
-static int own_linear_ok(struct device *dev, VkFormat format, VkImageUsageFlags usage, int srgb_view)
+static int own_linear_ok(struct physical *physical, VkFormat format, VkImageUsageFlags usage, int srgb_view)
 {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 query =
-        INST_FN(&dev->physical->o, vkGetPhysicalDeviceImageFormatProperties2);
+        INST_FN(&physical->o, vkGetPhysicalDeviceImageFormatProperties2);
     if (!query)
         return 0;
     VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
-                                        .viewFormatCount = 2, .pViewFormats = k_both};
+                                        .viewFormatCount = 2, .pViewFormats = both_of(format)};
     VkPhysicalDeviceExternalImageFormatInfo external = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
         .pNext = srgb_view ? &list : NULL,
@@ -587,7 +617,7 @@ static int own_linear_ok(struct device *dev, VkFormat format, VkImageUsageFlags 
                                            .flags = srgb_view ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0};
     VkExternalImageFormatProperties ext_props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
     VkImageFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext_props};
-    if (query(dev->physical->o.real, &fi, &props) != VK_SUCCESS)
+    if (query(physical->o.real, &fi, &props) != VK_SUCCESS)
         return 0;
     return (ext_props.externalMemoryProperties.externalMemoryFeatures &
             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
@@ -602,15 +632,20 @@ static const char *own_create(struct device *dev, struct swapchain *sc, const Vk
     if (info->imageArrayLayers != 1 || info->flags)
         return "layered or special images";
     sc->deep = info->imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    if (sc->deep && (sc->surface->x11 || !cham_window_deep_buffers()))
+    if (sc->deep && (sc->surface->x11 || !cham_window_makes(CHAM_BUFFER_DEEP)))
         return sc->surface->x11 ? "an X11 window shows no 10-bit buffers" : "the phone makes no 10-bit buffers";
-    if (!sc->deep && info->imageFormat != VK_FORMAT_R8G8B8A8_UNORM && info->imageFormat != VK_FORMAT_R8G8B8A8_SRGB)
+    sc->bgra = is_bgra(info->imageFormat);
+    if (sc->bgra && !cham_window_makes(CHAM_BUFFER_BGRA))
+        return "the phone makes no BGRA buffers";
+    if (!sc->deep && !sc->bgra && info->imageFormat != VK_FORMAT_R8G8B8A8_UNORM &&
+        info->imageFormat != VK_FORMAT_R8G8B8A8_SRGB)
         return "another format";
     sc->format = info->imageFormat;
     sc->width = info->imageExtent.width;
     sc->height = info->imageExtent.height;
     /* sRGB on the plain images themselves, viewed as sRGB (see the top). */
-    sc->srgb_view = info->imageFormat == VK_FORMAT_R8G8B8A8_SRGB && !(info->imageUsage & ~OWN_DIRECT_USAGE);
+    int srgb = info->imageFormat == VK_FORMAT_R8G8B8A8_SRGB || info->imageFormat == VK_FORMAT_B8G8R8A8_SRGB;
+    sc->srgb_view = srgb && !(info->imageUsage & ~OWN_DIRECT_USAGE);
     sc->copy = !sc->srgb_view && (info->imageFormat != shown_format(sc) || (info->imageUsage & ~OWN_DIRECT_USAGE));
     /* Enough for a program that draws faster than the compositor takes
      * frames never to wait for one (mailbox), as a Linux driver has. */
@@ -620,12 +655,13 @@ static const char *own_create(struct device *dev, struct swapchain *sc, const Vk
     if (count > OWN_IMAGES_MAX)
         return "too many images";
 
-    if (sc->srgb_view && !own_linear_ok(dev, shown_format(sc), info->imageUsage, 1)) {
+    if (sc->srgb_view && !own_linear_ok(dev->physical, shown_format(sc), info->imageUsage, 1)) {
         sc->srgb_view = 0; /* the driver can't view them as sRGB: copied */
         sc->copy = 1;
     }
-    if (!own_linear_ok(dev, shown_format(sc), sc->copy ? OWN_SHOWN_USAGE : info->imageUsage, 0))
-        return "Android's driver can't draw into plain buffers";
+    if (!own_linear_ok(dev->physical, shown_format(sc), sc->copy ? OWN_SHOWN_USAGE : info->imageUsage, 0))
+        return sc->bgra ? "Android's driver can't draw into BGRA buffers"
+                        : "Android's driver can't draw into plain buffers";
 
     VkDevice d = dev->o.real;
     VkExportSemaphoreCreateInfo exportable = {.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
@@ -866,7 +902,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateSwapchainKHR(VkDevice device, const 
             cham_log("vulkan: windows get this driver's own swapchains (%u images%s)", sc->count,
                      sc->copy ? ", each copied into its buffer" : sc->srgb_view ? ", sRGB through views" : "");
         static int told;
-        if (pCreateInfo->imageFormat == VK_FORMAT_R8G8B8A8_SRGB && !told++)
+        if ((pCreateInfo->imageFormat == VK_FORMAT_R8G8B8A8_SRGB ||
+             pCreateInfo->imageFormat == VK_FORMAT_B8G8R8A8_SRGB) && !told++)
             cham_log("vulkan: an sRGB swapchain (image use 0x%x): %s", (unsigned)pCreateInfo->imageUsage,
                      sc->srgb_view ? "drawn without a copy" : "each frame copied");
         sc->own = 1;
@@ -1155,7 +1192,8 @@ static VkImage srgb_temp(struct device *dev, struct swapchain *sc, int t)
     if (!image) {
         VkDevice d = dev->o.real;
         VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                                 .format = VK_FORMAT_R8G8B8A8_SRGB, .extent = {sc->width, sc->height, 1},
+                                 .format = sc->bgra ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_R8G8B8A8_SRGB,
+                                 .extent = {sc->width, sc->height, 1},
                                  .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                                  .tiling = VK_IMAGE_TILING_OPTIMAL,
                                  .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,

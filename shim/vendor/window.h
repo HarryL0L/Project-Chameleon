@@ -40,13 +40,14 @@ int cham_window_commit(struct cham_window *w, int callback, int dx, int dy, cons
 void cham_window_destroy(struct cham_window *w);
 
 /* Buffers of the caller's own instead of the reader's, as a Linux driver's
- * swapchain allocates its images: an AHardwareBuffer of 8-bit RGBA (deep:
- * 10-bit RGBA with 2 bits of alpha) the GPU draws into and samples (NULL on
- * failure), and the caller's reference to it given back. Only Wayland
- * windows show deep ones. */
-void *cham_window_new_buffer(int width, int height, int deep);
-/* 1 if the phone's allocator makes deep buffers. */
-int cham_window_deep_buffers(void);
+ * swapchain allocates its images: an AHardwareBuffer the GPU draws into and
+ * samples (NULL on failure), and the caller's reference to it given back.
+ * Its pixels: 8-bit RGBA, 10-bit RGBA with 2 bits of alpha (only Wayland
+ * windows show those), or 8-bit BGRA. */
+enum cham_buffer_kind { CHAM_BUFFER_RGBA, CHAM_BUFFER_DEEP, CHAM_BUFFER_BGRA };
+void *cham_window_new_buffer(int width, int height, enum cham_buffer_kind kind);
+/* 1 if the phone's allocator makes buffers of that kind. */
+int cham_window_makes(enum cham_buffer_kind kind);
 void cham_window_put_buffer(void *ahb);
 /* Shows one as the window's next frame. fence: the end of the GPU's work on
  * it (taken over), or -1; callback, width, height as for commit. 0 or -1. */
