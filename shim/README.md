@@ -294,7 +294,9 @@ an X server started in a session keeps `tty`, as after `startx`
   windows where the phone makes such buffers; and 8-bit BGRA, plain or
   sRGB, where the phone makes BGRA buffers and the driver draws into them
   (a driver such as panvk; Android's own Mali driver doesn't), handed on as
-  XRGB8888 / ARGB8888. FIFO waits for the compositor's frame callback, mailbox
+  XRGB8888 / ARGB8888. An X11 window that gets BGRA lists only BGRA, as
+  Mesa's X11 windows do (programs such as Proton's fullscreen scaler
+  assume BGRA there). FIFO waits for the compositor's frame callback, mailbox
   doesn't; its size is the swapchain's. Android stores an opaque window's
   images as RGBA all the same, so the compositor's dmabuf import reads
   alpha as 1 from a buffer declared XBGR or XRGB, as a driver importing

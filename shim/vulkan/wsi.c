@@ -370,12 +370,18 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysi
     }
     struct surface *s = surface_for(((struct physical *)physicalDevice)->instance, surface, 0);
     int deep = s && !s->x11 && own_wanted() && cham_window_makes(CHAM_BUFFER_DEEP);
+    int bgra = s && bgra_ok((struct physical *)physicalDevice);
+    /* An X11 window's pixels are BGRA, and Linux drivers offer only BGRA
+     * for it (Mesa's X11 code): RGBA only where the driver can't draw
+     * into BGRA buffers. Programs that assume BGRA there (Proton's
+     * fullscreen scaler reads the program's images as BGRA) then get it. */
+    int rgba = !(s && s->x11 && bgra);
     for (uint32_t i = 0; i < n; i++)
-        if ((all[i].format == VK_FORMAT_R8G8B8A8_UNORM || all[i].format == VK_FORMAT_R8G8B8A8_SRGB ||
+        if (((rgba && (all[i].format == VK_FORMAT_R8G8B8A8_UNORM || all[i].format == VK_FORMAT_R8G8B8A8_SRGB)) ||
              (deep && all[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)) &&
             all[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
             all[kept++] = all[i];
-    if (s && bgra_ok((struct physical *)physicalDevice)) {
+    if (bgra) {
         all[kept++] = (VkSurfaceFormatKHR){VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
         all[kept++] = (VkSurfaceFormatKHR){VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     }

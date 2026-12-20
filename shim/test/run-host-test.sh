@@ -564,6 +564,8 @@ if ! x11_window "$OUT/runtime-x112" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validati
 fi
 grep "PASSED" "$OUT/x11-window-validation.log" | sed 's/^/  (validation layer) /'
 x11_window "$OUT/runtime-x113" CHAMELEON_VULKAN_WSI=android
+# A driver that draws into no BGRA buffers: the X11 window offers RGBA.
+x11_window "$OUT/runtime-x114" FAKE_NO_BGRA=1
 # Android's own libraries are opened through Termux's namespace helper where
 # $PREFIX has one (a stand-in here, which writes down what it is asked for):
 # those of the EGL vendor, of gbm and the windows, the Vulkan driver's, and
