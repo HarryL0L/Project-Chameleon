@@ -6,6 +6,9 @@
  * it, handed to Android's driver as such
  * (VK_ANDROID_external_memory_android_hardware_buffer). Every Android GPU
  * driver takes those; few take dmabufs, and none would know the session's.
+ * Memory made to be exported is such a buffer from the start: allocated here,
+ * shared with the session like a window's, and brought into the driver the
+ * same way, so its dmabuf is one the whole session knows.
  *
  * Android's rules for such memory decide how a dmabuf program is answered:
  *   - an image for it is made with the Android buffer's handle type;
@@ -19,6 +22,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,8 +49,19 @@ struct dmabuf_image {
     VkImage image;
     VkFormat format;
     VkExtent3D extent;
+    VkImageUsageFlags usage;
+    int plain; /* 2D, one level, one layer, one sample: what a session buffer holds */
     int bound;
     struct dmabuf_image *next;
+};
+
+/* Memory whose dmabuf the program may ask for. */
+struct dmabuf_memory {
+    VkDeviceMemory memory;
+    struct cham_bo *bo; /* the session buffer made for it... */
+    uint32_t handle;    /* ...as this GEM handle on the render node */
+    int fd;             /* or the dmabuf it was imported from (bo NULL) */
+    struct dmabuf_memory *next;
 };
 
 static const void *in_chain(const void *chain, VkStructureType type)
@@ -174,8 +189,24 @@ void cham_dmabuf_device_made(struct device *dev, const char *const *names, uint3
     dev->dmabuf.ok = dev->dmabuf.ahb_properties != NULL;
 }
 
+static void memory_forget(struct dmabuf_memory *m)
+{
+    if (m->bo) {
+        cham_bo_handle_close(cham_render_fd(), m->handle);
+        cham_bo_unref(m->bo);
+    }
+    if (m->fd >= 0)
+        close(m->fd);
+    free(m);
+}
+
 void cham_dmabuf_device_gone(struct device *dev)
 {
+    while (dev->dmabuf.memories) {
+        struct dmabuf_memory *m = dev->dmabuf.memories;
+        dev->dmabuf.memories = m->next;
+        memory_forget(m);
+    }
     while (dev->dmabuf.images) {
         struct dmabuf_image *im = dev->dmabuf.images;
         dev->dmabuf.images = im->next;
@@ -185,6 +216,27 @@ void cham_dmabuf_device_gone(struct device *dev)
 
 /* ---- physical devices' answers ---- */
 
+/* The kind of buffer an image of `format` is exported as: 1, or 0 if none is
+ * made here for it. */
+static int kind_of(VkFormat format, enum cham_buffer_kind *kind)
+{
+    switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        *kind = CHAM_BUFFER_RGBA;
+        return 1;
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        *kind = CHAM_BUFFER_BGRA;
+        return 1;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        *kind = CHAM_BUFFER_DEEP;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static VkResult format_properties2(struct physical *p, PFN_vkGetPhysicalDeviceImageFormatProperties2 real,
                                    const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *props)
 {
@@ -192,7 +244,8 @@ static VkResult format_properties2(struct physical *p, PFN_vkGetPhysicalDeviceIm
         in_chain(info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
     if (!external || external->handleType != DMABUF)
         return real(p->o.real, info, props);
-    if (!cham_dmabuf_offered(p) || info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+    if (!cham_dmabuf_offered(p) || info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+        info->type != VK_IMAGE_TYPE_2D)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     /* What Android's driver says of its own buffers is what holds. */
     VkPhysicalDeviceImageFormatInfo2 mine = *info;
@@ -207,11 +260,19 @@ static VkResult format_properties2(struct physical *p, PFN_vkGetPhysicalDeviceIm
         VkExternalMemoryFeatureFlags features = ext->externalMemoryProperties.externalMemoryFeatures;
         if (!(features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT))
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        enum cham_buffer_kind kind;
+        int made = kind_of(info->format, &kind) && cham_window_makes(kind);
         ext->externalMemoryProperties = (VkExternalMemoryProperties){
             .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
-                                      VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT,
+                                      VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
+                                      (made ? VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT : 0),
             .exportFromImportedHandleTypes = DMABUF,
             .compatibleHandleTypes = DMABUF};
+    }
+    if (result == VK_SUCCESS) { /* a session buffer is one plain image */
+        props->imageFormatProperties.maxMipLevels = 1;
+        props->imageFormatProperties.maxArrayLayers = 1;
+        props->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
     }
     return result;
 }
@@ -298,6 +359,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateImage(VkDevice device, const VkImage
     im->image = *pImage;
     im->format = pCreateInfo->format;
     im->extent = pCreateInfo->extent;
+    im->usage = pCreateInfo->usage;
+    im->plain = pCreateInfo->imageType == VK_IMAGE_TYPE_2D && pCreateInfo->mipLevels == 1 &&
+                pCreateInfo->arrayLayers == 1 && pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT;
     pthread_mutex_lock(&dev->lock);
     im->next = dev->dmabuf.images;
     dev->dmabuf.images = im;
@@ -499,12 +563,12 @@ static AHardwareBuffer *buffer_of(int fd, AHardwareBuffer **held)
     return bo ? cham_bo_ahb(bo) : *held;
 }
 
-/* Said once a program for each reason. */
-#define refused_once(why) \
+/* Said once a program for each reason. what: "import" or "export". */
+#define refused_once(what, why) \
     do { \
         static int said_; \
         if (!__atomic_exchange_n(&said_, 1, __ATOMIC_RELAXED)) \
-            cham_log("vulkan: a dma-buf import is refused: %s", why); \
+            cham_log("vulkan: a dma-buf " what " is refused: %s", why); \
     } while (0)
 
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetMemoryFdPropertiesKHR(VkDevice device,
@@ -528,20 +592,26 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetMemoryFdPropertiesKHR(VkDevice device,
     return VK_SUCCESS;
 }
 
-/* The first memory type of `bits`, preferring device-local ones. */
-static uint32_t first_type(struct device *dev, uint32_t bits)
+/* The memory type of `bits` to use for a program that asked for `asked`:
+ * the first with all that one has, else the first device-local one. */
+static uint32_t type_for(struct device *dev, uint32_t bits, uint32_t asked)
 {
+    if (asked < 32 && (bits & 1u << asked))
+        return asked;
     VkPhysicalDeviceMemoryProperties mem;
     INST_FN(&dev->physical->o, vkGetPhysicalDeviceMemoryProperties)(dev->physical->o.real, &mem);
-    for (uint32_t t = 0; t < mem.memoryTypeCount; t++)
-        if ((bits & 1u << t) && (mem.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-            return t;
-    return bits ? (uint32_t)__builtin_ctz(bits) : 0;
+    VkMemoryPropertyFlags wanted[] = {asked < mem.memoryTypeCount ? mem.memoryTypes[asked].propertyFlags
+                                                                  : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+    for (int i = 0; i < 2; i++)
+        for (uint32_t t = 0; t < mem.memoryTypeCount; t++)
+            if ((bits & 1u << t) && (mem.memoryTypes[t].propertyFlags & wanted[i]) == wanted[i])
+                return t;
+    return (uint32_t)__builtin_ctz(bits);
 }
 
-static VkResult import_dmabuf(struct device *dev, const VkMemoryAllocateInfo *info,
-                              const VkImportMemoryFdInfoKHR *import, const VkAllocationCallbacks *allocator,
-                              VkDeviceMemory *memory)
+/* The dmabuf image an allocation names as its own (.image 0: none). */
+static struct dmabuf_image image_named(struct device *dev, const VkMemoryAllocateInfo *info)
 {
     const VkMemoryDedicatedAllocateInfo *dedicated =
         in_chain(info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
@@ -553,37 +623,23 @@ static VkResult import_dmabuf(struct device *dev, const VkMemoryAllocateInfo *in
             image = *im;
         pthread_mutex_unlock(&dev->lock);
     }
-    if (!image.image) {
-        refused_once("it names no image made for dma-buf memory (a dma-buf is taken in only for its image)");
-        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    }
-    AHardwareBuffer *held = NULL;
-    AHardwareBuffer *ahb = buffer_of(import->fd, &held);
-    if (!ahb) {
-        refused_once("the dma-buf is no buffer of the session's");
-        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    }
-    uint32_t width = 0, height = 0;
-    if (cham_window_buffer_size(ahb, &width, &height) != 0 || width != image.extent.width ||
-        height != image.extent.height) {
-        cham_buffer_ahb_release(held);
-        refused_once("the image's size isn't the buffer's");
-        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    }
+    return image;
+}
+
+/* The memory is the Android buffer, for the image: what else the program's
+ * chain asks for, of what an import may carry, goes along. */
+static VkResult bring_in(struct device *dev, const VkMemoryAllocateInfo *info, VkImage image, AHardwareBuffer *ahb,
+                         const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
     VkAndroidHardwareBufferPropertiesANDROID props = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
     VkResult result =
         ((PFN_vkGetAndroidHardwareBufferPropertiesANDROID)dev->dmabuf.ahb_properties)(dev->o.real, ahb, &props);
-    if (result != VK_SUCCESS || !props.memoryTypeBits) {
-        cham_buffer_ahb_release(held);
-        refused_once("Android's driver takes no such buffer");
+    if (result != VK_SUCCESS || !props.memoryTypeBits)
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    }
-    /* The memory is the Android buffer, for the image: what else the
-     * program's chain asks for, of what an import may carry, goes along. */
     VkImportAndroidHardwareBufferInfoANDROID buffer = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .buffer = ahb};
-    VkMemoryDedicatedAllocateInfo mine_dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-                                                    .pNext = &buffer, .image = image.image};
+    VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                               .pNext = &buffer, .image = image};
     const VkMemoryAllocateFlagsInfo *flags = in_chain(info->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
     VkMemoryAllocateFlagsInfo mine_flags;
     if (flags) {
@@ -592,15 +648,105 @@ static VkResult import_dmabuf(struct device *dev, const VkMemoryAllocateInfo *in
         buffer.pNext = &mine_flags;
     }
     VkMemoryAllocateInfo mine = *info;
-    mine.pNext = &mine_dedicated;
+    mine.pNext = &dedicated;
     mine.allocationSize = props.allocationSize;
-    if (!(props.memoryTypeBits & 1u << info->memoryTypeIndex))
-        mine.memoryTypeIndex = first_type(dev, props.memoryTypeBits);
-    result = DEV_FN(&dev->o, vkAllocateMemory)(dev->o.real, &mine, allocator, memory);
+    mine.memoryTypeIndex = type_for(dev, props.memoryTypeBits, info->memoryTypeIndex);
+    return DEV_FN(&dev->o, vkAllocateMemory)(dev->o.real, &mine, allocator, memory);
+}
+
+static void memory_add(struct device *dev, struct dmabuf_memory *m, VkDeviceMemory memory)
+{
+    m->memory = memory;
+    pthread_mutex_lock(&dev->lock);
+    m->next = dev->dmabuf.memories;
+    dev->dmabuf.memories = m;
+    pthread_mutex_unlock(&dev->lock);
+}
+
+static VkResult import_dmabuf(struct device *dev, const VkMemoryAllocateInfo *info,
+                              const VkImportMemoryFdInfoKHR *import, int exported,
+                              const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
+    struct dmabuf_image image = image_named(dev, info);
+    if (!image.image) {
+        refused_once("import", "it names no image made for dma-buf memory (a dma-buf is taken in only for its image)");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    AHardwareBuffer *held = NULL;
+    AHardwareBuffer *ahb = buffer_of(import->fd, &held);
+    if (!ahb) {
+        refused_once("import", "the dma-buf is no buffer of the session's");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    uint32_t width = 0, height = 0;
+    if (cham_window_buffer_size(ahb, &width, &height) != 0 || width != image.extent.width ||
+        height != image.extent.height) {
+        cham_buffer_ahb_release(held);
+        refused_once("import", "the image's size isn't the buffer's");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    struct dmabuf_memory *m = NULL;
+    if (exported) { /* handed out again: the same dmabuf */
+        m = calloc(1, sizeof *m);
+        if (!m || (m->fd = fcntl(import->fd, F_DUPFD_CLOEXEC, 0)) < 0) {
+            free(m);
+            cham_buffer_ahb_release(held);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
+    VkResult result = bring_in(dev, info, image.image, ahb, allocator, memory);
     cham_buffer_ahb_release(held); /* the memory holds its own */
-    if (result == VK_SUCCESS)
-        close(import->fd); /* an import owns the file it took */
-    return result;
+    if (result == VK_ERROR_INVALID_EXTERNAL_HANDLE)
+        refused_once("import", "Android's driver takes no such buffer");
+    if (result != VK_SUCCESS) {
+        if (m)
+            memory_forget(m);
+        return result;
+    }
+    if (m)
+        memory_add(dev, m, *memory);
+    close(import->fd); /* an import owns the file it took */
+    return VK_SUCCESS;
+}
+
+/* Memory to be exported: a buffer made for its image and shared with the
+ * session. chameleon-kernel keeps it as long as its dmabuf is held anywhere,
+ * so it outlives this memory as a kernel's would. */
+static VkResult export_dmabuf(struct device *dev, const VkMemoryAllocateInfo *info,
+                              const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
+    struct dmabuf_image image = image_named(dev, info);
+    if (!image.image) {
+        refused_once("export", "the memory names no image made for dma-buf memory (a dma-buf is made only for its image)");
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    enum cham_buffer_kind kind;
+    if (!image.plain || !kind_of(image.format, &kind)) {
+        refused_once("export", "no buffer is made for an image of that format or with levels, layers or samples");
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    struct dmabuf_memory *m = calloc(1, sizeof *m);
+    if (!m)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    m->fd = -1;
+    void *ahb = cham_window_new_buffer((int)image.extent.width, (int)image.extent.height, kind,
+                                       (image.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0);
+    m->bo = ahb ? cham_window_share_buffer(ahb, &m->handle) : NULL;
+    if (!m->bo) {
+        cham_window_put_buffer(ahb);
+        free(m);
+        refused_once("export", "no buffer could be made and shared with the session");
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    VkResult result = bring_in(dev, info, image.image, ahb, allocator, memory);
+    cham_window_put_buffer(ahb); /* the bo and the memory hold their own */
+    if (result != VK_SUCCESS) {
+        refused_once("export", "Android's driver takes no buffer made for the image");
+        memory_forget(m);
+        return result == VK_ERROR_INVALID_EXTERNAL_HANDLE ? VK_ERROR_OUT_OF_DEVICE_MEMORY : result;
+    }
+    memory_add(dev, m, *memory);
+    return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
@@ -608,10 +754,59 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkAllocateMemory(VkDevice device, const VkMe
 {
     struct device *dev = (struct device *)device;
     const VkImportMemoryFdInfoKHR *import = in_chain(pAllocateInfo->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR);
+    const VkExportMemoryAllocateInfo *export =
+        in_chain(pAllocateInfo->pNext, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+    int exported = export && (export->handleTypes & DMABUF);
     if (import && import->handleType == DMABUF) {
         if (!dev->dmabuf.ok)
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-        return import_dmabuf(dev, pAllocateInfo, import, pAllocator, pMemory);
+        return import_dmabuf(dev, pAllocateInfo, import, exported, pAllocator, pMemory);
     }
+    if (exported && dev->dmabuf.ok)
+        return export_dmabuf(dev, pAllocateInfo, pAllocator, pMemory);
     return DEV_FN(&dev->o, vkAllocateMemory)(dev->o.real, pAllocateInfo, pAllocator, pMemory);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
+                                                    int *pFd)
+{
+    struct device *dev = (struct device *)device;
+    if (pGetFdInfo->handleType != DMABUF)
+        return DEV_FN(&dev->o, vkGetMemoryFdKHR)(dev->o.real, pGetFdInfo, pFd);
+    int found = 0, fd = -1;
+    pthread_mutex_lock(&dev->lock);
+    for (struct dmabuf_memory *m = dev->dmabuf.memories; m && !found; m = m->next) {
+        if (m->memory == pGetFdInfo->memory) {
+            found = 1;
+            fd = m->bo ? cham_bo_export_fd(m->bo) : fcntl(m->fd, F_DUPFD_CLOEXEC, 0);
+        }
+    }
+    pthread_mutex_unlock(&dev->lock);
+    if (!found)
+        refused_once("export", "the memory was not made to be exported as a dma-buf");
+    if (fd < 0)
+        return found ? VK_ERROR_TOO_MANY_OBJECTS : VK_ERROR_OUT_OF_HOST_MEMORY;
+    *pFd = fd; /* the program's */
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkFreeMemory(VkDevice device, VkDeviceMemory memory,
+                                            const VkAllocationCallbacks *pAllocator)
+{
+    struct device *dev = (struct device *)device;
+    struct dmabuf_memory *found = NULL;
+    if (memory && __atomic_load_n(&dev->dmabuf.memories, __ATOMIC_RELAXED)) {
+        pthread_mutex_lock(&dev->lock);
+        for (struct dmabuf_memory **at = &dev->dmabuf.memories; *at; at = &(*at)->next) {
+            if ((*at)->memory == memory) {
+                found = *at;
+                *at = found->next;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&dev->lock);
+    }
+    DEV_FN(&dev->o, vkFreeMemory)(dev->o.real, memory, pAllocator);
+    if (found)
+        memory_forget(found);
 }

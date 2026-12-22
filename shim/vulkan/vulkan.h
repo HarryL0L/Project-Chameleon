@@ -108,6 +108,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL cham_vkGetPhysicalDeviceXlibPresentationSupportKH
 struct surface;
 struct swapchain;
 struct dmabuf_image;
+struct dmabuf_memory;
 
 struct instance {
     struct inst_obj o;
@@ -162,12 +163,13 @@ struct device {
         PFN_vkImportSemaphoreFdKHR import_semaphore_fd;
         PFN_vkImportFenceFdKHR import_fence_fd;
     } own;
-    /* dma-bufs taken in as the Android buffers behind them (dmabuf.c): set
+    /* dma-bufs taken in and handed out as the Android buffers behind them (dmabuf.c): set
      * when the program asked for VK_EXT_external_memory_dma_buf. */
     struct {
         int ok;
         PFN_vkVoidFunction ahb_properties; /* vkGetAndroidHardwareBufferPropertiesANDROID */
         struct dmabuf_image *images;       /* made for dma-buf memory, under lock */
+        struct dmabuf_memory *memories;    /* made to be handed out, under lock */
     } dmabuf;
 };
 
@@ -189,7 +191,7 @@ uint32_t cham_wsi_device_extensions(const VkExtensionProperties *have, uint32_t 
 /* After the device is made with them. */
 void cham_wsi_device_made(struct device *dev, uint32_t api_version);
 
-/* ---- dmabuf.c: dma-bufs taken in ---- */
+/* ---- dmabuf.c: dma-bufs taken in and handed out ---- */
 
 /* VK_EXT_external_memory_dma_buf is offered on this GPU. */
 int cham_dmabuf_offered(struct physical *p);

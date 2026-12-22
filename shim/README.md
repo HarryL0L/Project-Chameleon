@@ -315,13 +315,16 @@ an X server started in a session keeps `tty`, as after `startx`
   with glamor); libxcb and its DRI3 and Present parts, and libX11-xcb for
   Xlib, are loaded from Termux when there.
 - A dma-buf of the session (`VK_EXT_external_memory_dma_buf`) can be
-  imported as an image's memory: the driver lists the extension where
-  Android's driver takes Android buffers, and the import is made as an
-  import of the Android buffer behind the dma-buf. An image for dma-buf
-  memory must be made before the memory and named when it is allocated
-  (the extension's images take their own memory only, as Android's buffers
-  do); a dma-buf that isn't the session's is refused. Left out for now:
-  dma-buf export, `VK_EXT_image_drm_format_modifier`, the debug extensions
+  imported as an image's memory, and an image's memory can be exported as
+  one: the driver lists the extension where Android's driver takes Android
+  buffers. An import is made as an import of the Android buffer behind the
+  dma-buf; memory to be exported is an Android buffer made for its image
+  (8-bit RGBA or BGRA, or 10-bit RGBA) and shared with the session, which
+  keeps it as long as the dma-buf is open anywhere. An image for dma-buf
+  memory must be made before the memory and named when it is allocated (the
+  extension's images take their own memory only, as Android's buffers do); a
+  dma-buf that isn't the session's is refused. Left out for now:
+  `VK_EXT_image_drm_format_modifier`, the debug extensions
   (the loader and the validation layer provide those).
 - Android's own libraries (`libEGL.so`, `libGLESv2.so`, `libvulkan.so`,
   `libnativewindow.so`, `libmediandk.so`) are loaded apart from the

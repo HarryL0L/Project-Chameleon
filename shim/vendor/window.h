@@ -43,12 +43,18 @@ void cham_window_destroy(struct cham_window *w);
  * swapchain allocates its images: an AHardwareBuffer the GPU draws into and
  * samples (NULL on failure), and the caller's reference to it given back.
  * Its pixels: 8-bit RGBA, 10-bit RGBA with 2 bits of alpha (only Wayland
- * windows show those), or 8-bit BGRA. */
+ * windows show those), or 8-bit BGRA; storage: shaders write into it too. */
 enum cham_buffer_kind { CHAM_BUFFER_RGBA, CHAM_BUFFER_DEEP, CHAM_BUFFER_BGRA };
-void *cham_window_new_buffer(int width, int height, enum cham_buffer_kind kind);
+void *cham_window_new_buffer(int width, int height, enum cham_buffer_kind kind, int storage);
 /* 1 if the phone's allocator makes buffers of that kind. */
 int cham_window_makes(enum cham_buffer_kind kind);
 void cham_window_put_buffer(void *ahb);
+/* Shares one with the session, its dmabuf to be handed out
+ * (cham_bo_export_fd()): a bo with a reference of its own to the buffer, and
+ * its GEM handle on this process's render node file. Given back with
+ * cham_bo_handle_close() and cham_bo_unref(); NULL on failure. */
+struct cham_bo;
+struct cham_bo *cham_window_share_buffer(void *ahb, uint32_t *handle);
 /* An Android buffer's size in pixels: 0, or -1 without Android's buffers. */
 int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height);
 /* Shows one as the window's next frame. fence: the end of the GPU's work on

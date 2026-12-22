@@ -509,6 +509,7 @@ static struct brought {
     const uint8_t *pixels; /* the image's memory, mapped */
     VkSubresourceLayout layout;
     uint32_t width, height;
+    VkFormat format;
 } g_brought[BROUGHT_MAX];
 static pthread_mutex_t g_brought_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -555,6 +556,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL image_format_props2(VkPhysicalDevice physi
     return VK_SUCCESS;
 }
 
+/* Semaphores give their sync files here (get_semaphore_fd), as Android's
+ * drivers say theirs do. */
+static VKAPI_ATTR void VKAPI_CALL semaphore_properties(VkPhysicalDevice physical,
+                                                       const VkPhysicalDeviceExternalSemaphoreInfo *info,
+                                                       VkExternalSemaphoreProperties *props)
+{
+    ((PFN_vkGetPhysicalDeviceExternalSemaphoreProperties)driver(
+        g_instance, "vkGetPhysicalDeviceExternalSemaphoreProperties"))(physical, info, props);
+    if (info->handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
+        return;
+    props->exportFromImportedHandleTypes = props->compatibleHandleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    props->externalSemaphoreFeatures =
+        VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device, const VkImageCreateInfo *info,
                                                   const VkAllocationCallbacks *allocator, VkImage *image)
 {
@@ -586,7 +602,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device, const VkImag
     for (int i = 0; i < BROUGHT_MAX; i++) {
         if (!g_brought[i].image) {
             g_brought[i] = (struct brought){.device = device, .image = *image, .width = info->extent.width,
-                                            .height = info->extent.height};
+                                            .height = info->extent.height, .format = info->format};
             break;
         }
     }
@@ -639,6 +655,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkM
     if (desc.width != b->width || desc.height != b->height) {
         fprintf(stderr, "fake_android_vulkan: a %ux%u buffer for a %ux%u image\n", desc.width, desc.height,
                 b->width, b->height);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    int bgra = b->format == VK_FORMAT_B8G8R8A8_UNORM || b->format == VK_FORMAT_B8G8R8A8_SRGB;
+    int deep = b->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    if ((desc.format == 5) != bgra || (desc.format == 0x2b) != deep) {
+        fprintf(stderr, "fake_android_vulkan: a buffer of format 0x%x for an image of format %d\n", desc.format, b->format);
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
     VkMemoryRequirements need;
@@ -807,6 +829,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
             {"vkGetPhysicalDeviceSurfaceFormatsKHR", (PFN_vkVoidFunction)surface_formats},
             {"vkGetPhysicalDeviceSurfacePresentModesKHR", (PFN_vkVoidFunction)surface_modes},
             {"vkGetPhysicalDeviceImageFormatProperties2", (PFN_vkVoidFunction)image_format_props2},
+            {"vkGetPhysicalDeviceExternalSemaphoreProperties", (PFN_vkVoidFunction)semaphore_properties},
         };
         for (size_t i = 0; i < sizeof k_own / sizeof *k_own; i++)
             if (strcmp(name, k_own[i].name) == 0)

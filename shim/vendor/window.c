@@ -295,6 +295,7 @@ typedef struct ANativeWindow ANativeWindow;
 #define AHB_FORMAT_B8G8R8A8 5
 #define AHB_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
 #define AHB_USAGE_GPU_COLOR_OUTPUT (1ULL << 9)
+#define AHB_USAGE_GPU_DATA_BUFFER (1ULL << 24)
 #define AHB_USAGE_CPU_READ_RARELY 2ULL
 #define AHB_USAGE_CPU_WRITE_RARELY (2ULL << 4)
 #define AMEDIA_OK 0
@@ -1432,17 +1433,29 @@ int cham_window_makes(enum cham_buffer_kind kind)
     return android.is_supported(&desc) != 0;
 }
 
-void *cham_window_new_buffer(int width, int height, enum cham_buffer_kind kind)
+void *cham_window_new_buffer(int width, int height, enum cham_buffer_kind kind, int storage)
 {
     if (!cham_window_available() || !android.allocate)
         return NULL;
     ahb_desc desc = own_desc(width, height, kind);
+    if (storage)
+        desc.usage |= AHB_USAGE_GPU_DATA_BUFFER;
     AHardwareBuffer *ahb = NULL;
     if (android.allocate(&desc, &ahb) != 0) {
         cham_log("wayland: cannot allocate a %dx%d buffer", width, height);
         return NULL;
     }
     return ahb;
+}
+
+struct cham_bo *cham_window_share_buffer(void *ahb, uint32_t *handle)
+{
+    ahb_desc desc;
+    android.describe(ahb, &desc);
+    uint32_t format = desc.format == AHB_FORMAT_R10G10B10A2 ? DRM_FORMAT_ABGR2101010
+                      : desc.format == AHB_FORMAT_B8G8R8A8  ? DRM_FORMAT_ARGB8888
+                                                            : DRM_FORMAT_ABGR8888;
+    return share_buffer(ahb, android.get_native_handle(ahb), &desc, format, handle);
 }
 
 int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height)

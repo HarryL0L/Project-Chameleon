@@ -630,6 +630,158 @@ static int has_extension(const VkExtensionProperties *list, uint32_t n, const ch
     return 0;
 }
 
+/* The first and last pixel of the 48x16 session buffer behind a dmabuf. */
+static int dmabuf_pixels(int dmabuf, uint8_t first[4], uint8_t last[4])
+{
+    int (*pixels_fd)(int) = dlsym(RTLD_DEFAULT, "cham_test_pixels_fd");
+    int fd = pixels_fd ? pixels_fd(dmabuf) : -1;
+    off_t size = lseek(fd, 0, SEEK_END);
+    const uint8_t *px = size > 0 ? mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (fd >= 0)
+        close(fd);
+    if (px == MAP_FAILED)
+        return 0;
+    memcpy(first, px, 4);
+    memcpy(last, px + 15 * (size / 16) + 47 * 4, 4);
+    munmap((void *)px, size);
+    return 1;
+}
+
+static int open_files(void)
+{
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++)
+        n += fcntl(fd, F_GETFD) >= 0;
+    return n;
+}
+
+/* Memory made to be handed out: an image cleared by the driver, seen through
+ * its dmabuf as the rest of the session sees it (chameleon-kernel's buffer),
+ * also once the memory is gone; the dmabuf taken in again. */
+static void vulkan_dmabuf_export(VkDevice dev, VkQueue q, VkCommandPool pool)
+{
+    printf("an image's memory handed out as a dmabuf\n");
+    PFN_vkGetMemoryFdKHR get_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryFdKHR");
+    PFN_vkGetSemaphoreFdKHR get_semaphore = (PFN_vkGetSemaphoreFdKHR)vkGetDeviceProcAddr(dev, "vkGetSemaphoreFdKHR");
+    static const struct {
+        VkFormat format;
+        const char *name;
+        uint8_t pixel[4]; /* of the colour f03090 */
+    } k_kinds[] = {{VK_FORMAT_R8G8B8A8_UNORM, "RGBA", {0xf0, 0x30, 0x90, 0xff}},
+                   {VK_FORMAT_B8G8R8A8_UNORM, "BGRA", {0x90, 0x30, 0xf0, 0xff}}};
+    for (int k = 0; k < 2; k++) {
+        if (k == 1 && getenv("FAKE_NO_BGRA"))
+            break;
+        int files = open_files();
+        VkExternalMemoryImageCreateInfo ext_image = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                                     .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ext_image,
+                                .imageType = VK_IMAGE_TYPE_2D, .format = k_kinds[k].format,
+                                .extent = {48, 16, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImage image;
+        VkResult r = vkCreateImage(dev, &ii, NULL, &image);
+        VkMemoryRequirements need;
+        vkGetImageMemoryRequirements(dev, image, &need);
+        VkExportMemoryAllocateInfo export = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                                             .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &export,
+                                    .allocationSize = need.size,
+                                    .memoryTypeIndex = (uint32_t)__builtin_ctz(need.memoryTypeBits)};
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (k == 0) {
+            r = vkAllocateMemory(dev, &mai, NULL, &memory);
+            CHECK(r == VK_ERROR_OUT_OF_DEVICE_MEMORY, "memory to hand out that names no image: refused (%d)", r);
+        }
+        VkMemoryDedicatedAllocateInfo ded = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = image};
+        export.pNext = &ded;
+        r = vkAllocateMemory(dev, &mai, NULL, &memory);
+        CHECK(r == VK_SUCCESS, "%s: memory made to be handed out (%d)", k_kinds[k].name, r);
+        if (r != VK_SUCCESS)
+            return;
+        vkBindImageMemory(dev, image, memory, 0);
+
+        VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        VkCommandBuffer cb;
+        vkAllocateCommandBuffers(dev, &cai, &cb);
+        VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cb, &cbi);
+        VkImageSubresourceRange whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                   .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image,
+                                   .subresourceRange = whole};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                             1, &in);
+        VkClearColorValue colour = {.float32 = {0xf0 / 255.f, 0x30 / 255.f, 0x90 / 255.f, 1}};
+        vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &colour, 1, &whole);
+        vkEndCommandBuffer(cb);
+        /* The program's fence for who reads the dmabuf: a sync file. */
+        VkExportSemaphoreCreateInfo es = {.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+                                          .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+        VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &es};
+        VkSemaphore done;
+        vkCreateSemaphore(dev, &sci, NULL, &done);
+        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb,
+                           .signalSemaphoreCount = 1, .pSignalSemaphores = &done};
+        vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE);
+        VkSemaphoreGetFdInfoKHR sg = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, .semaphore = done,
+                                      .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+        int sync = -1;
+        get_semaphore(dev, &sg, &sync);
+        if (sync >= 0)
+            close(sync);
+        vkQueueWaitIdle(q);
+
+        VkMemoryGetFdInfoKHR gi = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = memory,
+                                   .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        int fd = -1;
+        r = get_fd(dev, &gi, &fd);
+        uint8_t first[4] = {0}, last[4] = {0};
+        dmabuf_pixels(fd, first, last);
+        CHECK(r == VK_SUCCESS && (fcntl(fd, F_GETFD) & FD_CLOEXEC) && memcmp(first, k_kinds[k].pixel, 4) == 0 &&
+                  memcmp(last, k_kinds[k].pixel, 4) == 0,
+              "%s: its dmabuf shows the session what was drawn (%d, %02x%02x%02x)", k_kinds[k].name, r, first[0],
+              first[1], first[2]);
+
+        /* Taken in again, to be handed out again: the same file. */
+        VkImage again;
+        vkCreateImage(dev, &ii, NULL, &again);
+        VkImportMemoryFdInfoKHR imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .pNext = &export,
+                                       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = dup(fd)};
+        ded.image = again;
+        mai.pNext = &imp;
+        VkDeviceMemory memory2 = VK_NULL_HANDLE;
+        r = vkAllocateMemory(dev, &mai, NULL, &memory2);
+        gi.memory = memory2;
+        int fd2 = -1;
+        struct stat a = {0}, b = {0};
+        if (r == VK_SUCCESS)
+            r = get_fd(dev, &gi, &fd2);
+        CHECK(r == VK_SUCCESS && fstat(fd, &a) == 0 && fstat(fd2, &b) == 0 && a.st_ino == b.st_ino,
+              "%s: taken in again and handed out again, the same dmabuf (%d)", k_kinds[k].name, r);
+        close(fd2);
+        vkDestroyImage(dev, again, NULL);
+        vkFreeMemory(dev, memory2, NULL);
+
+        vkFreeCommandBuffers(dev, pool, 1, &cb);
+        vkDestroySemaphore(dev, done, NULL);
+        vkDestroyImage(dev, image, NULL);
+        vkFreeMemory(dev, memory, NULL);
+        memset(first, 0, 4);
+        dmabuf_pixels(fd, first, last);
+        CHECK(memcmp(first, k_kinds[k].pixel, 4) == 0, "%s: the memory is gone, the dmabuf keeps the buffer",
+              k_kinds[k].name);
+        close(fd);
+        CHECK(open_files() == files, "%s: no file left behind (%d, %d before)", k_kinds[k].name, open_files(), files);
+    }
+}
+
 /* A session buffer's dmabuf taken into the card's Vulkan driver
  * (VK_EXT_external_memory_dma_buf), the way ANGLE, KWin or gamescope take a
  * client's buffer: an image made for dma-buf memory, its needs asked before
@@ -645,10 +797,10 @@ static void vulkan_dmabuf(void)
         CHECK(0, "an instance");
         return;
     }
-    /* The stand-in's count of Android buffers brought in (loaded with the
-     * instance), left as found for the window checks after this. */
+    /* The stand-in's counts of Android buffers brought in and sync files
+     * (loaded with the instance), left as found for the window checks after this. */
     int *imported = dlsym(dlopen(getenv("CHAMELEON_ANDROID_VULKAN"), RTLD_NOW | RTLD_NOLOAD), "fake_vulkan_state");
-    int imported_before = imported ? *imported : 0;
+    int imported_before = imported ? imported[0] : 0, sync_files_before = imported ? imported[2] : 0;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     uint32_t n = 1;
     vkEnumeratePhysicalDevices(inst, &n, &phys);
@@ -680,9 +832,11 @@ static void vulkan_dmabuf(void)
     }
     CHECK(r == VK_SUCCESS &&
               m->externalMemoryFeatures == (VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
+                                            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
                                             VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) &&
+              fp.imageFormatProperties.maxMipLevels == 1 && fp.imageFormatProperties.maxArrayLayers == 1 &&
               m->compatibleHandleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-          "a dmabuf's image: importable, only for its image (%d, features 0x%x)", r, m->externalMemoryFeatures);
+          "a dmabuf's image: importable and exportable, only for its image (%d, features 0x%x)", r, m->externalMemoryFeatures);
     VkPhysicalDeviceExternalBufferInfo bi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
                                              .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                              .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
@@ -694,9 +848,10 @@ static void vulkan_dmabuf(void)
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
                                    .pQueuePriorities = &priority};
-    const char *device_exts[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
+    const char *device_exts[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+                                 "VK_KHR_external_semaphore_fd"};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
-                              .pQueueCreateInfos = &qci, .enabledExtensionCount = 2,
+                              .pQueueCreateInfos = &qci, .enabledExtensionCount = 3,
                               .ppEnabledExtensionNames = device_exts};
     VkDevice dev;
     r = vkCreateDevice(phys, &dci, NULL, &dev);
@@ -883,6 +1038,8 @@ static void vulkan_dmabuf(void)
     close(imp.fd);
     vkDestroyImage(dev, small, NULL);
 
+    vulkan_dmabuf_export(dev, q, pool);
+
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyBuffer(dev, out, NULL);
     vkFreeMemory(dev, out_mem, NULL);
@@ -891,8 +1048,10 @@ static void vulkan_dmabuf(void)
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(inst, NULL);
     close(dmabuf);
-    if (imported)
-        *imported = imported_before;
+    if (imported) {
+        imported[0] = imported_before;
+        imported[2] = sync_files_before;
+    }
 }
 
 static void vulkan_app(struct wl_display *display, struct wl_surface *surface)

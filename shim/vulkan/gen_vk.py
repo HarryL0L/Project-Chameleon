@@ -53,13 +53,14 @@ HAND = {
     # these commands' colours put right (wsi.c).
     "vkCmdClearColorImage", "vkCmdBlitImage", "vkCmdBlitImage2", "vkCmdBlitImage2KHR",
     "vkCmdResolveImage", "vkCmdResolveImage2", "vkCmdResolveImage2KHR",
-    # dma-bufs taken in as the Android buffers behind them (dmabuf.c).
+    # dma-bufs taken in and handed out as the Android buffers behind them
+    # (dmabuf.c).
     "vkGetPhysicalDeviceImageFormatProperties2", "vkGetPhysicalDeviceImageFormatProperties2KHR",
     "vkGetPhysicalDeviceExternalBufferProperties", "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
     "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkGetImageMemoryRequirements2",
     "vkGetImageMemoryRequirements2KHR", "vkGetDeviceImageMemoryRequirements",
     "vkGetDeviceImageMemoryRequirementsKHR", "vkBindImageMemory", "vkBindImageMemory2", "vkBindImageMemory2KHR",
-    "vkGetMemoryFdPropertiesKHR", "vkAllocateMemory",
+    "vkGetMemoryFdPropertiesKHR", "vkAllocateMemory", "vkGetMemoryFdKHR", "vkFreeMemory",
 }
 # Functions of this driver alone, from a platform's header (their prototypes
 # are in vulkan.h): Android has none by these names.

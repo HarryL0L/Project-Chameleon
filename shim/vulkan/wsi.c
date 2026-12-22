@@ -538,7 +538,7 @@ static VkResult own_image(struct device *dev, struct swapchain *sc, const VkSwap
 {
     VkDevice d = dev->o.real;
     im->ahb = cham_window_new_buffer((int)sc->width, (int)sc->height,
-                                     sc->deep ? CHAM_BUFFER_DEEP : sc->bgra ? CHAM_BUFFER_BGRA : CHAM_BUFFER_RGBA);
+                                     sc->deep ? CHAM_BUFFER_DEEP : sc->bgra ? CHAM_BUFFER_BGRA : CHAM_BUFFER_RGBA, 0);
     if (!im->ahb)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     VkExternalMemoryImageCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
