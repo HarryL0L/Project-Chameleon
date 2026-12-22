@@ -33,7 +33,7 @@ KERNEL_SRC="shim/core/main.c shim/core/card.c shim/core/kms.c shim/core/link.c s
 # The card's Vulkan driver for the Vulkan loader, on Android's (vk_forward.h
 # is generated: shim/vulkan/gen_vk.py), with the windows' code of the EGL
 # vendor and, like it, not linked to libchameleon.so.
-"$CC" $CFLAGS -shared -o "$OUT/libvulkan_chameleon.so" shim/vulkan/vulkan.c shim/vulkan/wsi.c shim/vendor/window.c \
+"$CC" $CFLAGS -shared -o "$OUT/libvulkan_chameleon.so" shim/vulkan/vulkan.c shim/vulkan/wsi.c shim/vulkan/dmabuf.c shim/vendor/window.c \
     shim/vendor/bridge.c -ldl -lm -Wl,--version-script=shim/vulkan/vulkan.map -Wl,-soname,libvulkan_chameleon.so -Wl,-z,nodelete
 # Chameleon's input method, started by the compositor (packaging/kwinrc).
 "$CC" $CFLAGS -o "$OUT/chameleon-ime" shim/ime/ime.c -ldl

@@ -661,6 +661,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkM
         return r;
     VkImageSubresource whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
     DEVICE_FN(device, vkGetImageSubresourceLayout)(device, b->image, &whole, &b->layout);
+    /* The image starts as what the buffer holds (a dmabuf taken in). */
+    size_t size = (size_t)desc.stride * 4 * desc.height;
+    const uint8_t *from = mmap(NULL, size, PROT_READ, MAP_SHARED, win.get_native_handle(import->buffer)->data[0], 0);
+    if (from != MAP_FAILED) {
+        for (uint32_t y = 0; y < desc.height; y++)
+            memcpy((uint8_t *)mapped + b->layout.offset + y * b->layout.rowPitch, from + (size_t)y * desc.stride * 4,
+                   (size_t)desc.width * 4);
+        munmap((void *)from, size);
+    }
     b->pixels = mapped;
     b->ahb = import->buffer;
     fake_vulkan_state.buffers_imported++;

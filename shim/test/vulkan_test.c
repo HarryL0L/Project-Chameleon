@@ -199,9 +199,12 @@ int main(void)
     r = vkEnumerateDeviceExtensionProperties(phys, NULL, &n, exts);
     CHECK(r == VK_SUCCESS && has(exts, n, "VK_KHR_maintenance4") && has(exts, n, "VK_KHR_external_memory_fd"),
           "the driver's device extensions are listed (%u)", n);
-    CHECK(!has(exts, n, "VK_KHR_swapchain") && !has(exts, n, "VK_EXT_external_memory_dma_buf") &&
-              !has(exts, n, "VK_ANDROID_external_memory_android_hardware_buffer"),
-          "not windows, the driver's own dma-bufs or Android's buffers (an extension without functions here)");
+    CHECK(!has(exts, n, "VK_KHR_swapchain") && !has(exts, n, "VK_ANDROID_external_memory_android_hardware_buffer"),
+          "not windows or Android's buffers (an extension without functions here)");
+    /* dma-bufs are this driver's own: taken in where the session's buffers
+     * can be found, never the driver's. */
+    CHECK(has(exts, n, "VK_EXT_external_memory_dma_buf") == (getenv("VULKAN_TEST_CARD") != NULL),
+          "dma-bufs %s", getenv("VULKAN_TEST_CARD") ? "offered in a session" : "not offered outside a session");
     CHECK(has(exts, n, "VK_KHR_maintenance5"), "an extension of Vulkan 1.4 is");
 
     /* The card's nodes, as the session shows them to this program too. */

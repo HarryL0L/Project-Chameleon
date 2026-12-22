@@ -53,6 +53,13 @@ HAND = {
     # these commands' colours put right (wsi.c).
     "vkCmdClearColorImage", "vkCmdBlitImage", "vkCmdBlitImage2", "vkCmdBlitImage2KHR",
     "vkCmdResolveImage", "vkCmdResolveImage2", "vkCmdResolveImage2KHR",
+    # dma-bufs taken in as the Android buffers behind them (dmabuf.c).
+    "vkGetPhysicalDeviceImageFormatProperties2", "vkGetPhysicalDeviceImageFormatProperties2KHR",
+    "vkGetPhysicalDeviceExternalBufferProperties", "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
+    "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkGetImageMemoryRequirements2",
+    "vkGetImageMemoryRequirements2KHR", "vkGetDeviceImageMemoryRequirements",
+    "vkGetDeviceImageMemoryRequirementsKHR", "vkBindImageMemory", "vkBindImageMemory2", "vkBindImageMemory2KHR",
+    "vkGetMemoryFdPropertiesKHR", "vkAllocateMemory",
 }
 # Functions of this driver alone, from a platform's header (their prototypes
 # are in vulkan.h): Android has none by these names.
@@ -87,8 +94,8 @@ LEFT_OUT = {
     # translating both ways. The loader and the validation layer provide
     # these for programs without the driver.
     "VK_EXT_debug_report", "VK_EXT_debug_marker", "VK_EXT_debug_utils",
-    # dma-bufs: only the card's own buffers can be shown or shared in the
-    # session, not the dma-bufs Android's driver makes by itself.
+    # dma-bufs: this driver's own (dmabuf.c), never Android's driver's,
+    # whose dmabufs no one in the session knows; listed by vulkan.c.
     "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier",
     # Answered by vulkan.c for the card's nodes, never by Android's driver.
     "VK_EXT_physical_device_drm",
@@ -219,7 +226,7 @@ for kind, levels in (("I", ("INSTANCE", "PHYSICAL")), ("D", ("DEVICE",))):
 out += ['struct instance_table {', '    PFN_vkVoidFunction fn[I_COUNT];', '};',
         'struct device_table {', '    PFN_vkVoidFunction fn[D_COUNT];', '};', '']
 hand = [f for f in funcs if f[0] in HAND]
-out += ['/* Written by hand (vulkan.c, wsi.c). */']
+out += ['/* Written by hand (vulkan.c, wsi.c, dmabuf.c). */']
 out += [f"VKAPI_ATTR {ret} VKAPI_CALL cham_{name}({', '.join(params)});" for name, ret, params, names, first, level in hand]
 out += ['', '#ifdef CHAM_VK_FORWARDERS', '']
 for name, ret, params, names, first, level in funcs:

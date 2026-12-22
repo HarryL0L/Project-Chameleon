@@ -107,6 +107,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL cham_vkGetPhysicalDeviceXlibPresentationSupportKH
 
 struct surface;
 struct swapchain;
+struct dmabuf_image;
 
 struct instance {
     struct inst_obj o;
@@ -126,6 +127,7 @@ struct instance {
 struct physical {
     struct inst_obj o;
     struct instance *instance;
+    int dmabuf; /* dma-bufs can be taken in: 0 not known yet, 1 yes, -1 no (dmabuf.c) */
 };
 
 struct queue {
@@ -160,6 +162,13 @@ struct device {
         PFN_vkImportSemaphoreFdKHR import_semaphore_fd;
         PFN_vkImportFenceFdKHR import_fence_fd;
     } own;
+    /* dma-bufs taken in as the Android buffers behind them (dmabuf.c): set
+     * when the program asked for VK_EXT_external_memory_dma_buf. */
+    struct {
+        int ok;
+        PFN_vkVoidFunction ahb_properties; /* vkGetAndroidHardwareBufferPropertiesANDROID */
+        struct dmabuf_image *images;       /* made for dma-buf memory, under lock */
+    } dmabuf;
 };
 
 /* ---- wsi.c: Wayland and X11 windows ---- */
@@ -179,5 +188,17 @@ uint32_t cham_wsi_device_extensions(const VkExtensionProperties *have, uint32_t 
                                     uint32_t count);
 /* After the device is made with them. */
 void cham_wsi_device_made(struct device *dev, uint32_t api_version);
+
+/* ---- dmabuf.c: dma-bufs taken in ---- */
+
+/* VK_EXT_external_memory_dma_buf is offered on this GPU. */
+int cham_dmabuf_offered(struct physical *p);
+/* The device's extensions: VK_EXT_external_memory_dma_buf taken out (it is
+ * this driver's), and, if it was asked for, what Android's driver needs for
+ * it added (room for 2 more). Gives the new count. */
+uint32_t cham_dmabuf_device_extensions(struct physical *p, const char **names, uint32_t count);
+/* After the device is made with them; `asked`: the program asked for it. */
+void cham_dmabuf_device_made(struct device *dev, const char *const *names, uint32_t count, int asked);
+void cham_dmabuf_device_gone(struct device *dev);
 
 #endif

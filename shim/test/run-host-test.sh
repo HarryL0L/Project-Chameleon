@@ -368,7 +368,7 @@ wayland_test "$OUT/runtime-wl4" "" CHAMELEON_SYNC_WAIT=1 FENCE_TEST_FORCE_WAIT=1
 # everything there is to ask.
 cc -O1 -g -Wall -Wextra -Wno-missing-field-initializers -fPIC -fvisibility=hidden -Ishim/include \
     -Ishim/include/libdrm $(pkg-config --cflags libdrm) -shared -o "$OUT/libvulkan_chameleon.so" \
-    shim/vulkan/vulkan.c shim/vulkan/wsi.c shim/vendor/window.c shim/vendor/bridge.c -ldl -lm -lpthread \
+    shim/vulkan/vulkan.c shim/vulkan/wsi.c shim/vulkan/dmabuf.c shim/vendor/window.c shim/vendor/bridge.c -ldl -lm -lpthread \
     -Wl,--version-script=shim/vulkan/vulkan.map -Wl,-z,nodelete
 cc -O1 -g -Wall -Wextra -fPIC -shared -o "$OUT/fake_android_vulkan.so" shim/test/fake_android_vulkan.c -ldl
 "$OUT/stay" "$OUT/libEGL_chameleon.so" "$OUT/libvulkan_chameleon.so" || exit 1

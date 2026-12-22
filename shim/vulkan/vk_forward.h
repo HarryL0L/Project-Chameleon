@@ -731,7 +731,7 @@ struct device_table {
     PFN_vkVoidFunction fn[D_COUNT];
 };
 
-/* Written by hand (vulkan.c, wsi.c). */
+/* Written by hand (vulkan.c, wsi.c, dmabuf.c). */
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance);
 VKAPI_ATTR void VKAPI_CALL cham_vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks* pAllocator);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount, VkPhysicalDevice* pPhysicalDevices);
@@ -746,6 +746,11 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumerateInstanceLayerProperties(uint32_t*
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount, VkLayerProperties* pProperties);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo, const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset);
+VKAPI_ATTR void VKAPI_CALL cham_vkGetImageMemoryRequirements(VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkImage* pImage);
+VKAPI_ATTR void VKAPI_CALL cham_vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* pAllocator);
 VKAPI_ATTR void VKAPI_CALL cham_vkDestroyCommandPool(VkDevice device, VkCommandPool commandPool, const VkAllocationCallbacks* pAllocator);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkAllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo, VkCommandBuffer* pCommandBuffers);
 VKAPI_ATTR void VKAPI_CALL cham_vkFreeCommandBuffers(VkDevice device, VkCommandPool commandPool, uint32_t commandBufferCount, const VkCommandBuffer* pCommandBuffers);
@@ -754,12 +759,17 @@ VKAPI_ATTR void VKAPI_CALL cham_vkCmdClearColorImage(VkCommandBuffer commandBuff
 VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageBlit* pRegions, VkFilter filter);
 VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageResolve* pRegions);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumerateInstanceVersion(uint32_t* pApiVersion);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo* pBindInfos);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumeratePhysicalDeviceGroups(VkInstance instance, uint32_t* pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties);
+VKAPI_ATTR void VKAPI_CALL cham_vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2* pInfo, VkMemoryRequirements2* pMemoryRequirements);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo, VkImageFormatProperties2* pImageFormatProperties);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue);
+VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo, VkExternalBufferProperties* pExternalBufferProperties);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkSetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t data);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t* pData);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence);
+VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements* pInfo, VkMemoryRequirements2* pMemoryRequirements);
 VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo);
 VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2* pResolveImageInfo);
 VKAPI_ATTR void VKAPI_CALL cham_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator);
@@ -773,10 +783,16 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImageKHR(VkDevice device, VkSwa
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo, VkImageFormatProperties2* pImageFormatProperties);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance, uint32_t* pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties);
+VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo, VkExternalBufferProperties* pExternalBufferProperties);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetMemoryFdPropertiesKHR(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, int fd, VkMemoryFdPropertiesKHR* pMemoryFdProperties);
+VKAPI_ATTR void VKAPI_CALL cham_vkGetImageMemoryRequirements2KHR(VkDevice device, const VkImageMemoryRequirementsInfo2* pInfo, VkMemoryRequirements2* pMemoryRequirements);
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindImageMemory2KHR(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo* pBindInfos);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence);
 VKAPI_ATTR void VKAPI_CALL cham_vkCmdBlitImage2KHR(VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo);
 VKAPI_ATTR void VKAPI_CALL cham_vkCmdResolveImage2KHR(VkCommandBuffer commandBuffer, const VkResolveImageInfo2* pResolveImageInfo);
+VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceImageMemoryRequirementsKHR(VkDevice device, const VkDeviceImageMemoryRequirements* pInfo, VkMemoryRequirements2* pMemoryRequirements);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkSetPrivateDataEXT(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t data);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPrivateDataEXT(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t* pData);
 VKAPI_ATTR void VKAPI_CALL cham_vkCmdPreprocessGeneratedCommandsEXT(VkCommandBuffer commandBuffer, const VkGeneratedCommandsInfoEXT* pGeneratedCommandsInfo, VkCommandBuffer stateCommandBuffer);
@@ -818,11 +834,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL cham_vkDeviceWaitIdle(VkDevice device)
     struct dev_obj *o = (struct dev_obj *)device;
     return ((PFN_vkDeviceWaitIdle)o->t->fn[D_vkDeviceWaitIdle])((VkDevice)o->real);
 }
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo, const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    return ((PFN_vkAllocateMemory)o->t->fn[D_vkAllocateMemory])((VkDevice)o->real, pAllocateInfo, pAllocator, pMemory);
-}
 static VKAPI_ATTR void VKAPI_CALL cham_vkFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* pAllocator)
 {
     struct dev_obj *o = (struct dev_obj *)device;
@@ -858,20 +869,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindBufferMemory(VkDevice device, V
     struct dev_obj *o = (struct dev_obj *)device;
     return ((PFN_vkBindBufferMemory)o->t->fn[D_vkBindBufferMemory])((VkDevice)o->real, buffer, memory, memoryOffset);
 }
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    return ((PFN_vkBindImageMemory)o->t->fn[D_vkBindImageMemory])((VkDevice)o->real, image, memory, memoryOffset);
-}
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements* pMemoryRequirements)
 {
     struct dev_obj *o = (struct dev_obj *)device;
     ((PFN_vkGetBufferMemoryRequirements)o->t->fn[D_vkGetBufferMemoryRequirements])((VkDevice)o->real, buffer, pMemoryRequirements);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkGetImageMemoryRequirements(VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    ((PFN_vkGetImageMemoryRequirements)o->t->fn[D_vkGetImageMemoryRequirements])((VkDevice)o->real, image, pMemoryRequirements);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetImageSparseMemoryRequirements(VkDevice device, VkImage image, uint32_t* pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements* pSparseMemoryRequirements)
 {
@@ -947,16 +948,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkDestroyBuffer(VkDevice device, VkBuffer
 {
     struct dev_obj *o = (struct dev_obj *)device;
     ((PFN_vkDestroyBuffer)o->t->fn[D_vkDestroyBuffer])((VkDevice)o->real, buffer, pAllocator);
-}
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkImage* pImage)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    return ((PFN_vkCreateImage)o->t->fn[D_vkCreateImage])((VkDevice)o->real, pCreateInfo, pAllocator, pImage);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* pAllocator)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    ((PFN_vkDestroyImage)o->t->fn[D_vkDestroyImage])((VkDevice)o->real, image, pAllocator);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetImageSubresourceLayout(VkDevice device, VkImage image, const VkImageSubresource* pSubresource, VkSubresourceLayout* pLayout)
 {
@@ -1368,11 +1359,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindBufferMemory2(VkDevice device, 
     struct dev_obj *o = (struct dev_obj *)device;
     return ((PFN_vkBindBufferMemory2)o->t->fn[D_vkBindBufferMemory2])((VkDevice)o->real, bindInfoCount, pBindInfos);
 }
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo* pBindInfos)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    return ((PFN_vkBindImageMemory2)o->t->fn[D_vkBindImageMemory2])((VkDevice)o->real, bindInfoCount, pBindInfos);
-}
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heapIndex, uint32_t localDeviceIndex, uint32_t remoteDeviceIndex, VkPeerMemoryFeatureFlags* pPeerMemoryFeatures)
 {
     struct dev_obj *o = (struct dev_obj *)device;
@@ -1382,11 +1368,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkCmdSetDeviceMask(VkCommandBuffer comman
 {
     struct dev_obj *o = (struct dev_obj *)commandBuffer;
     ((PFN_vkCmdSetDeviceMask)o->t->fn[D_vkCmdSetDeviceMask])((VkCommandBuffer)o->real, deviceMask);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2* pInfo, VkMemoryRequirements2* pMemoryRequirements)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    ((PFN_vkGetImageMemoryRequirements2)o->t->fn[D_vkGetImageMemoryRequirements2])((VkDevice)o->real, pInfo, pMemoryRequirements);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetBufferMemoryRequirements2(VkDevice device, const VkBufferMemoryRequirementsInfo2* pInfo, VkMemoryRequirements2* pMemoryRequirements)
 {
@@ -1408,11 +1389,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFormatProperties2(VkPh
     struct inst_obj *o = (struct inst_obj *)physicalDevice;
     ((PFN_vkGetPhysicalDeviceFormatProperties2)o->t->fn[I_vkGetPhysicalDeviceFormatProperties2])((VkPhysicalDevice)o->real, format, pFormatProperties);
 }
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo, VkImageFormatProperties2* pImageFormatProperties)
-{
-    struct inst_obj *o = (struct inst_obj *)physicalDevice;
-    return ((PFN_vkGetPhysicalDeviceImageFormatProperties2)o->t->fn[I_vkGetPhysicalDeviceImageFormatProperties2])((VkPhysicalDevice)o->real, pImageFormatInfo, pImageFormatProperties);
-}
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount, VkQueueFamilyProperties2* pQueueFamilyProperties)
 {
     struct inst_obj *o = (struct inst_obj *)physicalDevice;
@@ -1432,11 +1408,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkTrimCommandPool(VkDevice device, VkComm
 {
     struct dev_obj *o = (struct dev_obj *)device;
     ((PFN_vkTrimCommandPool)o->t->fn[D_vkTrimCommandPool])((VkDevice)o->real, commandPool, flags);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo, VkExternalBufferProperties* pExternalBufferProperties)
-{
-    struct inst_obj *o = (struct inst_obj *)physicalDevice;
-    ((PFN_vkGetPhysicalDeviceExternalBufferProperties)o->t->fn[I_vkGetPhysicalDeviceExternalBufferProperties])((VkPhysicalDevice)o->real, pExternalBufferInfo, pExternalBufferProperties);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalFenceInfo* pExternalFenceInfo, VkExternalFenceProperties* pExternalFenceProperties)
 {
@@ -1597,11 +1568,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceBufferMemoryRequirements(VkDev
 {
     struct dev_obj *o = (struct dev_obj *)device;
     ((PFN_vkGetDeviceBufferMemoryRequirements)o->t->fn[D_vkGetDeviceBufferMemoryRequirements])((VkDevice)o->real, pInfo, pMemoryRequirements);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements* pInfo, VkMemoryRequirements2* pMemoryRequirements)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    ((PFN_vkGetDeviceImageMemoryRequirements)o->t->fn[D_vkGetDeviceImageMemoryRequirements])((VkDevice)o->real, pInfo, pMemoryRequirements);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements* pInfo, uint32_t* pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2* pSparseMemoryRequirements)
 {
@@ -1908,11 +1874,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFormatProperties2KHR(V
     struct inst_obj *o = (struct inst_obj *)physicalDevice;
     ((PFN_vkGetPhysicalDeviceFormatProperties2KHR)o->t->fn[I_vkGetPhysicalDeviceFormatProperties2KHR])((VkPhysicalDevice)o->real, format, pFormatProperties);
 }
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo, VkImageFormatProperties2* pImageFormatProperties)
-{
-    struct inst_obj *o = (struct inst_obj *)physicalDevice;
-    return ((PFN_vkGetPhysicalDeviceImageFormatProperties2KHR)o->t->fn[I_vkGetPhysicalDeviceImageFormatProperties2KHR])((VkPhysicalDevice)o->real, pImageFormatInfo, pImageFormatProperties);
-}
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceQueueFamilyProperties2KHR(VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount, VkQueueFamilyProperties2* pQueueFamilyProperties)
 {
     struct inst_obj *o = (struct inst_obj *)physicalDevice;
@@ -1948,20 +1909,10 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkTrimCommandPoolKHR(VkDevice device, VkC
     struct dev_obj *o = (struct dev_obj *)device;
     ((PFN_vkTrimCommandPoolKHR)o->t->fn[D_vkTrimCommandPoolKHR])((VkDevice)o->real, commandPool, flags);
 }
-static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo, VkExternalBufferProperties* pExternalBufferProperties)
-{
-    struct inst_obj *o = (struct inst_obj *)physicalDevice;
-    ((PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR)o->t->fn[I_vkGetPhysicalDeviceExternalBufferPropertiesKHR])((VkPhysicalDevice)o->real, pExternalBufferInfo, pExternalBufferProperties);
-}
 static VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR* pGetFdInfo, int* pFd)
 {
     struct dev_obj *o = (struct dev_obj *)device;
     return ((PFN_vkGetMemoryFdKHR)o->t->fn[D_vkGetMemoryFdKHR])((VkDevice)o->real, pGetFdInfo, pFd);
-}
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetMemoryFdPropertiesKHR(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, int fd, VkMemoryFdPropertiesKHR* pMemoryFdProperties)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    return ((PFN_vkGetMemoryFdPropertiesKHR)o->t->fn[D_vkGetMemoryFdPropertiesKHR])((VkDevice)o->real, handleType, fd, pMemoryFdProperties);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo, VkExternalSemaphoreProperties* pExternalSemaphoreProperties)
 {
@@ -2058,11 +2009,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkReleaseProfilingLockKHR(VkDevice device
     struct dev_obj *o = (struct dev_obj *)device;
     ((PFN_vkReleaseProfilingLockKHR)o->t->fn[D_vkReleaseProfilingLockKHR])((VkDevice)o->real);
 }
-static VKAPI_ATTR void VKAPI_CALL cham_vkGetImageMemoryRequirements2KHR(VkDevice device, const VkImageMemoryRequirementsInfo2* pInfo, VkMemoryRequirements2* pMemoryRequirements)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    ((PFN_vkGetImageMemoryRequirements2KHR)o->t->fn[D_vkGetImageMemoryRequirements2KHR])((VkDevice)o->real, pInfo, pMemoryRequirements);
-}
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetBufferMemoryRequirements2KHR(VkDevice device, const VkBufferMemoryRequirementsInfo2* pInfo, VkMemoryRequirements2* pMemoryRequirements)
 {
     struct dev_obj *o = (struct dev_obj *)device;
@@ -2087,11 +2033,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindBufferMemory2KHR(VkDevice devic
 {
     struct dev_obj *o = (struct dev_obj *)device;
     return ((PFN_vkBindBufferMemory2KHR)o->t->fn[D_vkBindBufferMemory2KHR])((VkDevice)o->real, bindInfoCount, pBindInfos);
-}
-static VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindImageMemory2KHR(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo* pBindInfos)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    return ((PFN_vkBindImageMemory2KHR)o->t->fn[D_vkBindImageMemory2KHR])((VkDevice)o->real, bindInfoCount, pBindInfos);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetDescriptorSetLayoutSupportKHR(VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo, VkDescriptorSetLayoutSupport* pSupport)
 {
@@ -2387,11 +2328,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceBufferMemoryRequirementsKHR(Vk
 {
     struct dev_obj *o = (struct dev_obj *)device;
     ((PFN_vkGetDeviceBufferMemoryRequirementsKHR)o->t->fn[D_vkGetDeviceBufferMemoryRequirementsKHR])((VkDevice)o->real, pInfo, pMemoryRequirements);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceImageMemoryRequirementsKHR(VkDevice device, const VkDeviceImageMemoryRequirements* pInfo, VkMemoryRequirements2* pMemoryRequirements)
-{
-    struct dev_obj *o = (struct dev_obj *)device;
-    ((PFN_vkGetDeviceImageMemoryRequirementsKHR)o->t->fn[D_vkGetDeviceImageMemoryRequirementsKHR])((VkDevice)o->real, pInfo, pMemoryRequirements);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceImageSparseMemoryRequirementsKHR(VkDevice device, const VkDeviceImageMemoryRequirements* pInfo, uint32_t* pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2* pSparseMemoryRequirements)
 {

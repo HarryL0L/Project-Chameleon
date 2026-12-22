@@ -1445,6 +1445,17 @@ void *cham_window_new_buffer(int width, int height, enum cham_buffer_kind kind)
     return ahb;
 }
 
+int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height)
+{
+    if (!ahb || !load_android())
+        return -1;
+    ahb_desc desc;
+    android.describe(ahb, &desc);
+    *width = desc.width;
+    *height = desc.height;
+    return 0;
+}
+
 void cham_window_put_buffer(void *ahb)
 {
     if (ahb)

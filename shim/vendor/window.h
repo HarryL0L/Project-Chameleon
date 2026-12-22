@@ -49,6 +49,8 @@ void *cham_window_new_buffer(int width, int height, enum cham_buffer_kind kind);
 /* 1 if the phone's allocator makes buffers of that kind. */
 int cham_window_makes(enum cham_buffer_kind kind);
 void cham_window_put_buffer(void *ahb);
+/* An Android buffer's size in pixels: 0, or -1 without Android's buffers. */
+int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height);
 /* Shows one as the window's next frame. fence: the end of the GPU's work on
  * it (taken over), or -1; callback, width, height as for commit. 0 or -1. */
 int cham_window_show(struct cham_window *w, void *ahb, int fence, int callback, int *width, int *height);

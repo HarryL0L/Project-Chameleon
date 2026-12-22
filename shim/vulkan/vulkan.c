@@ -331,6 +331,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumerateDeviceExtensionProperties(VkPhysi
                                                   VK_EXT_PHYSICAL_DEVICE_DRM_SPEC_VERSION};
     if ((cham_wsi_available() || cham_wsi_xcb_available()) && listed(all, n, VK_KHR_SWAPCHAIN_EXTENSION_NAME))
         extra[extras++] = (VkExtensionProperties){VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION};
+    if (cham_dmabuf_offered((struct physical *)p))
+        extra[extras++] = (VkExtensionProperties){VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                                                  VK_EXT_EXTERNAL_MEMORY_DMA_BUF_SPEC_VERSION};
     return give_extensions(all, n, extra, pPropertyCount, pProperties);
 }
 
@@ -667,19 +670,21 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateDevice(VkPhysicalDevice physicalDevi
     struct device *dev = calloc(1, sizeof *dev);
     /* The card's extension is this driver's, not Android's; and room for what
      * this driver's own swapchains need of Android's. */
-    const char **names = malloc((info.enabledExtensionCount + 7) * sizeof *names);
+    const char **names = malloc((info.enabledExtensionCount + 9) * sizeof *names);
     if (!dev || !names) {
         free(dev);
         free(names);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     uint32_t kept = 0;
-    int swapchain = 0;
+    int swapchain = 0, dmabuf = 0;
     for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
         if (strcmp(info.ppEnabledExtensionNames[i], VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) != 0)
             names[kept++] = info.ppEnabledExtensionNames[i];
         swapchain |= strcmp(info.ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
+        dmabuf |= strcmp(info.ppEnabledExtensionNames[i], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0;
     }
+    kept = cham_dmabuf_device_extensions(p, names, kept);
     VkExtensionProperties *have = NULL;
     uint32_t have_count = 0;
     if (swapchain && INST_FN(&p->o, vkEnumerateDeviceExtensionProperties)(p->o.real, NULL, &have_count, NULL) ==
@@ -720,6 +725,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateDevice(VkPhysicalDevice physicalDevi
             cham_wsi_device_made(dev, props.apiVersion);
         }
     }
+    cham_dmabuf_device_made(dev, names, info.enabledExtensionCount, dmabuf);
     free(names);
     *pDevice = (VkDevice)dev;
     return VK_SUCCESS;
@@ -731,6 +737,7 @@ VKAPI_ATTR void VKAPI_CALL cham_vkDestroyDevice(VkDevice device, const VkAllocat
     if (!dev)
         return;
     cham_wsi_device_gone(dev);
+    cham_dmabuf_device_gone(dev);
     DEV_FN(&dev->o, vkDestroyDevice)(dev->o.real, pAllocator);
     while (dev->queues) {
         struct queue *q = dev->queues;

@@ -22,6 +22,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -629,6 +630,271 @@ static int has_extension(const VkExtensionProperties *list, uint32_t n, const ch
     return 0;
 }
 
+/* A session buffer's dmabuf taken into the card's Vulkan driver
+ * (VK_EXT_external_memory_dma_buf), the way ANGLE, KWin or gamescope take a
+ * client's buffer: an image made for dma-buf memory, its needs asked before
+ * anything is bound, the fd's memory types asked, the dmabuf imported for
+ * the image. The pixels written into the buffer are what the image holds. */
+static void vulkan_dmabuf(void)
+{
+    printf("a session buffer's dmabuf taken in by the Vulkan driver\n");
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
+    VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstance inst;
+    if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS) {
+        CHECK(0, "an instance");
+        return;
+    }
+    /* The stand-in's count of Android buffers brought in (loaded with the
+     * instance), left as found for the window checks after this. */
+    int *imported = dlsym(dlopen(getenv("CHAMELEON_ANDROID_VULKAN"), RTLD_NOW | RTLD_NOLOAD), "fake_vulkan_state");
+    int imported_before = imported ? *imported : 0;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    uint32_t n = 1;
+    vkEnumeratePhysicalDevices(inst, &n, &phys);
+    VkExtensionProperties exts[256];
+    n = 256;
+    vkEnumerateDeviceExtensionProperties(phys, NULL, &n, exts);
+    CHECK(has_extension(exts, n, "VK_EXT_external_memory_dma_buf") && has_extension(exts, n, "VK_KHR_external_memory_fd") &&
+              !has_extension(exts, n, "VK_ANDROID_external_memory_android_hardware_buffer"),
+          "dma-bufs offered (Android's buffers not)");
+
+    /* The image format question, with a dmabuf's handle type. */
+    VkPhysicalDeviceExternalImageFormatInfo ext_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    VkPhysicalDeviceImageFormatInfo2 fi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                                           .pNext = &ext_info, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                           .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_LINEAR,
+                                           .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    VkExternalImageFormatProperties ext_props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+    VkImageFormatProperties2 fp = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext_props};
+    VkResult r = vkGetPhysicalDeviceImageFormatProperties2(phys, &fi, &fp);
+    VkExternalMemoryProperties *m = &ext_props.externalMemoryProperties;
+    if (getenv("FAKE_NO_LINEAR")) {
+        /* What Android's driver says of its own buffers holds. */
+        CHECK(r == VK_ERROR_FORMAT_NOT_SUPPORTED,
+              "a driver that draws into no plain buffer: no dmabuf image of plain rows either (%d)", r);
+        vkDestroyInstance(inst, NULL);
+        return;
+    }
+    CHECK(r == VK_SUCCESS &&
+              m->externalMemoryFeatures == (VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
+                                            VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) &&
+              m->compatibleHandleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+          "a dmabuf's image: importable, only for its image (%d, features 0x%x)", r, m->externalMemoryFeatures);
+    VkPhysicalDeviceExternalBufferInfo bi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+                                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                             .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    VkExternalBufferProperties bp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    bp.externalMemoryProperties.externalMemoryFeatures = ~0u;
+    vkGetPhysicalDeviceExternalBufferProperties(phys, &bi, &bp);
+    CHECK(bp.externalMemoryProperties.externalMemoryFeatures == 0, "...but no buffers of dmabufs");
+
+    float priority = 1;
+    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
+                                   .pQueuePriorities = &priority};
+    const char *device_exts[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
+    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
+                              .pQueueCreateInfos = &qci, .enabledExtensionCount = 2,
+                              .ppEnabledExtensionNames = device_exts};
+    VkDevice dev;
+    r = vkCreateDevice(phys, &dci, NULL, &dev);
+    CHECK(r == VK_SUCCESS, "a device with them (%d)", r);
+    if (r != VK_SUCCESS)
+        return;
+    PFN_vkGetMemoryFdPropertiesKHR fd_props =
+        (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR");
+
+    /* A session buffer, 64x32, its left half one colour, its right another,
+     * written through its dmabuf (on the host, plain memory). An Android
+     * buffer of the stand-in Android's, made a buffer of the session as a
+     * window's are (libchameleon's host build has stand-in buffers of a kind
+     * of its own, which the stand-in Vulkan driver can't read). */
+    struct ahb_desc_t {
+        uint32_t width, height, layers, format;
+        uint64_t usage;
+        uint32_t stride, rfu0;
+        uint64_t rfu1;
+    } desc = {.width = 64, .height = 32, .layers = 1, .format = 1 /* RGBA8888 */};
+    void *android = dlopen(getenv("CHAMELEON_ANDROID_NATIVEWINDOW"), RTLD_NOW | RTLD_LOCAL);
+    int (*ahb_allocate)(const struct ahb_desc_t *, void **);
+    const void *(*ahb_handle)(const void *);
+    void (*ahb_release)(void *);
+    struct cham_bo *(*bo_wrap)(void *, const void *, uint32_t, uint32_t, uint32_t, uint32_t, void (*)(void *));
+    uint32_t (*bo_handle_open)(struct cham_bo *, int);
+    int (*bo_export_fd)(struct cham_bo *);
+    *(void **)&ahb_allocate = android ? dlsym(android, "AHardwareBuffer_allocate") : NULL;
+    *(void **)&ahb_handle = android ? dlsym(android, "AHardwareBuffer_getNativeHandle") : NULL;
+    *(void **)&ahb_release = android ? dlsym(android, "AHardwareBuffer_release") : NULL;
+    *(void **)&bo_wrap = dlsym(RTLD_DEFAULT, "cham_bo_wrap");
+    *(void **)&bo_handle_open = dlsym(RTLD_DEFAULT, "cham_bo_handle_open");
+    *(void **)&bo_export_fd = dlsym(RTLD_DEFAULT, "cham_bo_export_fd");
+    void *ahb = NULL;
+    if (ahb_allocate && bo_wrap)
+        ahb_allocate(&desc, &ahb);
+    struct cham_bo *bo = ahb ? bo_wrap(ahb, ahb_handle(ahb), 64, 32, 256, DRM_FORMAT_ABGR8888, ahb_release) : NULL;
+    int dmabuf = bo && bo_handle_open(bo, g_render) ? bo_export_fd(bo) : -1;
+    /* Written into the Android buffer itself: on a kernel whose dmabufs
+     * share one inode the dmabuf is a stand-in file without the pixels. */
+    const struct {
+        int version, numFds, numInts;
+        int data[];
+    } *nh = ahb ? ahb_handle(ahb) : NULL;
+    off_t size = nh ? lseek(nh->data[0], 0, SEEK_END) : 0;
+    uint8_t *px = size > 0 && dmabuf >= 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, nh->data[0], 0)
+                                         : MAP_FAILED;
+    CHECK(px != MAP_FAILED, "a session buffer to take in (%d, %lld bytes)", dmabuf, (long long)size);
+    if (px == MAP_FAILED)
+        return;
+    uint32_t stride = (uint32_t)(size / 32);
+    static const uint8_t left[4] = {0xf0, 0x30, 0x90, 0xff}, right[4] = {0x20, 0xc8, 0x60, 0xff};
+    for (uint32_t y = 0; y < 32; y++)
+        for (uint32_t x = 0; x < 64; x++)
+            memcpy(px + y * stride + x * 4, x < 32 ? left : right, 4);
+    munmap(px, size);
+
+    VkExternalMemoryImageCreateInfo ext_image = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                                 .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ext_image,
+                            .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                            .extent = {64, 32, 1}, .mipLevels = 1, .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImage image;
+    r = vkCreateImage(dev, &ii, NULL, &image);
+    CHECK(r == VK_SUCCESS, "an image for dma-buf memory (%d)", r);
+    VkMemoryDedicatedRequirements dreq = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 req = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dreq};
+    VkImageMemoryRequirementsInfo2 ri = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = image};
+    vkGetImageMemoryRequirements2(dev, &ri, &req);
+    CHECK(req.memoryRequirements.size >= 64 * 32 * 4 && req.memoryRequirements.memoryTypeBits &&
+              dreq.requiresDedicatedAllocation,
+          "its needs before it is bound: %llu bytes, types 0x%x, only memory of its own",
+          (unsigned long long)req.memoryRequirements.size, req.memoryRequirements.memoryTypeBits);
+    VkMemoryFdPropertiesKHR fdp = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+    r = fd_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dmabuf, &fdp);
+    uint32_t types = fdp.memoryTypeBits & req.memoryRequirements.memoryTypeBits;
+    CHECK(r == VK_SUCCESS && types, "the dmabuf's memory types (0x%x, with the image's 0x%x)", fdp.memoryTypeBits,
+          types);
+
+    /* Refused: an import that names no image; a file that is no session
+     * buffer. The file stays the program's then. */
+    int stays = dup(dmabuf);
+    VkImportMemoryFdInfoKHR imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+                                   .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = stays};
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp,
+                                .allocationSize = req.memoryRequirements.size,
+                                .memoryTypeIndex = (uint32_t)__builtin_ctz(types ? types : 1)};
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    r = vkAllocateMemory(dev, &mai, NULL, &memory);
+    CHECK(r == VK_ERROR_INVALID_EXTERNAL_HANDLE && fcntl(stays, F_GETFD) >= 0,
+          "an import naming no image: refused, the file still the program's (%d)", r);
+    int other = memfd_create("not a buffer", 0);
+    if (ftruncate(other, 64 * 32 * 4) != 0) {
+    }
+    VkMemoryDedicatedAllocateInfo ded = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = image};
+    imp.pNext = &ded;
+    imp.fd = other;
+    r = vkAllocateMemory(dev, &mai, NULL, &memory);
+    CHECK(r == VK_ERROR_INVALID_EXTERNAL_HANDLE && fcntl(other, F_GETFD) >= 0,
+          "a file that is no session buffer: refused (%d)", r);
+    close(other);
+
+    /* The import: the file is the driver's then. */
+    imp.fd = stays;
+    r = vkAllocateMemory(dev, &mai, NULL, &memory);
+    int taken = fcntl(stays, F_GETFD) < 0 && errno == EBADF;
+    CHECK(r == VK_SUCCESS && taken, "the dmabuf imported for its image, the file taken (%d)", r);
+    if (r != VK_SUCCESS) {
+        close(stays);
+        return;
+    }
+    r = vkBindImageMemory(dev, image, memory, 0);
+    CHECK(r == VK_SUCCESS, "bound (%d)", r);
+
+    /* The pixels, read back through Vulkan. */
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64 * 32 * 4,
+                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBuffer out;
+    vkCreateBuffer(dev, &bci, NULL, &out);
+    VkMemoryRequirements breq;
+    vkGetBufferMemoryRequirements(dev, out, &breq);
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(phys, &mem);
+    uint32_t host = 0;
+    for (uint32_t t = 0; t < mem.memoryTypeCount; t++)
+        if ((breq.memoryTypeBits & 1u << t) &&
+            (mem.memoryTypes[t].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            host = t;
+            break;
+        }
+    VkMemoryAllocateInfo oai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = breq.size,
+                                .memoryTypeIndex = host};
+    VkDeviceMemory out_mem;
+    vkAllocateMemory(dev, &oai, NULL, &out_mem);
+    vkBindBufferMemory(dev, out, out_mem, 0);
+    VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandPool pool;
+    vkCreateCommandPool(dev, &cpi, NULL, &pool);
+    VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+                                       .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkCommandBuffer cb;
+    vkAllocateCommandBuffers(dev, &cai, &cb);
+    VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vkBeginCommandBuffer(cb, &cbi);
+    /* The buffer's pixels came from outside: kept through the move to a
+     * layout for copying (from the foreign queue family to this one). */
+    VkImageMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                               .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = 0,
+                               .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &in);
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {64, 32, 1}};
+    vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out, 1, &copy);
+    VkMemoryBarrier to_host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, NULL, 0,
+                         NULL);
+    vkEndCommandBuffer(cb);
+    VkQueue q;
+    vkGetDeviceQueue(dev, 0, 0, &q);
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+    vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(q);
+    uint8_t *got = NULL;
+    vkMapMemory(dev, out_mem, 0, VK_WHOLE_SIZE, 0, (void **)&got);
+    int right_place = got && memcmp(got + (5 * 64 + 3) * 4, left, 4) == 0 && memcmp(got + (20 * 64 + 50) * 4, right, 4) == 0;
+    CHECK(right_place, "the image holds the buffer's pixels (%02x%02x%02x %02x%02x%02x)", got ? got[(5 * 64 + 3) * 4] : 0,
+          got ? got[(5 * 64 + 3) * 4 + 1] : 0, got ? got[(5 * 64 + 3) * 4 + 2] : 0, got ? got[(20 * 64 + 50) * 4] : 0,
+          got ? got[(20 * 64 + 50) * 4 + 1] : 0, got ? got[(20 * 64 + 50) * 4 + 2] : 0);
+
+    /* An image whose size isn't the buffer's: refused. */
+    ii.extent = (VkExtent3D){32, 32, 1};
+    VkImage small;
+    vkCreateImage(dev, &ii, NULL, &small);
+    ded.image = small;
+    imp.fd = dup(dmabuf);
+    VkDeviceMemory none = VK_NULL_HANDLE;
+    r = vkAllocateMemory(dev, &mai, NULL, &none);
+    CHECK(r == VK_ERROR_INVALID_EXTERNAL_HANDLE, "an image of another size: refused (%d)", r);
+    close(imp.fd);
+    vkDestroyImage(dev, small, NULL);
+
+    vkDestroyCommandPool(dev, pool, NULL);
+    vkDestroyBuffer(dev, out, NULL);
+    vkFreeMemory(dev, out_mem, NULL);
+    vkDestroyImage(dev, image, NULL);
+    vkFreeMemory(dev, memory, NULL);
+    vkDestroyDevice(dev, NULL);
+    vkDestroyInstance(inst, NULL);
+    close(dmabuf);
+    if (imported)
+        *imported = imported_before;
+}
+
 static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
 {
     printf("Vulkan windows\n");
@@ -1054,6 +1320,7 @@ int main(void)
     wl_display_roundtrip(display);
     struct wl_surface *surface = wl_compositor_create_surface(g_compositor);
     if (getenv("VULKAN_WINDOW_TEST")) {
+        vulkan_dmabuf();
         vulkan_app(display, surface);
         wl_surface_destroy(surface);
         wl_display_roundtrip(display);
