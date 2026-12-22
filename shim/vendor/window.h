@@ -55,8 +55,9 @@ void cham_window_put_buffer(void *ahb);
  * cham_bo_handle_close() and cham_bo_unref(); NULL on failure. */
 struct cham_bo;
 struct cham_bo *cham_window_share_buffer(void *ahb, uint32_t *handle);
-/* An Android buffer's size in pixels: 0, or -1 without Android's buffers. */
-int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height);
+/* An Android buffer's size in pixels and its rows' length in bytes: 0, or -1
+ * without Android's buffers. */
+int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height, uint32_t *pitch);
 /* Shows one as the window's next frame. fence: the end of the GPU's work on
  * it (taken over), or -1; callback, width, height as for commit. 0 or -1. */
 int cham_window_show(struct cham_window *w, void *ahb, int fence, int callback, int *width, int *height);

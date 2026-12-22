@@ -61,12 +61,18 @@ HAND = {
     "vkGetImageMemoryRequirements2KHR", "vkGetDeviceImageMemoryRequirements",
     "vkGetDeviceImageMemoryRequirementsKHR", "vkBindImageMemory", "vkBindImageMemory2", "vkBindImageMemory2KHR",
     "vkGetMemoryFdPropertiesKHR", "vkAllocateMemory", "vkGetMemoryFdKHR", "vkFreeMemory",
+    # ...and their layout named by a DRM format modifier.
+    "vkGetPhysicalDeviceFormatProperties2", "vkGetPhysicalDeviceFormatProperties2KHR",
+    "vkGetImageSubresourceLayout", "vkGetImageSubresourceLayout2", "vkGetImageSubresourceLayout2KHR",
+    "vkGetImageSubresourceLayout2EXT", "vkGetDeviceImageSubresourceLayout", "vkGetDeviceImageSubresourceLayoutKHR",
 }
-# Functions of this driver alone, from a platform's header (their prototypes
-# are in vulkan.h): Android has none by these names.
+# Functions of this driver alone (their prototypes are in vulkan.h), from a
+# platform's header, which Android has none of by these names, or of an
+# extension that is this driver's own.
 OWN = {"vkCreateWaylandSurfaceKHR": "INSTANCE", "vkGetPhysicalDeviceWaylandPresentationSupportKHR": "PHYSICAL",
        "vkCreateXcbSurfaceKHR": "INSTANCE", "vkGetPhysicalDeviceXcbPresentationSupportKHR": "PHYSICAL",
-       "vkCreateXlibSurfaceKHR": "INSTANCE", "vkGetPhysicalDeviceXlibPresentationSupportKHR": "PHYSICAL"}
+       "vkCreateXlibSurfaceKHR": "INSTANCE", "vkGetPhysicalDeviceXlibPresentationSupportKHR": "PHYSICAL",
+       "vkGetImageDrmFormatModifierPropertiesEXT": "DEVICE"}
 # Extensions with all their functions here, but listed by vulkan.c only where
 # windows can be shown.
 WINDOWS = {"VK_KHR_surface", "VK_KHR_swapchain"}

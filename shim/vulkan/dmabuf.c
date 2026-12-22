@@ -19,8 +19,12 @@
  *   - before the image is bound, Android's drivers can't tell what memory
  *     it needs (they answer 0 bytes): this file answers instead, and the
  *     import then takes the Android buffer's own size and memory type.
+ *
+ * A dmabuf's pixels are found by its DRM format modifier
+ * (VK_EXT_image_drm_format_modifier), of which LINEAR is known here.
  */
 #define _GNU_SOURCE
+#include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -43,8 +47,9 @@ struct AHardwareBuffer;
 #define AHB_EXTENSION "VK_ANDROID_external_memory_android_hardware_buffer"
 #define FOREIGN_EXTENSION "VK_EXT_queue_family_foreign"
 #define DMABUF_EXTENSION "VK_EXT_external_memory_dma_buf"
+#define MODIFIER_EXTENSION "VK_EXT_image_drm_format_modifier"
 
-/* An image the program made for dmabuf memory, until it is bound. */
+/* An image the program made for dmabuf memory. */
 struct dmabuf_image {
     VkImage image;
     VkFormat format;
@@ -52,6 +57,8 @@ struct dmabuf_image {
     VkImageUsageFlags usage;
     int plain; /* 2D, one level, one layer, one sample: what a session buffer holds */
     int bound;
+    int modifier;       /* made with a DRM format modifier, so a program may ask its row length: */
+    VkDeviceSize pitch; /* in bytes; 0: not known yet */
     struct dmabuf_image *next;
 };
 
@@ -80,8 +87,8 @@ static void *out_chain(void *chain, VkStructureType type)
     return NULL;
 }
 
-/* A structure of a create call's chain taken out and `mine` put in its
- * place for the driver's call: the copy of the first structure (`first`, a
+/* A structure of a create call's chain taken out and `mine` (NULL: nothing)
+ * put in its place for the driver's call: the copy of the first structure (`first`, a
  * pointer to its pNext) points to it, or the structure before it, which may
  * be the program's, until splice_out(). */
 struct splice {
@@ -91,17 +98,21 @@ struct splice {
 
 static void splice_in(const void **first, const void *old, void *mine, struct splice *s)
 {
-    ((VkBaseInStructure *)mine)->pNext = ((const VkBaseInStructure *)old)->pNext;
+    const void *instead = ((const VkBaseInStructure *)old)->pNext;
+    if (mine) {
+        ((VkBaseInStructure *)mine)->pNext = instead;
+        instead = mine;
+    }
     s->before = NULL;
     s->theirs = old;
     if (*first == old) {
-        *first = mine;
+        *first = instead;
         return;
     }
     for (const VkBaseInStructure *b = *first; b; b = b->pNext) {
         if (b->pNext == old) {
             s->before = (VkBaseInStructure *)b;
-            s->before->pNext = mine;
+            s->before->pNext = instead;
             return;
         }
     }
@@ -140,9 +151,17 @@ int cham_dmabuf_offered(struct physical *p)
              (all = malloc((n + 1) * sizeof *all)) &&
              INST_FN(&p->o, vkEnumerateDeviceExtensionProperties)(p->o.real, NULL, &n, all) == VK_SUCCESS &&
              listed(all, n, AHB_EXTENSION) && listed(all, n, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    /* The modifiers' extension builds on this one, part of Vulkan 1.2. */
+    int lists = ok && (VK_API_VERSION_MINOR(props.apiVersion) >= 2 ||
+                       listed(all, n, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME));
     free(all);
-    __atomic_store_n(&p->dmabuf, ok ? 1 : -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->dmabuf, lists ? 2 : ok ? 1 : -1, __ATOMIC_RELEASE);
     return ok;
+}
+
+int cham_modifiers_offered(struct physical *p)
+{
+    return cham_dmabuf_offered(p) && __atomic_load_n(&p->dmabuf, __ATOMIC_RELAXED) == 2;
 }
 
 uint32_t cham_dmabuf_device_extensions(struct physical *p, const char **names, uint32_t count)
@@ -152,7 +171,7 @@ uint32_t cham_dmabuf_device_extensions(struct physical *p, const char **names, u
     for (uint32_t i = 0; i < count; i++) {
         if (strcmp(names[i], DMABUF_EXTENSION) == 0)
             asked = 1; /* this driver's own, never Android's driver's */
-        else
+        else if (strcmp(names[i], MODIFIER_EXTENSION) != 0) /* so is this one */
             names[kept++] = names[i];
     }
     if (!asked || !cham_dmabuf_offered(p))
@@ -237,23 +256,145 @@ static int kind_of(VkFormat format, enum cham_buffer_kind *kind)
     }
 }
 
+/* DRM format modifiers name a layout of pixels that programs and devices agree
+ * on. The one offered is LINEAR, plain rows: an Android buffer's other
+ * layouts have no name a program could know. A dmabuf's image with it is
+ * made as Android's own (optimal tiling): the driver takes the layout from
+ * the buffer then, also for a buffer handed over without naming one, which
+ * programs take for plain rows. Any other image with it is a linear one. */
+static VkImageTiling tiling_for(VkImageTiling tiling, int dmabuf)
+{
+    if (tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+        return tiling;
+    return dmabuf ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
+}
+
+/* What an image of plain rows can be used for (0: the format has none):
+ * both kinds of image above can, and the driver takes buffers of it. */
+static VkFormatFeatureFlags linear_features(struct physical *p, VkFormat format, const VkFormatProperties *props)
+{
+    VkFormatFeatureFlags features = props->linearTilingFeatures & props->optimalTilingFeatures;
+    if (!(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+        return 0;
+    VkPhysicalDeviceExternalImageFormatInfo ahb = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, .handleType = AHB};
+    VkPhysicalDeviceImageFormatInfo2 info = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                                             .pNext = &ahb, .format = format, .type = VK_IMAGE_TYPE_2D,
+                                             .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
+    VkExternalImageFormatProperties ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+    VkImageFormatProperties2 out = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext};
+    if (INST_FN(&p->o, vkGetPhysicalDeviceImageFormatProperties2)(p->o.real, &info, &out) != VK_SUCCESS ||
+        !(ext.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT))
+        return 0;
+    return features;
+}
+
+static void format_properties(struct physical *p, PFN_vkGetPhysicalDeviceFormatProperties2 real, VkFormat format,
+                              VkFormatProperties2 *props)
+{
+    VkDrmFormatModifierPropertiesListEXT *list =
+        out_chain(props->pNext, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
+    VkDrmFormatModifierPropertiesList2EXT *list2 =
+        out_chain(props->pNext, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
+    if ((!list && !list2) || !cham_modifiers_offered(p)) {
+        real(p->o.real, format, props);
+        return;
+    }
+    /* Answered here: Android's driver, which may know the extension, would
+     * name layouts of its own. */
+    const void *chain = props->pNext;
+    struct splice s, s2;
+    if (list)
+        splice_in(&chain, list, NULL, &s);
+    if (list2)
+        splice_in(&chain, list2, NULL, &s2);
+    void *theirs = props->pNext;
+    props->pNext = (void *)chain;
+    real(p->o.real, format, props);
+    props->pNext = theirs;
+    if (list2)
+        splice_out(&s2);
+    if (list)
+        splice_out(&s);
+    VkFormatFeatureFlags features = linear_features(p, format, &props->formatProperties);
+    uint32_t n = features ? 1 : 0;
+    if (list) {
+        if (list->pDrmFormatModifierProperties) {
+            list->drmFormatModifierCount = list->drmFormatModifierCount < n ? list->drmFormatModifierCount : n;
+            if (list->drmFormatModifierCount)
+                list->pDrmFormatModifierProperties[0] =
+                    (VkDrmFormatModifierPropertiesEXT){DRM_FORMAT_MOD_LINEAR, 1, features};
+        } else {
+            list->drmFormatModifierCount = n;
+        }
+    }
+    if (list2) {
+        if (list2->pDrmFormatModifierProperties) {
+            list2->drmFormatModifierCount = list2->drmFormatModifierCount < n ? list2->drmFormatModifierCount : n;
+            if (list2->drmFormatModifierCount)
+                list2->pDrmFormatModifierProperties[0] =
+                    (VkDrmFormatModifierProperties2EXT){DRM_FORMAT_MOD_LINEAR, 1, features};
+        } else {
+            list2->drmFormatModifierCount = n;
+        }
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format,
+                                                                    VkFormatProperties2 *pFormatProperties)
+{
+    struct physical *p = (struct physical *)physicalDevice;
+    format_properties(p, INST_FN(&p->o, vkGetPhysicalDeviceFormatProperties2), format, pFormatProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice physicalDevice,
+                                                                       VkFormat format,
+                                                                       VkFormatProperties2 *pFormatProperties)
+{
+    struct physical *p = (struct physical *)physicalDevice;
+    format_properties(p, INST_FN(&p->o, vkGetPhysicalDeviceFormatProperties2KHR), format, pFormatProperties);
+}
+
 static VkResult format_properties2(struct physical *p, PFN_vkGetPhysicalDeviceImageFormatProperties2 real,
                                    const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *props)
 {
     const VkPhysicalDeviceExternalImageFormatInfo *external =
         in_chain(info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
-    if (!external || external->handleType != DMABUF)
-        return real(p->o.real, info, props);
-    if (!cham_dmabuf_offered(p) || info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-        info->type != VK_IMAGE_TYPE_2D)
+    int dmabuf = external && external->handleType == DMABUF;
+    VkPhysicalDeviceImageFormatInfo2 mine = *info;
+    struct splice named;
+    const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modifier = NULL;
+    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        modifier = in_chain(info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+        VkFormatProperties plain;
+        INST_FN(&p->o, vkGetPhysicalDeviceFormatProperties)(p->o.real, info->format, &plain);
+        /* A question that names none (Khronos's validation layer asks so) is
+         * of the only one there is. */
+        if (!cham_modifiers_offered(p) || (modifier && modifier->drmFormatModifier != DRM_FORMAT_MOD_LINEAR) ||
+            info->type != VK_IMAGE_TYPE_2D || !linear_features(p, info->format, &plain))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        mine.tiling = tiling_for(info->tiling, dmabuf);
+    }
+    if (!dmabuf) {
+        if (modifier)
+            splice_in(&mine.pNext, modifier, NULL, &named);
+        VkResult result = real(p->o.real, &mine, props);
+        if (modifier)
+            splice_out(&named);
+        return result;
+    }
+    if (!cham_dmabuf_offered(p) || info->type != VK_IMAGE_TYPE_2D)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     /* What Android's driver says of its own buffers is what holds. */
-    VkPhysicalDeviceImageFormatInfo2 mine = *info;
     VkPhysicalDeviceExternalImageFormatInfo ahb = *external;
     ahb.handleType = AHB;
     struct splice s;
     splice_in(&mine.pNext, external, &ahb, &s);
+    if (modifier)
+        splice_in(&mine.pNext, modifier, NULL, &named);
     VkResult result = real(p->o.real, &mine, props);
+    if (modifier)
+        splice_out(&named);
     splice_out(&s);
     VkExternalImageFormatProperties *ext = out_chain(props->pNext, VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
     if (result == VK_SUCCESS && ext) {
@@ -334,28 +475,95 @@ static struct dmabuf_image *image_find_locked(struct device *dev, VkImage image)
     return im;
 }
 
+/* An image to be made, as Android's driver is asked for it: a dmabuf's with
+ * the Android buffer's handle type, one with a modifier without it (above).
+ * The program's own chain is as it was after translate_done(). */
+struct translated {
+    VkImageCreateInfo info;
+    int dmabuf, modifier;
+    VkDeviceSize pitch; /* the row length the program names, or 0 */
+    VkExternalMemoryImageCreateInfo ahb;
+    struct splice external, named;
+    int named_one;
+};
+
+static VkResult translate(struct device *dev, const VkImageCreateInfo *info, struct translated *t)
+{
+    *t = (struct translated){.info = *info, .modifier = info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT};
+    const VkExternalMemoryImageCreateInfo *external =
+        in_chain(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+    t->dmabuf = external && (external->handleTypes & DMABUF) && dev->dmabuf.ok;
+    const void *named = NULL;
+    if (t->modifier) {
+        const VkImageDrmFormatModifierListCreateInfoEXT *list =
+            in_chain(info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+        const VkImageDrmFormatModifierExplicitCreateInfoEXT *one =
+            in_chain(info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+        int linear = one && one->drmFormatModifier == DRM_FORMAT_MOD_LINEAR;
+        for (uint32_t i = 0; list && !one && i < list->drmFormatModifierCount; i++)
+            linear |= list->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR;
+        if (!linear)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        if (one) {
+            if (one->drmFormatModifierPlaneCount != 1 || one->pPlaneLayouts[0].offset != 0)
+                return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+            t->pitch = one->pPlaneLayouts[0].rowPitch;
+        }
+        named = one ? (const void *)one : list;
+    }
+    t->info.tiling = tiling_for(info->tiling, t->dmabuf);
+    if (t->dmabuf) {
+        t->ahb = *external;
+        t->ahb.handleTypes = AHB;
+        splice_in(&t->info.pNext, external, &t->ahb, &t->external);
+    }
+    if (named) {
+        splice_in(&t->info.pNext, named, NULL, &t->named);
+        t->named_one = 1;
+    }
+    return VK_SUCCESS;
+}
+
+static void translate_done(struct translated *t)
+{
+    if (t->named_one)
+        splice_out(&t->named);
+    if (t->dmabuf)
+        splice_out(&t->external);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
                                                  const VkAllocationCallbacks *pAllocator, VkImage *pImage)
 {
     struct device *dev = (struct device *)device;
-    const VkExternalMemoryImageCreateInfo *external =
-        in_chain(pCreateInfo->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
-    if (!external || !(external->handleTypes & DMABUF) || !dev->dmabuf.ok)
-        return DEV_FN(&dev->o, vkCreateImage)(dev->o.real, pCreateInfo, pAllocator, pImage);
-    struct dmabuf_image *im = calloc(1, sizeof *im);
-    if (!im)
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    VkImageCreateInfo mine = *pCreateInfo;
-    VkExternalMemoryImageCreateInfo ahb = *external;
-    ahb.handleTypes = AHB;
-    struct splice s;
-    splice_in(&mine.pNext, external, &ahb, &s);
-    VkResult result = DEV_FN(&dev->o, vkCreateImage)(dev->o.real, &mine, pAllocator, pImage);
-    splice_out(&s);
+    struct translated t;
+    VkResult result = translate(dev, pCreateInfo, &t);
+    if (result != VK_SUCCESS)
+        return result;
+    struct dmabuf_image *im = t.dmabuf ? calloc(1, sizeof *im) : NULL;
+    result = t.dmabuf && !im ? VK_ERROR_OUT_OF_HOST_MEMORY
+                             : DEV_FN(&dev->o, vkCreateImage)(dev->o.real, &t.info, pAllocator, pImage);
+    translate_done(&t);
     if (result != VK_SUCCESS) {
         free(im);
         return result;
     }
+    if (!t.dmabuf) {
+        /* A linear image has the driver's row length, or it isn't made. */
+        if (t.pitch) {
+            VkImageSubresource whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+            VkSubresourceLayout layout;
+            DEV_FN(&dev->o, vkGetImageSubresourceLayout)(dev->o.real, *pImage, &whole, &layout);
+            if (layout.rowPitch != t.pitch) {
+                DEV_FN(&dev->o, vkDestroyImage)(dev->o.real, *pImage, pAllocator);
+                *pImage = VK_NULL_HANDLE;
+                return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+            }
+        }
+        return VK_SUCCESS;
+    }
+    im->modifier = t.modifier;
+    im->pitch = t.pitch;
     im->image = *pImage;
     im->format = pCreateInfo->format;
     im->extent = pCreateInfo->extent;
@@ -478,15 +686,20 @@ VKAPI_ATTR void VKAPI_CALL cham_vkGetImageMemoryRequirements2KHR(VkDevice device
 static void device_needs(struct device *dev, PFN_vkGetDeviceImageMemoryRequirements real,
                          const VkDeviceImageMemoryRequirements *info, VkMemoryRequirements2 *out)
 {
-    const VkImageCreateInfo *image = info->pCreateInfo;
-    const VkExternalMemoryImageCreateInfo *external =
-        image ? in_chain(image->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) : NULL;
-    if (external && (external->handleTypes & DMABUF) && dev->dmabuf.ok) {
-        needs(dev, image->format, image->extent, &out->memoryRequirements);
-        dedicated_only(out);
+    struct translated t;
+    if (translate(dev, info->pCreateInfo, &t) != VK_SUCCESS) { /* no such image can be made */
+        out->memoryRequirements = (VkMemoryRequirements){0};
         return;
     }
-    real(dev->o.real, info, out);
+    if (t.dmabuf) {
+        needs(dev, t.info.format, t.info.extent, &out->memoryRequirements);
+        dedicated_only(out);
+    } else {
+        VkDeviceImageMemoryRequirements mine = *info;
+        mine.pCreateInfo = &t.info;
+        real(dev->o.real, &mine, out);
+    }
+    translate_done(&t);
 }
 
 VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceImageMemoryRequirements(VkDevice device,
@@ -548,6 +761,146 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindImageMemory2KHR(VkDevice device, uint3
 {
     struct device *dev = (struct device *)device;
     return bind2(dev, DEV_FN(&dev->o, vkBindImageMemory2KHR), bindInfoCount, pBindInfos);
+}
+
+/* ---- where an image's pixels lie ---- */
+
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetImageDrmFormatModifierPropertiesEXT(
+    VkDevice device, VkImage image, VkImageDrmFormatModifierPropertiesEXT *pProperties)
+{
+    (void)device;
+    (void)image; /* made with a modifier, or it may not be asked */
+    pProperties->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+    return VK_SUCCESS;
+}
+
+/* The row length of a buffer made for such an image: Android's allocator
+ * decides it, so one is made to see. */
+static VkDeviceSize usual_pitch(VkFormat format, VkExtent3D extent)
+{
+    enum cham_buffer_kind kind;
+    uint32_t width, height, pitch = extent.width * bytes_per_pixel(format);
+    void *ahb = kind_of(format, &kind) ? cham_window_new_buffer((int)extent.width, (int)extent.height, kind, 0) : NULL;
+    if (ahb)
+        cham_window_buffer_size(ahb, &width, &height, &pitch);
+    cham_window_put_buffer(ahb);
+    return pitch;
+}
+
+/* A dmabuf image's layout into *out if it was made with a modifier (its
+ * driver's image is Android's own, of which the driver doesn't say): 1, or 0
+ * for any other image. */
+static int modifier_layout(struct device *dev, VkImage image, VkSubresourceLayout *out)
+{
+    if (!__atomic_load_n(&dev->dmabuf.images, __ATOMIC_RELAXED))
+        return 0;
+    pthread_mutex_lock(&dev->lock);
+    struct dmabuf_image *im = image_find_locked(dev, image);
+    struct dmabuf_image copy = im ? *im : (struct dmabuf_image){0};
+    pthread_mutex_unlock(&dev->lock);
+    if (!copy.modifier)
+        return 0;
+    if (!copy.pitch) { /* asked before there is a buffer */
+        copy.pitch = usual_pitch(copy.format, copy.extent);
+        pthread_mutex_lock(&dev->lock);
+        if ((im = image_find_locked(dev, image)) && !im->pitch)
+            im->pitch = copy.pitch;
+        pthread_mutex_unlock(&dev->lock);
+    }
+    *out = (VkSubresourceLayout){.size = copy.pitch * copy.extent.height, .rowPitch = copy.pitch};
+    return 1;
+}
+
+/* An image with a modifier is asked by its memory plane, which the linear
+ * image of the driver has as its colour. */
+static VkImageAspectFlags aspect_for(VkImageAspectFlags aspect)
+{
+    return aspect == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT ? VK_IMAGE_ASPECT_COLOR_BIT : aspect;
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetImageSubresourceLayout(VkDevice device, VkImage image,
+                                                           const VkImageSubresource *pSubresource,
+                                                           VkSubresourceLayout *pLayout)
+{
+    struct device *dev = (struct device *)device;
+    if (modifier_layout(dev, image, pLayout))
+        return;
+    VkImageSubresource mine = *pSubresource;
+    mine.aspectMask = aspect_for(mine.aspectMask);
+    DEV_FN(&dev->o, vkGetImageSubresourceLayout)(dev->o.real, image, &mine, pLayout);
+}
+
+static void layout2(struct device *dev, PFN_vkGetImageSubresourceLayout2 real, VkImage image,
+                    const VkImageSubresource2 *subresource, VkSubresourceLayout2 *layout)
+{
+    if (modifier_layout(dev, image, &layout->subresourceLayout))
+        return;
+    VkImageSubresource2 mine = *subresource;
+    mine.imageSubresource.aspectMask = aspect_for(mine.imageSubresource.aspectMask);
+    real(dev->o.real, image, &mine, layout);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetImageSubresourceLayout2(VkDevice device, VkImage image,
+                                                            const VkImageSubresource2 *pSubresource,
+                                                            VkSubresourceLayout2 *pLayout)
+{
+    struct device *dev = (struct device *)device;
+    layout2(dev, DEV_FN(&dev->o, vkGetImageSubresourceLayout2), image, pSubresource, pLayout);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetImageSubresourceLayout2KHR(VkDevice device, VkImage image,
+                                                               const VkImageSubresource2 *pSubresource,
+                                                               VkSubresourceLayout2 *pLayout)
+{
+    struct device *dev = (struct device *)device;
+    layout2(dev, DEV_FN(&dev->o, vkGetImageSubresourceLayout2KHR), image, pSubresource, pLayout);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetImageSubresourceLayout2EXT(VkDevice device, VkImage image,
+                                                               const VkImageSubresource2 *pSubresource,
+                                                               VkSubresourceLayout2 *pLayout)
+{
+    struct device *dev = (struct device *)device;
+    layout2(dev, DEV_FN(&dev->o, vkGetImageSubresourceLayout2EXT), image, pSubresource, pLayout);
+}
+
+/* The same, asked of an image not made yet. */
+static void device_layout(struct device *dev, PFN_vkGetDeviceImageSubresourceLayout real,
+                          const VkDeviceImageSubresourceInfo *info, VkSubresourceLayout2 *layout)
+{
+    struct translated t;
+    if (translate(dev, info->pCreateInfo, &t) != VK_SUCCESS) {
+        layout->subresourceLayout = (VkSubresourceLayout){0};
+        return;
+    }
+    if (t.dmabuf && t.modifier) {
+        VkDeviceSize pitch = t.pitch ? t.pitch : usual_pitch(t.info.format, t.info.extent);
+        layout->subresourceLayout = (VkSubresourceLayout){.size = pitch * t.info.extent.height, .rowPitch = pitch};
+    } else {
+        VkImageSubresource2 subresource = *info->pSubresource;
+        subresource.imageSubresource.aspectMask = aspect_for(subresource.imageSubresource.aspectMask);
+        VkDeviceImageSubresourceInfo mine = *info;
+        mine.pCreateInfo = &t.info;
+        mine.pSubresource = &subresource;
+        real(dev->o.real, &mine, layout);
+    }
+    translate_done(&t);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceImageSubresourceLayout(VkDevice device,
+                                                                 const VkDeviceImageSubresourceInfo *pInfo,
+                                                                 VkSubresourceLayout2 *pLayout)
+{
+    struct device *dev = (struct device *)device;
+    device_layout(dev, DEV_FN(&dev->o, vkGetDeviceImageSubresourceLayout), pInfo, pLayout);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetDeviceImageSubresourceLayoutKHR(VkDevice device,
+                                                                    const VkDeviceImageSubresourceInfo *pInfo,
+                                                                    VkSubresourceLayout2 *pLayout)
+{
+    struct device *dev = (struct device *)device;
+    device_layout(dev, DEV_FN(&dev->o, vkGetDeviceImageSubresourceLayoutKHR), pInfo, pLayout);
 }
 
 /* ---- memory ---- */
@@ -654,6 +1007,22 @@ static VkResult bring_in(struct device *dev, const VkMemoryAllocateInfo *info, V
     return DEV_FN(&dev->o, vkAllocateMemory)(dev->o.real, &mine, allocator, memory);
 }
 
+/* The buffer an image got has rows of `pitch` bytes: 1 if they are as long as
+ * the program named, or was told. */
+static int pitch_is(struct device *dev, const struct dmabuf_image *image, uint32_t pitch)
+{
+    if (!image->modifier || image->pitch == pitch)
+        return 1;
+    if (image->pitch)
+        return 0;
+    pthread_mutex_lock(&dev->lock);
+    struct dmabuf_image *im = image_find_locked(dev, image->image);
+    if (im)
+        im->pitch = pitch;
+    pthread_mutex_unlock(&dev->lock);
+    return 1;
+}
+
 static void memory_add(struct device *dev, struct dmabuf_memory *m, VkDeviceMemory memory)
 {
     m->memory = memory;
@@ -678,11 +1047,16 @@ static VkResult import_dmabuf(struct device *dev, const VkMemoryAllocateInfo *in
         refused_once("import", "the dma-buf is no buffer of the session's");
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
-    uint32_t width = 0, height = 0;
-    if (cham_window_buffer_size(ahb, &width, &height) != 0 || width != image.extent.width ||
+    uint32_t width = 0, height = 0, pitch = 0;
+    if (cham_window_buffer_size(ahb, &width, &height, &pitch) != 0 || width != image.extent.width ||
         height != image.extent.height) {
         cham_buffer_ahb_release(held);
         refused_once("import", "the image's size isn't the buffer's");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (!pitch_is(dev, &image, pitch)) {
+        cham_buffer_ahb_release(held);
+        refused_once("import", "the row length named for the image isn't the buffer's");
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
     struct dmabuf_memory *m = NULL;
@@ -736,6 +1110,13 @@ static VkResult export_dmabuf(struct device *dev, const VkMemoryAllocateInfo *in
         cham_window_put_buffer(ahb);
         free(m);
         refused_once("export", "no buffer could be made and shared with the session");
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    uint32_t width, height, pitch = 0;
+    if (cham_window_buffer_size(ahb, &width, &height, &pitch) != 0 || !pitch_is(dev, &image, pitch)) {
+        cham_window_put_buffer(ahb);
+        memory_forget(m);
+        refused_once("export", "the phone's allocator makes rows of another length than the image was given");
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     VkResult result = bring_in(dev, info, image.image, ahb, allocator, memory);

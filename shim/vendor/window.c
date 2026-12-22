@@ -293,6 +293,7 @@ typedef struct ANativeWindow ANativeWindow;
 /* Not one of the formats the NDK names, but Android's allocator makes it
  * (HAL_PIXEL_FORMAT_BGRA_8888), as for the session's ARGB8888 buffers. */
 #define AHB_FORMAT_B8G8R8A8 5
+#define AHB_FORMAT_R16G16B16A16_FLOAT 0x16
 #define AHB_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
 #define AHB_USAGE_GPU_COLOR_OUTPUT (1ULL << 9)
 #define AHB_USAGE_GPU_DATA_BUFFER (1ULL << 24)
@@ -1458,7 +1459,7 @@ struct cham_bo *cham_window_share_buffer(void *ahb, uint32_t *handle)
     return share_buffer(ahb, android.get_native_handle(ahb), &desc, format, handle);
 }
 
-int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height)
+int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height, uint32_t *pitch)
 {
     if (!ahb || !load_android())
         return -1;
@@ -1466,6 +1467,9 @@ int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height)
     android.describe(ahb, &desc);
     *width = desc.width;
     *height = desc.height;
+    *pitch = pitch_of(&desc);
+    if (desc.format == AHB_FORMAT_R16G16B16A16_FLOAT)
+        *pitch *= 2;
     return 0;
 }
 

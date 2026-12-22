@@ -510,6 +510,7 @@ static struct brought {
     VkSubresourceLayout layout;
     uint32_t width, height;
     VkFormat format;
+    int optimal;
 } g_brought[BROUGHT_MAX];
 static pthread_mutex_t g_brought_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -581,10 +582,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device, const VkImag
         fprintf(stderr, "fake_android_vulkan: an Android buffer's image with more in its chain\n");
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    if (info->tiling != VK_IMAGE_TILING_LINEAR) {
-        /* Chameleon's buffers are plain rows of pixels: drivers that can't
-         * read gralloc's own layouts draw black into anything else. */
-        fprintf(stderr, "fake_android_vulkan: an Android buffer's image that is not linear\n");
+    if (info->tiling != VK_IMAGE_TILING_LINEAR && info->tiling != VK_IMAGE_TILING_OPTIMAL) {
+        fprintf(stderr, "fake_android_vulkan: an Android buffer's image of tiling %d\n", info->tiling);
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     VkImageCreateInfo mine = *info;
@@ -602,12 +601,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device, const VkImag
     for (int i = 0; i < BROUGHT_MAX; i++) {
         if (!g_brought[i].image) {
             g_brought[i] = (struct brought){.device = device, .image = *image, .width = info->extent.width,
-                                            .height = info->extent.height, .format = info->format};
+                                            .height = info->extent.height, .format = info->format,
+                                            .optimal = info->tiling == VK_IMAGE_TILING_OPTIMAL};
             break;
         }
     }
     pthread_mutex_unlock(&g_brought_lock);
     return VK_SUCCESS;
+}
+
+/* Where the pixels of an Android buffer's image in Android's own tiling lie,
+ * a driver doesn't say. */
+static VKAPI_ATTR void VKAPI_CALL subresource_layout(VkDevice device, VkImage image, const VkImageSubresource *sub,
+                                                    VkSubresourceLayout *layout)
+{
+    int optimal = 0;
+    pthread_mutex_lock(&g_brought_lock);
+    for (int i = 0; i < BROUGHT_MAX; i++)
+        optimal |= g_brought[i].image == image && g_brought[i].optimal;
+    pthread_mutex_unlock(&g_brought_lock);
+    if (optimal || sub->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) {
+        fprintf(stderr, "fake_android_vulkan: asked for the layout of an image that has none to tell\n");
+        *layout = (VkSubresourceLayout){0};
+        return;
+    }
+    DEVICE_FN(device, vkGetImageSubresourceLayout)(device, image, sub, layout);
 }
 
 static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image, const VkAllocationCallbacks *allocator)
@@ -655,6 +673,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkM
     if (desc.width != b->width || desc.height != b->height) {
         fprintf(stderr, "fake_android_vulkan: a %ux%u buffer for a %ux%u image\n", desc.width, desc.height,
                 b->width, b->height);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (!(desc.usage & 0xff)) {
+        /* Made for no CPU, a buffer isn't plain rows of pixels: drivers that
+         * can't read gralloc's own layouts draw black into it. */
+        fprintf(stderr, "fake_android_vulkan: a buffer that is not plain rows of pixels\n");
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
     int bgra = b->format == VK_FORMAT_B8G8R8A8_UNORM || b->format == VK_FORMAT_B8G8R8A8_SRGB;
@@ -793,6 +817,7 @@ static PFN_vkVoidFunction own_device_function(const char *name)
         {"vkAcquireNextImageKHR", (PFN_vkVoidFunction)acquire_image},
         {"vkQueuePresentKHR", (PFN_vkVoidFunction)queue_present},
         {"vkCreateImage", (PFN_vkVoidFunction)create_image},
+        {"vkGetImageSubresourceLayout", (PFN_vkVoidFunction)subresource_layout},
         {"vkDestroyImage", (PFN_vkVoidFunction)destroy_image},
         {"vkAllocateMemory", (PFN_vkVoidFunction)allocate_memory},
         {"vkGetAndroidHardwareBufferPropertiesANDROID", (PFN_vkVoidFunction)ahb_properties},

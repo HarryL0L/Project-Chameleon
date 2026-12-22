@@ -782,6 +782,214 @@ static void vulkan_dmabuf_export(VkDevice dev, VkQueue q, VkCommandPool pool)
     }
 }
 
+/* The layout of a dmabuf by its DRM format modifier, as ANGLE, KWin and Mesa's
+ * zink ask for it: the format's modifiers, the image question with one, an
+ * import by the exact layout, and an export that asks where its pixels lie.
+ * dmabuf: the 64x32 buffer of vulkan_dmabuf(), `out` its read-back buffer. */
+static void vulkan_modifiers(VkPhysicalDevice phys, VkDevice dev, VkQueue q, VkCommandPool pool, int dmabuf,
+                             uint32_t stride, VkBuffer out, const uint8_t *got)
+{
+    printf("images with a DRM format modifier\n");
+    VkDrmFormatModifierPropertiesListEXT list = {.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
+    VkFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &list};
+    VkDrmFormatModifierPropertiesEXT mods[4] = {{.drmFormatModifier = 1}};
+    vkGetPhysicalDeviceFormatProperties2(phys, VK_FORMAT_R8G8B8A8_UNORM, &props);
+    uint32_t count = list.drmFormatModifierCount;
+    list.drmFormatModifierCount = 4;
+    list.pDrmFormatModifierProperties = mods;
+    vkGetPhysicalDeviceFormatProperties2(phys, VK_FORMAT_R8G8B8A8_UNORM, &props);
+    VkFormatFeatureFlags wanted = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                  VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    CHECK(count == 1 && list.drmFormatModifierCount == 1 && mods[0].drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
+              mods[0].drmFormatModifierPlaneCount == 1 &&
+              (mods[0].drmFormatModifierTilingFeatures & wanted) == wanted && props.pNext == &list,
+          "RGBA: LINEAR alone, one plane (%u, features 0x%x)", count, mods[0].drmFormatModifierTilingFeatures);
+    list.drmFormatModifierCount = 0;
+    vkGetPhysicalDeviceFormatProperties2(phys, VK_FORMAT_R8G8B8A8_UNORM, &props);
+    CHECK(list.drmFormatModifierCount == 0 && props.formatProperties.optimalTilingFeatures, "...none written where there is no room");
+    list.pDrmFormatModifierProperties = NULL;
+    list.drmFormatModifierCount = 7;
+    vkGetPhysicalDeviceFormatProperties2(phys, VK_FORMAT_B8G8R8A8_UNORM, &props);
+    CHECK(list.drmFormatModifierCount == (getenv("FAKE_NO_BGRA") ? 0 : 1),
+          "BGRA: %s", getenv("FAKE_NO_BGRA") ? "none, as the driver takes no such buffer" : "the same");
+
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT mi = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+        .drmFormatModifier = DRM_FORMAT_MOD_LINEAR, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkPhysicalDeviceExternalImageFormatInfo ei = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+                                                  .pNext = &mi,
+                                                  .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    VkPhysicalDeviceImageFormatInfo2 fi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                                           .pNext = &ei, .format = VK_FORMAT_R8G8B8A8_UNORM, .type = VK_IMAGE_TYPE_2D,
+                                           .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                           .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    VkExternalImageFormatProperties ep = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+    VkImageFormatProperties2 fp = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ep};
+    VkResult r = vkGetPhysicalDeviceImageFormatProperties2(phys, &fi, &fp);
+    CHECK(r == VK_SUCCESS &&
+              (ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) &&
+              (ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
+              ei.pNext == &mi, "a dmabuf's image by it: importable and exportable (%d)", r);
+    /* The same question with the two structures the other way round. */
+    fi.pNext = &mi;
+    mi.pNext = &ei;
+    ei.pNext = NULL;
+    r = vkGetPhysicalDeviceImageFormatProperties2(phys, &fi, &fp);
+    CHECK(r == VK_SUCCESS && mi.pNext == &ei && fi.pNext == &mi, "...in any order of the question's chain (%d)", r);
+    mi.drmFormatModifier = 0x0100000000000001; /* Intel's X tiling */
+    /* The layer refuses the question of a modifier it was not told of. */
+    if (!getenv("VK_INSTANCE_LAYERS")) {
+        r = vkGetPhysicalDeviceImageFormatProperties2(phys, &fi, &fp);
+        CHECK(r == VK_ERROR_FORMAT_NOT_SUPPORTED, "another device's modifier: no such image (%d)", r);
+    }
+
+    /* Imported by its layout, as ANGLE does. */
+    PFN_vkGetImageDrmFormatModifierPropertiesEXT which =
+        (PFN_vkGetImageDrmFormatModifierPropertiesEXT)vkGetDeviceProcAddr(dev, "vkGetImageDrmFormatModifierPropertiesEXT");
+    static const uint8_t left[4] = {0xf0, 0x30, 0x90, 0xff}, right[4] = {0x20, 0xc8, 0x60, 0xff};
+    for (int wrong = 1; wrong >= 0; wrong--) {
+        VkSubresourceLayout plane = {.rowPitch = wrong ? stride * 2 : stride};
+        VkImageDrmFormatModifierExplicitCreateInfoEXT one = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+            .drmFormatModifier = DRM_FORMAT_MOD_LINEAR, .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = &plane};
+        VkExternalMemoryImageCreateInfo ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                               .pNext = &one,
+                                               .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ext,
+                                .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                .extent = {64, 32, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImage image = VK_NULL_HANDLE;
+        r = vkCreateImage(dev, &ii, NULL, &image);
+        CHECK(r == VK_SUCCESS && ext.pNext == &one && ii.pNext == &ext, "an image by an exact layout, rows of %u bytes (%d)",
+              (unsigned)plane.rowPitch, r);
+        if (r != VK_SUCCESS)
+            return;
+        VkMemoryRequirements need;
+        vkGetImageMemoryRequirements(dev, image, &need);
+        VkMemoryDedicatedAllocateInfo ded = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = image};
+        VkImportMemoryFdInfoKHR imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .pNext = &ded,
+                                       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = dup(dmabuf)};
+        VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp,
+                                    .allocationSize = need.size,
+                                    .memoryTypeIndex = (uint32_t)__builtin_ctz(need.memoryTypeBits)};
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        r = vkAllocateMemory(dev, &mai, NULL, &memory);
+        if (wrong) {
+            CHECK(r == VK_ERROR_INVALID_EXTERNAL_HANDLE, "...the buffer's rows are shorter: the import is refused (%d)", r);
+            close(imp.fd);
+            vkDestroyImage(dev, image, NULL);
+            continue;
+        }
+        CHECK(r == VK_SUCCESS, "...the buffer's own: imported (%d)", r);
+        if (r != VK_SUCCESS)
+            return;
+        vkBindImageMemory(dev, image, memory, 0);
+        VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        VkCommandBuffer cb;
+        vkAllocateCommandBuffers(dev, &cai, &cb);
+        VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        vkBeginCommandBuffer(cb, &cbi);
+        vkCmdFillBuffer(cb, out, 0, VK_WHOLE_SIZE, 0);
+        VkMemoryBarrier filled = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+        VkImageMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                   .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                   .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = 0,
+                                   .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &filled, 0, NULL,
+                             1, &in);
+        VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {64, 32, 1}};
+        vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out, 1, &copy);
+        VkMemoryBarrier to_host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, NULL, 0,
+                             NULL);
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+        vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(q);
+        CHECK(memcmp(got + (5 * 64 + 3) * 4, left, 4) == 0 && memcmp(got + (20 * 64 + 50) * 4, right, 4) == 0,
+              "...it holds the buffer's pixels");
+        VkImageDrmFormatModifierPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
+                                                    .drmFormatModifier = 1};
+        CHECK(which && which(dev, image, &mp) == VK_SUCCESS && mp.drmFormatModifier == DRM_FORMAT_MOD_LINEAR,
+              "...and says its modifier is LINEAR");
+        vkFreeCommandBuffers(dev, pool, 1, &cb);
+        vkDestroyImage(dev, image, NULL);
+        vkFreeMemory(dev, memory, NULL);
+    }
+
+    /* To be handed out, any of the modifiers the program knows; where its
+     * pixels will lie is asked before there is memory, and holds after. And
+     * an image of this driver's alone. */
+    for (int shared = 1; shared >= 0; shared--) {
+        const uint64_t known[] = {0x0100000000000001, DRM_FORMAT_MOD_LINEAR};
+        VkImageDrmFormatModifierListCreateInfoEXT any = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+            .drmFormatModifierCount = 1, .pDrmFormatModifiers = known + 1};
+        if (!getenv("VK_INSTANCE_LAYERS")) {
+            any.drmFormatModifierCount = 2;
+            any.pDrmFormatModifiers = known;
+        }
+        VkExternalMemoryImageCreateInfo ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                               .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        any.pNext = shared ? &ext : NULL;
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &any,
+                                .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                .extent = {48, 16, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImage image = VK_NULL_HANDLE;
+        r = vkCreateImage(dev, &ii, NULL, &image);
+        if (r != VK_SUCCESS) {
+            CHECK(0, "an image by a list of modifiers (%d)", r);
+            return;
+        }
+        VkImageSubresource plane = {VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
+        VkSubresourceLayout before = {.offset = 9}, after = {.offset = 9};
+        vkGetImageSubresourceLayout(dev, image, &plane, &before);
+        if (!shared) {
+            CHECK(before.offset == 0 && before.rowPitch >= 48 * 4, "an image of the driver's alone: rows of %u bytes",
+                  (unsigned)before.rowPitch);
+            vkDestroyImage(dev, image, NULL);
+            break;
+        }
+        VkMemoryRequirements need;
+        vkGetImageMemoryRequirements(dev, image, &need);
+        VkMemoryDedicatedAllocateInfo ded = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = image};
+        VkExportMemoryAllocateInfo export = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = &ded,
+                                             .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &export,
+                                    .allocationSize = need.size,
+                                    .memoryTypeIndex = (uint32_t)__builtin_ctz(need.memoryTypeBits)};
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        r = vkAllocateMemory(dev, &mai, NULL, &memory);
+        if (r == VK_SUCCESS)
+            r = vkBindImageMemory(dev, image, memory, 0);
+        vkGetImageSubresourceLayout(dev, image, &plane, &after);
+        VkMemoryGetFdInfoKHR gi = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = memory,
+                                   .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        int fd = -1;
+        if (r == VK_SUCCESS)
+            r = ((PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryFdKHR"))(dev, &gi, &fd);
+        int (*pixels_fd)(int) = dlsym(RTLD_DEFAULT, "cham_test_pixels_fd");
+        int pixels = pixels_fd ? pixels_fd(fd) : -1;
+        off_t size = lseek(pixels, 0, SEEK_END);
+        CHECK(r == VK_SUCCESS && before.offset == 0 && size > 0 && before.rowPitch == (VkDeviceSize)size / 16 &&
+                  after.rowPitch == before.rowPitch && after.offset == 0,
+              "an image handed out: rows of %u bytes, said before and after, are the buffer's (%d, %lld bytes)",
+              (unsigned)before.rowPitch, r, (long long)size);
+        close(pixels);
+        close(fd);
+        vkDestroyImage(dev, image, NULL);
+        vkFreeMemory(dev, memory, NULL);
+    }
+}
+
 /* A session buffer's dmabuf taken into the card's Vulkan driver
  * (VK_EXT_external_memory_dma_buf), the way ANGLE, KWin or gamescope take a
  * client's buffer: an image made for dma-buf memory, its needs asked before
@@ -808,8 +1016,9 @@ static void vulkan_dmabuf(void)
     n = 256;
     vkEnumerateDeviceExtensionProperties(phys, NULL, &n, exts);
     CHECK(has_extension(exts, n, "VK_EXT_external_memory_dma_buf") && has_extension(exts, n, "VK_KHR_external_memory_fd") &&
+              has_extension(exts, n, "VK_EXT_image_drm_format_modifier") &&
               !has_extension(exts, n, "VK_ANDROID_external_memory_android_hardware_buffer"),
-          "dma-bufs offered (Android's buffers not)");
+          "dma-bufs offered, with modifiers (Android's buffers not)");
 
     /* The image format question, with a dmabuf's handle type. */
     VkPhysicalDeviceExternalImageFormatInfo ext_info = {
@@ -849,9 +1058,10 @@ static void vulkan_dmabuf(void)
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
                                    .pQueuePriorities = &priority};
     const char *device_exts[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
-                                 "VK_KHR_external_semaphore_fd"};
+                                 "VK_KHR_external_semaphore_fd", "VK_EXT_image_drm_format_modifier",
+                                 "VK_KHR_image_format_list"};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
-                              .pQueueCreateInfos = &qci, .enabledExtensionCount = 3,
+                              .pQueueCreateInfos = &qci, .enabledExtensionCount = 5,
                               .ppEnabledExtensionNames = device_exts};
     VkDevice dev;
     r = vkCreateDevice(phys, &dci, NULL, &dev);
@@ -871,7 +1081,8 @@ static void vulkan_dmabuf(void)
         uint64_t usage;
         uint32_t stride, rfu0;
         uint64_t rfu1;
-    } desc = {.width = 64, .height = 32, .layers = 1, .format = 1 /* RGBA8888 */};
+    } desc = {.width = 64, .height = 32, .layers = 1, .format = 1 /* RGBA8888 */,
+              .usage = 0x22 /* plain rows: the CPU's, rarely */};
     void *android = dlopen(getenv("CHAMELEON_ANDROID_NATIVEWINDOW"), RTLD_NOW | RTLD_LOCAL);
     int (*ahb_allocate)(const struct ahb_desc_t *, void **);
     const void *(*ahb_handle)(const void *);
@@ -1039,6 +1250,7 @@ static void vulkan_dmabuf(void)
     vkDestroyImage(dev, small, NULL);
 
     vulkan_dmabuf_export(dev, q, pool);
+    vulkan_modifiers(phys, dev, q, pool, dmabuf, stride, out, got);
 
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyBuffer(dev, out, NULL);

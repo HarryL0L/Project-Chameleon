@@ -100,6 +100,10 @@ VKAPI_ATTR VkBool32 VKAPI_CALL cham_vkGetPhysicalDeviceXlibPresentationSupportKH
                                                                                  uint32_t queueFamilyIndex,
                                                                                  Display *dpy, VisualID visualID);
 
+/* ...and one of VK_EXT_image_drm_format_modifier, answered here (dmabuf.c). */
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetImageDrmFormatModifierPropertiesEXT(
+    VkDevice device, VkImage image, VkImageDrmFormatModifierPropertiesEXT *pProperties);
+
 #include "vk_forward.h"
 
 #define INST_FN(obj, name) ((PFN_##name)(obj)->t->fn[I_##name])
@@ -128,7 +132,7 @@ struct instance {
 struct physical {
     struct inst_obj o;
     struct instance *instance;
-    int dmabuf; /* dma-bufs can be taken in: 0 not known yet, 1 yes, -1 no (dmabuf.c) */
+    int dmabuf; /* dma-bufs can be taken in: 0 not known yet, 1 yes, 2 and with modifiers, -1 no (dmabuf.c) */
 };
 
 struct queue {
@@ -163,13 +167,15 @@ struct device {
         PFN_vkImportSemaphoreFdKHR import_semaphore_fd;
         PFN_vkImportFenceFdKHR import_fence_fd;
     } own;
-    /* dma-bufs taken in and handed out as the Android buffers behind them (dmabuf.c): set
-     * when the program asked for VK_EXT_external_memory_dma_buf. */
+    /* dma-bufs taken in and handed out as the Android buffers behind them
+     * (dmabuf.c): set when the program asked for
+     * VK_EXT_external_memory_dma_buf. */
     struct {
         int ok;
         PFN_vkVoidFunction ahb_properties; /* vkGetAndroidHardwareBufferPropertiesANDROID */
         struct dmabuf_image *images;       /* made for dma-buf memory, under lock */
         struct dmabuf_memory *memories;    /* made to be handed out, under lock */
+        int modifiers;                     /* VK_EXT_image_drm_format_modifier was asked for */
     } dmabuf;
 };
 
@@ -195,8 +201,10 @@ void cham_wsi_device_made(struct device *dev, uint32_t api_version);
 
 /* VK_EXT_external_memory_dma_buf is offered on this GPU. */
 int cham_dmabuf_offered(struct physical *p);
-/* The device's extensions: VK_EXT_external_memory_dma_buf taken out (it is
- * this driver's), and, if it was asked for, what Android's driver needs for
+/* ...and VK_EXT_image_drm_format_modifier too. */
+int cham_modifiers_offered(struct physical *p);
+/* The device's extensions: VK_EXT_external_memory_dma_buf and
+ * VK_EXT_image_drm_format_modifier taken out (they are this driver's), and, if the first was asked for, what Android's driver needs for
  * it added (room for 2 more). Gives the new count. */
 uint32_t cham_dmabuf_device_extensions(struct physical *p, const char **names, uint32_t count);
 /* After the device is made with them; `asked`: the program asked for it. */

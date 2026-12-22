@@ -323,9 +323,14 @@ an X server started in a session keeps `tty`, as after `startx`
   keeps it as long as the dma-buf is open anywhere. An image for dma-buf
   memory must be made before the memory and named when it is allocated (the
   extension's images take their own memory only, as Android's buffers do); a
-  dma-buf that isn't the session's is refused. Left out for now:
-  `VK_EXT_image_drm_format_modifier`, the debug extensions
-  (the loader and the validation layer provide those).
+  dma-buf that isn't the session's is refused.
+  `VK_EXT_image_drm_format_modifier` names one layout, `LINEAR` (plain
+  rows), for the formats Android's driver takes Android buffers of; a
+  program is told the buffer's real row length, and an import that names
+  another is refused. A buffer handed over without a modifier is in the
+  layout Android's driver finds in it, whatever the program takes it for.
+  Left out: the debug extensions (the loader and the validation layer
+  provide those).
 - Android's own libraries (`libEGL.so`, `libGLESv2.so`, `libvulkan.so`,
   `libnativewindow.so`, `libmediandk.so`) are loaded apart from the
   program's: into the linker namespace Termux keeps for Android's libraries

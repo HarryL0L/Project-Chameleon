@@ -334,6 +334,9 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumerateDeviceExtensionProperties(VkPhysi
     if (cham_dmabuf_offered((struct physical *)p))
         extra[extras++] = (VkExtensionProperties){VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
                                                   VK_EXT_EXTERNAL_MEMORY_DMA_BUF_SPEC_VERSION};
+    if (cham_modifiers_offered((struct physical *)p))
+        extra[extras++] = (VkExtensionProperties){VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+                                                  VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_SPEC_VERSION};
     return give_extensions(all, n, extra, pPropertyCount, pProperties);
 }
 
@@ -469,7 +472,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cham_vkGetInstanceProcAddr(VkInstance i
     if (!inst)
         return NULL;
     if (e->own)
-        return inst->windows ? e->fn : NULL;
+        return e->level == LEVEL_DEVICE || inst->windows ? e->fn : NULL;
     if (e->level == LEVEL_DEVICE)
         return g_android(inst->o.real, pName) ? e->fn : NULL;
     return inst->table.fn[e->slot] ? e->fn : NULL;
@@ -683,6 +686,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateDevice(VkPhysicalDevice physicalDevi
             names[kept++] = info.ppEnabledExtensionNames[i];
         swapchain |= strcmp(info.ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
         dmabuf |= strcmp(info.ppEnabledExtensionNames[i], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0;
+        dev->dmabuf.modifiers |=
+            strcmp(info.ppEnabledExtensionNames[i], VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0;
     }
     kept = cham_dmabuf_device_extensions(p, names, kept);
     VkExtensionProperties *have = NULL;
@@ -757,7 +762,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cham_vkGetDeviceProcAddr(VkDevice devic
 {
     struct device *dev = (struct device *)device;
     const struct entry *e = find(pName);
-    return e && e->level == LEVEL_DEVICE && dev->table.fn[e->slot] ? e->fn : NULL;
+    if (!e || e->level != LEVEL_DEVICE)
+        return NULL;
+    return (e->own ? dev->dmabuf.modifiers : dev->table.fn[e->slot] != NULL) ? e->fn : NULL;
 }
 
 /* ---- queues ---- */
