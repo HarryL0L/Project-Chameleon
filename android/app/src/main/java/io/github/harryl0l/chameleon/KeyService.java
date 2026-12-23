@@ -22,6 +22,20 @@ public class KeyService extends AccessibilityService {
     private final Set<Integer> mHeld = new HashSet<>();
     private PresenterActivity mHolder;
 
+    /** Turned on (main thread). */
+    static boolean sOn;
+
+    @Override
+    protected void onServiceConnected() {
+        sOn = true;
+    }
+
+    @Override
+    public void onDestroy() {
+        sOn = false;
+        super.onDestroy();
+    }
+
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
         int code = event.getKeyCode();

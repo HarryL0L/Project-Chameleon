@@ -290,9 +290,9 @@ Code: [`shim/core/clipboard.c`](shim/core/clipboard.c), [`ClipboardShare.java`](
 <details>
 <summary><b>When something goes wrong</b>: what Chameleon reports</summary>
 
-- The app's status line says when the desktop's service has stopped
-  answering, when the compositor is busy or stuck, and when the session
-  still runs but its service is gone.
+- The app shows a card when no desktop runs, when the desktop has stopped
+  but its session still runs, when it doesn't respond, and when the app and
+  the Termux package are from different releases.
 - The terminal says when the app's window came back and how fast the
   compositor answered, and each program says once when it lost the card.
 - A crash in a program that renders with Android's driver logs the last

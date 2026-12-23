@@ -3,11 +3,13 @@ package io.github.harryl0l.chameleon;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
@@ -16,6 +18,7 @@ import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.hardware.display.DisplayManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -46,6 +49,7 @@ import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.Collections;
 import java.util.List;
@@ -76,7 +80,10 @@ public class PresenterActivity extends Activity
             int refreshMilliHz);
     private static native void nativeSurfaceDestroyed();
     private static native void nativeSetFrameRateVote(float hz);
-    private static native String nativeStatus();
+    // nativeStatus(), as presenter.cpp has them.
+    private static final int STATUS_SHOWING = 0, STATUS_WAITING = 1, STATUS_CONNECTED = 2, STATUS_STUCK = 3,
+            STATUS_MISMATCH = 4;
+    private static native int nativeStatus();
     private static native boolean nativeLostProducer();
     /** A connection from KWin's shim, passed on by the Termux broker (BrokerLink). */
     static native void nativeConnection(int fd);
@@ -89,14 +96,23 @@ public class PresenterActivity extends Activity
     private static final String PREF_KEYBOARD_RESIZE = "keyboard_resize";
     private static final String PREF_EXTRA_KEYS = "extra_keys";
     private static final String PREF_CLIPBOARD = "clipboard_sharing";
+    private static final String PREF_TOUR_SEEN = "tour_seen";
+    private static final String PREF_KEYS_TIP_SEEN = "keys_tip_seen";
+
+    private static final String REPO = "https://github.com/HarryL0L/Project-Chameleon/";
+    private static final String SETUP_URL = REPO + "blob/main/README.md#getting-started";
+    private static final String FAQ_URL = REPO + "blob/main/docs/FAQ.md";
 
     /** The activity while its window has focus, for KeyService (main thread). */
     static PresenterActivity sFocused;
 
     private static boolean sStarted;
     private int mWidth, mHeight;
-    private TextView mStatus;
     private TextView mWakeHint;
+    private Overlay mMessage;
+    private int mMessageTitle; // the message shown; 0 for none
+    private int mPolls;        // status polls in a row with the same status
+    private int mLastStatus;
     private SurfaceView mSurface;
     private int mImeBottom;
     private List<Rect> mCutouts = Collections.emptyList();
@@ -106,24 +122,20 @@ public class PresenterActivity extends Activity
     private final KeyInput mKeys = new KeyInput();
     private ImeView mImeView;
     private FloatingMenu mMenu;
+    private ImageButton mKeyboardButton, mSettingsButton;
+    private Overlay mTour; // while it is shown
+    private int mTourStep;
     private HorizontalScrollView mExtraKeys;
     private Button mCtrlKey, mAltKey;
     private boolean mKeyboardShown;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
-    // Shows the connection state until frames arrive, so problems are
-    // visible without logcat.
     private final Runnable mStatusPoll = new Runnable() {
         @Override
         public void run() {
-            String status = nativeStatus();
-            if ("waiting for Termux".equals(status) && nativeLostProducer() && BrokerLink.sessionRuns())
-                status = "the desktop's session still runs, but its service (chameleon-kernel) is gone";
             boolean off = nativeScreenOff();
-            boolean showing = off || "showing frames".equals(status);
-            mStatus.setVisibility(showing ? View.GONE : View.VISIBLE);
-            if (!showing)
-                mStatus.setText("Chameleon: " + status);
             mWakeHint.setVisibility(off ? View.VISIBLE : View.GONE);
+            int status = nativeStatus(); // also asks the desktop whether it is there
+            updateMessage(off ? STATUS_SHOWING : status);
             mHandler.postDelayed(this, 500);
         }
     };
@@ -166,11 +178,6 @@ public class PresenterActivity extends Activity
         TouchInput.unbuffered(view);
         // KWin draws its own cursor in the frames; Android's would be a second one.
         view.setPointerIcon(PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL));
-        mStatus = new TextView(this);
-        mStatus.setTextColor(Color.LTGRAY);
-        mStatus.setBackgroundColor(0xC0000000); // readable over a frozen frame too
-        mStatus.setTextSize(12);
-        mStatus.setPadding(32, 96, 32, 32);
         // KWin turned its screen off (idle): a tap wakes it. The tap is ours,
         // so it can't click whatever is under the finger.
         mWakeHint = new TextView(this);
@@ -185,6 +192,8 @@ public class PresenterActivity extends Activity
             wakeScreen();
             return true;
         });
+        mMessage = new Overlay(this, accentColor());
+        mMessage.setVisibility(View.GONE);
         mImeView = new ImeView(this, mKeys);
         // A captured mouse goes to the focused view: the soft keyboard's
         // view usually holds the focus, else the surface.
@@ -194,14 +203,14 @@ public class PresenterActivity extends Activity
         FrameLayout root = new FrameLayout(this);
         root.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
-        root.addView(mStatus, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
         root.addView(mWakeHint, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(mMessage, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
         root.addView(mImeView, new FrameLayout.LayoutParams(1, 1));
-        mMenu = new FloatingMenu(this, mPrefs,
-                toolbarButton(R.drawable.ic_keyboard, R.string.keyboard, v -> toggleKeyboard()),
-                toolbarButton(R.drawable.ic_tune, R.string.settings, v -> showSettings()));
+        mKeyboardButton = toolbarButton(R.drawable.ic_keyboard, R.string.keyboard, v -> toggleKeyboard());
+        mSettingsButton = toolbarButton(R.drawable.ic_tune, R.string.settings, v -> showSettings());
+        mMenu = new FloatingMenu(this, mPrefs, mKeyboardButton, mSettingsButton);
         root.addView(buildExtraKeys(), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
         // Last, so it stays above the extra keys.
@@ -210,6 +219,10 @@ public class PresenterActivity extends Activity
         // Not from inside the layout pass: the surface's size follows the row's.
         mExtraKeys.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> v.post(this::updateSurfaceArea));
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> v.post(this::updateMenuInsets));
+        mMenu.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> v.post(() -> {
+            if (mTour != null)
+                mTour.updateTarget();
+        }));
         setContentView(root);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             // Touches and the mouse as they come, not batched once per frame:
@@ -236,6 +249,176 @@ public class PresenterActivity extends Activity
             BrokerLink.listen(this);
             sStarted = true;
         }
+    }
+
+    // ---- what the app says ----
+
+    /** A card while there is no working desktop, and the first time the tour. */
+    private void updateMessage(int status) {
+        mPolls = status == mLastStatus ? mPolls + 1 : 1;
+        mLastStatus = status;
+        switch (status) {
+            case STATUS_SHOWING:
+                showMessage(0, 0, false);
+                if (mTour == null)
+                    showKeysTip();
+                break;
+            case STATUS_WAITING:
+                // The session's service went first: at a logout the session
+                // follows in a moment; else the desktop has lost it.
+                if (!BrokerLink.sessionRuns())
+                    showMessage(R.string.start_title, R.string.start_waiting, true,
+                            link(R.string.setup_guide, SETUP_URL), link(R.string.more_help_faq, FAQ_URL));
+                else if (nativeLostProducer())
+                    showMessage(R.string.stopped_title, R.string.stopped, false,
+                            link(R.string.more_help, FAQ_URL + "#the-desktop-stops-by-itself"));
+                // A running session connects within moments of the app's start.
+                if (mPolls > 3 && mMessageTitle == R.string.start_title && mTour == null
+                        && !mPrefs.getBoolean(PREF_TOUR_SEEN, false))
+                    startTour();
+                break;
+            case STATUS_CONNECTED:
+                // Back in front of a running desktop it lasts a moment only.
+                if (mMessageTitle != 0 || mPolls > 3)
+                    showMessage(R.string.start_title, R.string.start_connected, true);
+                break;
+            case STATUS_STUCK:
+                showMessage(R.string.stuck_title, R.string.stuck, false);
+                break;
+            case STATUS_MISMATCH:
+                showMessage(R.string.update_title, R.string.update, true,
+                        link(R.string.update_get, REPO + "releases/latest"));
+                break;
+        }
+    }
+
+    /** One link of a message. */
+    private static final class Link {
+        final int text;
+        final String url;
+
+        Link(int text, String url) {
+            this.text = text;
+            this.url = url;
+        }
+    }
+
+    private static Link link(int text, String url) {
+        return new Link(text, url);
+    }
+
+    /** title 0: none. page: on black, else in a box over the dimmed desktop. */
+    private void showMessage(int title, int text, boolean page, Link... links) {
+        if (title == mMessageTitle && Integer.valueOf(text).equals(mMessage.getTag()))
+            return;
+        boolean fade = mMessageTitle == 0;
+        mMessageTitle = title;
+        mMessage.setTag(text);
+        if (title == 0) {
+            mMessage.setVisibility(View.GONE);
+            return;
+        }
+        mMessage.configure(page, false);
+        mMessage.card.fill(title, text, !page, true);
+        if (links.length > 0) {
+            LinearLayout row = mMessage.card.row();
+            for (Link l : links) {
+                if (row.getChildCount() > 0)
+                    row.addView(mMessage.card.text(R.string.dot, 14, Color.LTGRAY));
+                row.addView(mMessage.card.link(l.text, () -> open(l.url)));
+            }
+        }
+        mSurface.releasePointerCapture(); // the mouse, for the links
+        if (fade)
+            mMessage.fadeIn();
+    }
+
+    private void open(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (ActivityNotFoundException e) { // no browser
+            Toast.makeText(this, url, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void startTour() {
+        if (mTour != null)
+            return;
+        if (mKeyboardShown)
+            toggleKeyboard();
+        mSurface.releasePointerCapture(); // the mouse, for the tour's buttons
+        mTour = new Overlay(this, accentColor());
+        mTour.configure(false, true);
+        mMessage.card.setVisibility(View.INVISIBLE); // one card at a time
+        ((FrameLayout) mSurface.getParent()).addView(mTour, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        showTourStep(0);
+        mTour.fadeIn();
+    }
+
+    /** A step before the first or after the last ends the tour. */
+    private void showTourStep(int step) {
+        int[] titles = {R.string.tour_menu_title, R.string.tour_touch_title, R.string.tour_keyboard_title,
+                R.string.settings};
+        int[] texts = {R.string.tour_menu, R.string.tour_touch, R.string.tour_keyboard, R.string.tour_settings};
+        View[] targets = {mMenu, null, mKeyboardButton, mSettingsButton};
+        if (step < 0 || step >= titles.length) {
+            mPrefs.edit().putBoolean(PREF_TOUR_SEEN, true).apply();
+            mMenu.pin(false);
+            ((FrameLayout) mSurface.getParent()).removeView(mTour);
+            mTour = null;
+            mMessage.card.setVisibility(View.VISIBLE);
+            return;
+        }
+        mTourStep = step;
+        boolean last = step == titles.length - 1;
+        Card card = mTour.card.fill(titles[step], texts[step], true, false);
+        if (step == 1)
+            card.row().addView(modeChoice(Color.WHITE, () -> {}));
+        LinearLayout row = card.row();
+        row.getLayoutParams().width = LinearLayout.LayoutParams.MATCH_PARENT;
+        TextView count = card.text(0, 13, 0x99ffffff);
+        count.setText(getString(R.string.tour_count, step + 1, titles.length));
+        row.addView(count, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        if (!last)
+            row.addView(card.button(R.string.tour_skip, Color.TRANSPARENT, Color.WHITE,
+                    () -> showTourStep(titles.length)));
+        Runnable next = () -> showTourStep(step + 1);
+        row.addView(card.button(last ? R.string.tour_done : R.string.tour_next, accentColor(),
+                onColor(accentColor()), next));
+        mMenu.pin(step >= 2);
+        mTour.setTarget(targets[step], next);
+    }
+
+    /** Once, with a hardware keyboard there: Alt+Tab needs KeyService. */
+    private void showKeysTip() {
+        if (getResources().getConfiguration().keyboard != Configuration.KEYBOARD_QWERTY
+                || mPrefs.getBoolean(PREF_KEYS_TIP_SEEN, false) || KeyService.sOn || !hasHardwareKeyboard())
+            return;
+        mPrefs.edit().putBoolean(PREF_KEYS_TIP_SEEN, true).apply();
+        FrameLayout root = (FrameLayout) mSurface.getParent();
+        Card tip = new Card(this, accentColor()).fill(R.string.keys_tip_title, R.string.keys_tip, true, false);
+        Runnable gone = () -> root.removeView(tip);
+        tip.row().addView(tip.link(R.string.keys_tip_open, () -> {
+            gone.run();
+            showSettings();
+        }));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        lp.setMargins(dp(16), 0, dp(16), dp(64)); // above a desktop's panel
+        root.addView(tip, lp);
+        mSurface.releasePointerCapture(); // the mouse, for the link
+        mHandler.postDelayed(gone, 10_000);
+    }
+
+    private static boolean hasHardwareKeyboard() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d != null && !d.isVirtual() && d.isExternal()
+                    && d.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC)
+                return true;
+        }
+        return false;
     }
 
     // ---- toolbar, keyboard and extra keys ----
@@ -410,7 +593,10 @@ public class PresenterActivity extends Activity
             case KeyEvent.KEYCODE_HOME:
                 return super.dispatchKeyEvent(event);
             case KeyEvent.KEYCODE_BACK:
-                if (!backLeavesApp()) {
+                if (mTour != null) {
+                    if (event.getAction() == KeyEvent.ACTION_UP)
+                        showTourStep(mTourStep - 1);
+                } else if (!backLeavesApp()) {
                     if (event.getRepeatCount() == 0) {
                         InputSender.time(event.getEventTime() * 1_000_000L);
                         InputSender.key(KeyInput.KEY_ESC, event.getAction() == KeyEvent.ACTION_DOWN);
@@ -569,12 +755,17 @@ public class PresenterActivity extends Activity
 
     /** Two or three side-by-side buttons, one of them selected; returns the group. */
     private RadioGroup settingsChoice(int[] labels, String[] values, String current, OnChoice onChoice) {
+        return settingsChoice(labels, values, current, new TextView(this).getCurrentTextColor(), onChoice);
+    }
+
+    private RadioGroup settingsChoice(int[] labels, String[] values, String current, int textColor,
+            OnChoice onChoice) {
         RadioGroup group = new RadioGroup(this);
         group.setOrientation(LinearLayout.HORIZONTAL);
         int accent = accentColor();
         ColorStateList text = new ColorStateList(
                 new int[][] {{android.R.attr.state_checked}, {}},
-                new int[] {onColor(accent), new TextView(this).getCurrentTextColor()});
+                new int[] {onColor(accent), textColor});
         for (int i = 0; i < labels.length; i++) {
             RadioButton b = new RadioButton(this);
             b.setText(labels[i]);
@@ -610,6 +801,38 @@ public class PresenterActivity extends Activity
         void chosen(String value);
     }
 
+    /** Direct or trackpad. */
+    private RadioGroup modeChoice(int textColor, Runnable changed) {
+        return settingsChoice(
+                new int[] {R.string.mode_direct, R.string.mode_trackpad}, new String[] {"direct", "trackpad"},
+                isTrackpad() ? "trackpad" : "direct", textColor, value -> {
+                    mPrefs.edit().putString(PREF_MODE, value).apply();
+                    applySettings();
+                    changed.run();
+                });
+    }
+
+    /** A row's button, shaped like an unselected choice button. */
+    private Button settingsButton(int text, Runnable action) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_PX, new RadioButton(this).getTextSize());
+        b.setTextColor(new TextView(this).getCurrentTextColor());
+        b.setStateListAnimator(null); // no shadow
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(12), dp(6), dp(12), dp(6));
+        GradientDrawable outline = new GradientDrawable();
+        outline.setCornerRadius(dp(16));
+        outline.setStroke(dp(1), accentColor());
+        b.setBackground(outline);
+        b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
     private int accentColor() {
         TypedValue v = new TypedValue();
         return getTheme().resolveAttribute(android.R.attr.colorAccent, v, true) ? v.data : 0xff4f8ef7;
@@ -635,15 +858,9 @@ public class PresenterActivity extends Activity
 
         LinearLayout touch = settingsCard(box, R.string.touch_input);
         TextView modeHint = settingsHint(isTrackpad() ? R.string.mode_trackpad_hint : R.string.mode_direct_hint);
-        touch.addView(settingsRow(R.string.input_mode, settingsChoice(
-                new int[] {R.string.mode_direct, R.string.mode_trackpad}, new String[] {"direct", "trackpad"},
-                isTrackpad() ? "trackpad" : "direct", value -> {
-                    mPrefs.edit().putString(PREF_MODE, value).apply();
-                    applySettings();
-                    modeHint.setText(isTrackpad() ? R.string.mode_trackpad_hint : R.string.mode_direct_hint);
-                })));
+        touch.addView(settingsRow(R.string.input_mode, modeChoice(new TextView(this).getCurrentTextColor(), () ->
+                modeHint.setText(isTrackpad() ? R.string.mode_trackpad_hint : R.string.mode_direct_hint))));
         touch.addView(modeHint);
-        touch.addView(settingsHint(R.string.mouse_hint));
 
         LinearLayout keys = settingsCard(box, R.string.keys);
         keys.addView(settingsRow(R.string.back_button, settingsChoice(
@@ -653,25 +870,8 @@ public class PresenterActivity extends Activity
                     applySettings();
                 })));
         keys.addView(settingsRow(R.string.extra_keys, settingsSwitch(PREF_EXTRA_KEYS)));
-        Button shortcuts = new Button(this);
-        shortcuts.setText(R.string.shortcuts_open);
-        shortcuts.setAllCaps(false);
-        // Shaped like an unselected choice button.
-        shortcuts.setTextSize(TypedValue.COMPLEX_UNIT_PX, new RadioButton(this).getTextSize());
-        shortcuts.setTextColor(new TextView(this).getCurrentTextColor());
-        shortcuts.setStateListAnimator(null); // no shadow
-        shortcuts.setMinHeight(0);
-        shortcuts.setMinimumHeight(0);
-        shortcuts.setMinWidth(0);
-        shortcuts.setMinimumWidth(0);
-        shortcuts.setPadding(dp(12), dp(6), dp(12), dp(6));
-        GradientDrawable outline = new GradientDrawable();
-        outline.setCornerRadius(dp(16));
-        outline.setStroke(dp(1), accentColor());
-        shortcuts.setBackground(outline);
-        shortcuts.setOnClickListener(v -> startActivity(
-                new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
-        keys.addView(settingsRow(R.string.shortcuts, shortcuts));
+        keys.addView(settingsRow(R.string.shortcuts, settingsButton(R.string.open, () -> startActivity(
+                new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)))));
         keys.addView(settingsHint(R.string.shortcuts_hint));
 
         LinearLayout screen = settingsCard(box, R.string.screen);
@@ -693,6 +893,12 @@ public class PresenterActivity extends Activity
         LinearLayout clipboard = settingsCard(box, R.string.clipboard);
         clipboard.addView(settingsRow(R.string.clipboard_sharing, settingsSwitch(PREF_CLIPBOARD)));
         clipboard.addView(settingsHint(R.string.clipboard_hint));
+
+        LinearLayout help = settingsCard(box, R.string.help);
+        Button tour = settingsButton(R.string.show, () -> {});
+        help.addView(settingsRow(R.string.tour, tour));
+        help.addView(settingsRow(R.string.setup_guide, settingsButton(R.string.open, () -> open(SETUP_URL))));
+        help.addView(settingsRow(R.string.faq, settingsButton(R.string.open, () -> open(FAQ_URL))));
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(box);
@@ -733,6 +939,10 @@ public class PresenterActivity extends Activity
                 .setOnDismissListener(d -> hideSystemBars())
                 .show();
         close.setOnClickListener(v -> dialog.dismiss());
+        tour.setOnClickListener(v -> {
+            dialog.dismiss();
+            startTour();
+        });
         // Rounder than the default dialog.
         TypedValue v = new TypedValue();
         GradientDrawable bg = new GradientDrawable();

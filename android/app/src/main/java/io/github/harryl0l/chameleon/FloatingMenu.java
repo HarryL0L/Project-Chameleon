@@ -130,6 +130,12 @@ final class FloatingMenu extends LinearLayout {
             scheduleFold();
     }
 
+    /** Unfolded and staying so, for the tour; false folds it. */
+    void pin(boolean unfolded) {
+        setUnfolded(unfolded);
+        mHandler.removeCallbacks(mFold);
+    }
+
     private void scheduleFold() {
         mHandler.removeCallbacks(mFold);
         mHandler.postDelayed(mFold, FOLD_MS);

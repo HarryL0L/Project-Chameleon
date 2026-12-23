@@ -983,7 +983,7 @@ bool connection_waiting()
     return !g_conns.empty();
 }
 
-void set_mismatch(const std::string &text);
+std::atomic<bool> g_mismatch{false}; // the last producer was of another release; until one matches
 
 // Is the producer there? nativeStatus() asks (CHAM_PING) every couple of
 // seconds while the activity is in front; these say how that stands. All in
@@ -1053,11 +1053,11 @@ void serve(int client, int arrivals)
                          "the Termux package speaks protocol %llu, this app %d: update both to the same release",
                          (unsigned long long)msg.a, CHAM_PROTO_VERSION);
                 LOGE("%s", text);
-                set_mismatch(text);
+                g_mismatch = true;
                 send_locked(CHAM_BYE, 0, CHAM_BYE_VERSION, CHAM_PROTO_VERSION);
                 goto done;
             }
-            set_mismatch("");
+            g_mismatch = false;
             g_copy_mode = (msg.b & CHAM_HELLO_COPY) != 0;
             LOGI("producer protocol v%llu%s", (unsigned long long)msg.a, g_copy_mode ? ", copy mode" : "");
             if (g_clip_offer >= 0)
@@ -1182,26 +1182,6 @@ done:
     LOGI("producer disconnected%s", replaced ? " (replaced by a new one)" : "");
 }
 
-// Human-readable state for the on-screen status line (nativeStatus()); a
-// protocol mismatch stays until a matching producer connects.
-std::mutex g_status_lock;
-std::string g_status = "starting";
-std::string g_mismatch;
-
-void set_status(const std::string &status)
-{
-    std::lock_guard<std::mutex> lock(g_status_lock);
-    g_status = g_mismatch.empty() ? status : g_mismatch;
-}
-
-void set_mismatch(const std::string &text)
-{
-    std::lock_guard<std::mutex> lock(g_status_lock);
-    g_mismatch = text;
-    if (!text.empty())
-        g_status = text;
-}
-
 int next_connection()
 {
     for (;;) {
@@ -1227,9 +1207,7 @@ int next_connection()
 void *server_main(void *)
 {
     for (;;) {
-        set_status("waiting for Termux");
         int client = next_connection();
-        set_status("connected to Termux");
         serve(client, g_conn_event);
     }
     return nullptr;
@@ -1336,22 +1314,19 @@ Java_io_github_harryl0l_chameleon_PresenterActivity_nativeScreenOff(JNIEnv *, jc
 }
 
 // Called twice a second while the activity is in front. Also asks the
-// producer whether it is there, and says so when it or its compositor hasn't
-// answered for 3 s: a frozen desktop then explains itself.
-JNIEXPORT jstring JNICALL
-Java_io_github_harryl0l_chameleon_PresenterActivity_nativeStatus(JNIEnv *env, jclass)
+// producer whether it is there; STUCK when it or its compositor hasn't
+// answered for 3 s.
+JNIEXPORT jint JNICALL
+Java_io_github_harryl0l_chameleon_PresenterActivity_nativeStatus(JNIEnv *, jclass)
 {
-    std::string status;
-    {
-        std::lock_guard<std::mutex> lock(g_status_lock);
-        status = g_status;
-    }
+    enum { SHOWING, WAITING, CONNECTED, STUCK, MISMATCH }; // PresenterActivity's STATUS_*
+    int status = g_mismatch ? MISMATCH : WAITING;
     bool connected;
     {
         std::lock_guard<std::mutex> lock(g_lock);
         connected = g_client >= 0;
-        if (connected && (g_displayed >= 0 || g_pool_displayed >= 0))
-            status = "showing frames";
+        if (connected && !g_mismatch)
+            status = g_displayed >= 0 || g_pool_displayed >= 0 ? SHOWING : CONNECTED;
     }
     const uint64_t now = (uint64_t)mono_ns(), kSecond = 1000000000ull;
     if (now - g_status_asked.exchange(now) > 2 * kSecond) {
@@ -1368,19 +1343,13 @@ Java_io_github_harryl0l_chameleon_PresenterActivity_nativeStatus(JNIEnv *env, jc
             g_ping_sent = now;
             send_msg(CHAM_PING, 0, now, 0);
         }
-        uint64_t waiting = g_ping_waiting, compositor_ms = g_compositor_ms;
-        char text[128];
-        if (g_pong_seen && waiting && now - waiting >= 3 * kSecond) {
-            snprintf(text, sizeof text, "the desktop's service (chameleon-kernel) hasn't answered for %llu s",
-                     (unsigned long long)((now - waiting) / kSecond));
-            status = text;
-        } else if (compositor_ms >= 3000) {
-            snprintf(text, sizeof text, "the desktop hasn't responded for %llu s (its compositor is busy or stuck)",
-                     (unsigned long long)(compositor_ms / 1000));
-            status = text;
-        }
+        uint64_t waiting = g_ping_waiting;
+        // Not while it starts: it may well be busy then.
+        if (status == SHOWING
+            && ((g_pong_seen && waiting && now - waiting >= 3 * kSecond) || g_compositor_ms >= 3000))
+            status = STUCK;
     }
-    return env->NewStringUTF(status.c_str());
+    return status;
 }
 
 // A producer was connected, and none has been for 3 s. If the session still

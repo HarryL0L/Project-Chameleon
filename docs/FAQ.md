@@ -136,6 +136,19 @@ tries it.
 Not yet; only the `.deb`. Termux installs that set up with pacman can't
 install it directly.
 
+## The desktop stops by itself
+
+Press Ctrl+C in Termux to end what is left of it, then start it again.
+
+If it happens while another app is in front, Android most likely closed part
+of it to save memory or battery. In Android's settings, let both Termux and
+Chameleon run in the background without battery limits; the name of that
+setting differs between phones, and [dontkillmyapp.com](https://dontkillmyapp.com)
+has it for most makers.
+
+If it keeps happening, start it with `chameleon --debug-log startplasma-wayland`
+and [report it](#how-do-i-report-a-problem) with that log.
+
 ## The desktop is slow or stutters
 
 Some phones slow down apps that aren't on the maker's game list. Adding
