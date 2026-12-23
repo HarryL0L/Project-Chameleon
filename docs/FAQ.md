@@ -84,6 +84,34 @@ driver built for Android:
 CHAMELEON_VULKAN_DRIVER=$HOME/drivers/driver.so MESA_LOADER_DRIVER_OVERRIDE=zink glxgears
 ```
 
+## Chromium, Brave or an Electron app is blank or flickers on a Qualcomm phone
+
+Start it with:
+
+```sh
+chromium-browser --disable-angle-features=bgraTexImageFormatsBroken
+```
+
+ANGLE, the graphics layer inside these programs, stops using BGRA images on
+Qualcomm's own OpenGL ES driver, and the Linux builds need them. The flag
+turns that rule off. Seen to help on Adreno 618 and Adreno 735. It isn't
+needed on Mali. Reported to ANGLE as
+[issue 597654374](https://issues.angleproject.org/issues/597654374).
+
+## Chromium with `--use-angle=vulkan` falls back to software drawing
+
+Set the screen brightness in KDE to 100%, or add
+`--force-color-profile=srgb`:
+
+```sh
+chromium-browser --use-angle=vulkan --force-color-profile=srgb
+```
+
+Below 100% KWin dims the picture itself, and Chromium then takes the screen
+for an HDR one and picks a deeper colour format, which ANGLE can't take in
+through Vulkan on Linux. Without `--use-angle=vulkan` Chromium doesn't have
+this problem, and is drawn by the GPU as well.
+
 ## Can I use my own GPU driver (Turnip, PanVK)?
 
 Yes, for Vulkan. Install Termux's `libadrenotools` and put the driver's path
