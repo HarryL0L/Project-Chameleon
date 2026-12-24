@@ -78,6 +78,146 @@ static int hook_dir(char *dir, size_t size, const char *prefix)
     return 0;
 }
 
+/* What Android's libraries, libadrenotools and a Mesa driver below say while
+ * another driver is tried goes to Android's log, where nobody looks: the
+ * lines of this thread that tell of trouble, and each step of the hook
+ * library that loads the driver, are kept, for the program's terminal if the
+ * driver turns out not to work. The rest of liblog's part is
+ * as it was: every line still goes to Android's log. */
+struct log_line { /* struct __android_log_message of <android/log.h> */
+    size_t size;
+    int32_t buffer, priority;
+    const char *tag, *file;
+    uint32_t line;
+    const char *message;
+};
+typedef void log_fn(const struct log_line *line);
+enum { LOG_PRIORITY_WARN = 5 }; /* ANDROID_LOG_WARN */
+
+static struct {
+    log_fn *android; /* where lines go otherwise */
+    pthread_t thread;
+    unsigned count, hook; /* lines, those of the hook library */
+    char lines[16][400];
+} g_heard;
+
+static void hear(const struct log_line *line)
+{
+    const char *tag = line->tag ? line->tag : "", *text = line->message ? line->message : "";
+    int hook = strcmp(tag, "hook_impl") == 0;
+    if ((hook || line->priority >= LOG_PRIORITY_WARN) && pthread_equal(pthread_self(), g_heard.thread) &&
+        g_heard.count < COUNT(g_heard.lines)) {
+        g_heard.hook += hook;
+        snprintf(g_heard.lines[g_heard.count++], sizeof *g_heard.lines, "%s: %.*s", tag,
+                 (int)strcspn(text, "\n"), text);
+    }
+    g_heard.android(line);
+}
+
+/* How many GPUs a Vulkan library lists, the first's properties in *first;
+ * -1 if it makes no instance. */
+static int count_gpus(void *vulkan, VkPhysicalDeviceProperties *first)
+{
+    PFN_vkGetInstanceProcAddr get;
+    *(void **)&get = dlsym(vulkan, "vkGetInstanceProcAddr");
+    PFN_vkCreateInstance create = get ? (PFN_vkCreateInstance)get(VK_NULL_HANDLE, "vkCreateInstance") : NULL;
+    VkInstance instance;
+    if (!create || create(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}, NULL,
+                          &instance) != VK_SUCCESS)
+        return -1;
+    PFN_vkEnumeratePhysicalDevices enumerate =
+        (PFN_vkEnumeratePhysicalDevices)get(instance, "vkEnumeratePhysicalDevices");
+    PFN_vkGetPhysicalDeviceProperties properties =
+        (PFN_vkGetPhysicalDeviceProperties)get(instance, "vkGetPhysicalDeviceProperties");
+    PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)get(instance, "vkDestroyInstance");
+    uint32_t count = 0, one = 1;
+    VkPhysicalDevice gpu;
+    if (enumerate(instance, &count, NULL) != VK_SUCCESS)
+        count = 0;
+    if (count) {
+        VkResult result = enumerate(instance, &one, &gpu);
+        if ((result == VK_SUCCESS || result == VK_INCOMPLETE) && one)
+            properties(gpu, first);
+        else
+            count = 0;
+    }
+    destroy(instance, NULL);
+    return (int)count;
+}
+
+/* Whether this process has the file mapped, by its inode and name: the
+ * directory can have another name in the kernel's list. */
+static int mapped(const struct stat *file, const char *name)
+{
+    FILE *maps = fopen("/proc/self/maps", "re");
+    if (!maps)
+        return 0;
+    char line[PATH_MAX + 128];
+    int found = 0;
+    while (!found && fgets(line, sizeof line, maps)) {
+        unsigned long long inode;
+        int path = 0;
+        line[strcspn(line, "\n")] = 0;
+        if (sscanf(line, "%*s %*s %*s %*s %llu %n", &inode, &path) < 1 || !path)
+            continue;
+        const char *slash = strrchr(line + path, '/');
+        found = slash && inode == file->st_ino && strcmp(slash + 1, name) == 0;
+    }
+    fclose(maps);
+    return found;
+}
+
+/* Whether Android's Vulkan, given the driver, works with it. The driver is
+ * opened only with the first instance, and a failure shows as no GPU and
+ * nothing else, so one is made here. If there is no GPU: 0, once it is told
+ * how far the driver came and what was said meanwhile. */
+static int driver_works(void *vulkan, const char *dir, const char *name, const struct stat *file)
+{
+    void *log = dlopen("liblog.so", RTLD_NOW | RTLD_LOCAL);
+    void (*set_logger)(log_fn *) = NULL; /* Android 11 */
+    if (log) {
+        *(void **)&set_logger = dlsym(log, "__android_log_set_logger");
+        *(void **)&g_heard.android = dlsym(log, "__android_log_logd_logger");
+    }
+    if (set_logger && g_heard.android) {
+        g_heard.thread = pthread_self();
+        set_logger(hear);
+    }
+    VkPhysicalDeviceProperties gpu;
+    /* The hook library says nothing if it can't load itself next to the
+     * driver, and Android's Vulkan nothing if it gets no driver: the linker's
+     * last complaint is all there is then. */
+    dlerror();
+    int gpus = count_gpus(vulkan, &gpu);
+    const char *complaint = dlerror();
+    char linker[600];
+    snprintf(linker, sizeof linker, "%s", complaint ? complaint : "");
+    int loaded = mapped(file, name);
+    if (set_logger && g_heard.android)
+        set_logger(g_heard.android);
+
+    if (gpus > 0 && loaded) {
+        cham_log("vulkan: the driver %s%s is loaded and drives %s", dir, name, gpu.deviceName);
+        return 1;
+    }
+    if (gpus > 0)
+        cham_log("vulkan: the driver %s%s was not loaded; Android's Vulkan took the phone's own (%s)", dir, name,
+                 gpu.deviceName);
+    else if (loaded)
+        cham_log("vulkan: the driver %s%s was loaded but finds no GPU it can drive; using the phone's own driver",
+                 dir, name);
+    else
+        cham_log("vulkan: the driver %s%s was not loaded, and Android's Vulkan has no GPU then; "
+                 "using the phone's own driver", dir, name);
+    for (unsigned i = 0; i < g_heard.count; i++)
+        cham_log("vulkan:   Android's log: %s", g_heard.lines[i]);
+    if (set_logger && g_heard.android && !g_heard.hook)
+        cham_log("vulkan:   nothing was heard of libadrenotools' hook library: it may not have been asked for a driver");
+    if (*linker)
+        cham_log("vulkan:   the linker's last complaint: %s", linker);
+    return gpus > 0;
+}
+
 /* CHAMELEON_VULKAN_DRIVER=/a/driver.so: Android's Vulkan with that driver in
  * place of the phone's own - a build for Android of Mesa's turnip or panvk,
  * say. Android's libvulkan.so takes its driver from the system and has no
@@ -85,8 +225,8 @@ static int hook_dir(char *dir, size_t size, const char *prefix)
  * (https://github.com/bylaws/libadrenotools; Termux's package of that name,
  * loaded for this alone): it opens a copy of Android's libvulkan.so of its
  * own and answers that copy's request for the driver with the named file.
- * NULL, with the reason logged, if that can't be done; the phone's driver
- * serves then. */
+ * NULL, with the reason logged, if that can't be done or the driver finds no
+ * GPU; the phone's driver serves then. */
 static void *load_with_driver(const char *driver)
 {
     /* adrenotools_open_libvulkan() of the library's adrenotools/driver.h */
@@ -136,8 +276,7 @@ static void *load_with_driver(const char *driver)
                  dir, name, linker ? linker : "it gives no reason");
         return NULL;
     }
-    cham_log("vulkan: Android's Vulkan is given the driver %s%s", dir, name);
-    return vulkan;
+    return driver_works(vulkan, dir, name, &st) ? vulkan : NULL;
 }
 
 static void load(void)
@@ -146,6 +285,7 @@ static void load(void)
     const char *driver = getenv("CHAMELEON_VULKAN_DRIVER");
     if (driver && *driver)
         lib = load_with_driver(driver);
+    int with_driver = lib != NULL;
     if (!lib) {
         /* CHAMELEON_ANDROID_VULKAN: a stand-in library for the host tests */
         const char *path = getenv("CHAMELEON_ANDROID_VULKAN");
@@ -157,6 +297,11 @@ static void load(void)
         cham_log("vulkan: cannot load Android's libvulkan: %s", dlerror());
         return;
     }
+    /* A driver was named and doesn't serve: which GPU it would have to know.
+     * The number is what turnip goes by. */
+    VkPhysicalDeviceProperties gpu;
+    if (driver && *driver && !with_driver && count_gpus(lib, &gpu) > 0)
+        cham_log("vulkan: the phone's own driver names the GPU %s, number 0x%x", gpu.deviceName, gpu.deviceID);
     *(void **)&g_android = dlsym(lib, "vkGetInstanceProcAddr");
 }
 

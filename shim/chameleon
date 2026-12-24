@@ -98,6 +98,21 @@ kwin_frames() {
     done
 }
 
+# What this runs on, for a report (--debug-log, --probe).
+system_lines() {
+    dpkg-query -W -f 'chameleon: package ${Package} ${Version}\n' chameleon 2>/dev/null || true
+    dpkg-query -W -f 'chameleon: package ${Package} ${Version}\n' libadrenotools 2>/dev/null || true
+    echo "chameleon: system: $(uname -srm)"
+    [ -z "${LD_PRELOAD:-}" ] || echo "chameleon: LD_PRELOAD: $LD_PRELOAD"
+    if [ -x /system/bin/getprop ]; then
+        for prop in ro.product.manufacturer ro.product.model ro.build.version.release ro.build.version.sdk \
+            ro.build.version.oneui ro.soc.model ro.board.platform ro.hardware.egl ro.hardware.vulkan ro.vulkan.apex; do
+            value=$(env -u LD_PRELOAD -u LD_LIBRARY_PATH /system/bin/getprop "$prop")
+            [ -z "$value" ] || echo "chameleon: $prop: $value"
+        done
+    fi
+}
+
 case "$1" in
 "" | -h | --help)
     sed -n '2,25s/^# \{0,1\}//p' "$0"
@@ -119,6 +134,7 @@ case "$1" in
     case ":${LD_PRELOAD:-}:" in
     *":$SHIM_DIR/libchameleon.so:"*)
         shift
+        system_lines
         exec "$SHIM_DIR/chameleon-probe" "$@"
         ;;
     esac
@@ -128,6 +144,7 @@ case "$1" in
         exit 2
     fi
     shift
+    system_lines
     export CHAMELEON_WAIT=${CHAMELEON_WAIT:-1}
     set -- "$SHIM_DIR/chameleon-probe" "$@"
     ;;
@@ -161,14 +178,7 @@ case "$1" in
         cpu_lines &
         sampler=$!
         echo "chameleon: debug log of: $*"
-        dpkg-query -W -f 'chameleon: package ${Package} ${Version}\n' chameleon 2>/dev/null || true
-        echo "chameleon: system: $(uname -srm)"
-        if [ -x /system/bin/getprop ]; then
-            for prop in ro.product.manufacturer ro.product.model ro.build.version.release ro.build.version.sdk \
-                ro.soc.model ro.board.platform ro.hardware.egl ro.hardware.vulkan; do
-                echo "chameleon: $prop: $(env -u LD_PRELOAD -u LD_LIBRARY_PATH /system/bin/getprop "$prop")"
-            done
-        fi
+        system_lines
         "$0" "$@" || status=$?
         kill "$sampler" 2>/dev/null || true
         kwin_frames "$since" "$asked" || true

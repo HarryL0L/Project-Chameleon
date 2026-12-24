@@ -140,10 +140,12 @@ rm -rf "$PICK"
 # The launcher's part: the session's output and exit status through the
 # recorder, which doesn't wait for a program that outlives the session.
 mkdir -p "$OUT/dl/home"
-sed '1s|.*|#!/bin/sh|' shim/chameleon > "$OUT/dl/chameleon"
+sed "1s|.*|#!/bin/sh|; s|/system/bin/getprop|$OUT/dl/getprop|" shim/chameleon > "$OUT/dl/chameleon"
+printf '#!/bin/sh\ncase "$1" in *.release) echo 17 ;; *.oneui) echo 90000 ;; esac\n' > "$OUT/dl/getprop"
+printf '#!/bin/sh\necho "the probe: $*"\n' > "$OUT/dl/chameleon-probe"
 printf '#!/bin/sh\nshift\nexec "$@"\n' > "$OUT/dl/chameleon-init"
 cp "$OUT/chameleon-log" "$OUT/dl/"
-chmod +x "$OUT/dl/chameleon" "$OUT/dl/chameleon-init"
+chmod +x "$OUT/dl/chameleon" "$OUT/dl/chameleon-init" "$OUT/dl/getprop" "$OUT/dl/chameleon-probe"
 status=0
 XDG_RUNTIME_DIR="$OUT/dl/run" CHAMELEON_DEBUG_DIR="$OUT/dl/home" "$OUT/dl/chameleon" --debug-log \
     sh -c 'echo "to stdout, log $CHAMELEON_DEBUG_LOG"; echo to stderr >&2; (sleep 20; echo late) & exit 7' \
@@ -153,6 +155,11 @@ log_check "the session's exit status" '[ "$status" = 7 ]'
 log_check "the session knows its log" 'grep -q "\] to stdout, log $DL$" "$DL"'
 log_check "stderr too" 'grep -q "\] to stderr$" "$DL"'
 log_check "what was run and on what" 'grep -q "\] chameleon: debug log of: sh -c" "$DL" && grep -q "\] chameleon: system: " "$DL"'
+log_check "the phone's Android and One UI versions, and no line for what it doesn't have" \
+    'grep -q "\] chameleon: ro.build.version.release: 17$" "$DL" && grep -q "\] chameleon: ro.build.version.oneui: 90000$" "$DL" && ! grep -q "ro.soc.model" "$DL"'
+probed=$(LD_PRELOAD="$OUT/dl/libchameleon.so" "$OUT/dl/chameleon" --probe vulkan 2>/dev/null)
+log_check "the probe starts with the same" \
+    'echo "$probed" | grep -q "^chameleon: ro.build.version.oneui: 90000$" && echo "$probed" | grep -q "^chameleon: LD_PRELOAD: .*/libchameleon.so$" && [ "$(echo "$probed" | tail -n 1)" = "the probe: vulkan" ]'
 log_check "the terminal gets the same, and the file's place" \
     'grep -q "^to stderr$" "$OUT/dl/out.txt" && grep -q "the debug log is $DL" "$OUT/dl/out.txt"'
 log_check "no wait for a program that stays" '! grep -q "\\] late$" "$DL"'
@@ -436,14 +443,15 @@ echo "  ok    the session's type: tty, or the one the user named"
 # (a stand-in here, found below $PREFIX as on a phone) with the named file as
 # its driver, given as a directory and a name, and with a directory that has
 # its two hook libraries and nothing else: links to them in the session's
-# runtime directory. Where that can't be done the program is told why and runs
-# on the phone's own driver.
-cc -O1 -g -Wall -Wextra -fPIC -fvisibility=hidden -shared -o "$OUT/fake_adrenotools.so" shim/test/fake_adrenotools.c -ldl
+# runtime directory. Where that can't be done, or the driver isn't loaded or
+# finds no GPU, the program is told why and runs on the phone's own driver.
+cc -O1 -g -Wall -Wextra -fPIC -fvisibility=hidden -Ishim/include -shared -o "$OUT/fake_adrenotools.so" shim/test/fake_adrenotools.c -ldl
 AT="$(cd "$OUT" && pwd -P)/adrenotools"
 rm -rf "$AT/run"
-mkdir -p "$AT/usr/lib" "$AT/driver" "$AT/none" "$AT/run"
+mkdir -p "$AT/usr/lib" "$AT/driver" "$AT/none" "$AT/run" "$AT/log"
 cp "$OUT/fake_adrenotools.so" "$AT/usr/lib/libadrenotools.so"
-: > "$AT/driver/libvulkan_other.so"
+cc -Wall -Wextra -fPIC -fvisibility=hidden -shared -DFAKE_LIBLOG -Wl,-soname,liblog.so -o "$AT/log/liblog.so" shim/test/fake_adrenotools.c
+echo 'int other_driver;' | cc -shared -fPIC -x c -o "$AT/driver/libvulkan_other.so" -
 # other_driver WHAT TOLD ASKED [VAR=value...]: vulkan_test passes, the program
 # was told TOLD and the library was asked ASKED (nothing, if empty).
 other_driver() {
@@ -460,7 +468,7 @@ other_driver() {
     echo "  ok    CHAMELEON_VULKAN_DRIVER, $what"
 }
 ASKED="features 1 tmp (none) hooks $AT/run/chameleon-vulkan-hooks dir $AT/driver/ name libvulkan_other.so redirect (none) mapping (none)"
-other_driver "a driver file: Android's Vulkan opened with it" "Android's Vulkan is given the driver $AT/driver/libvulkan_other.so" \
+other_driver "a driver file: Android's Vulkan opened with it" "the driver $AT/driver/libvulkan_other.so is loaded and drives " \
     "$ASKED" CHAMELEON_VULKAN_DRIVER="$AT/none/../driver/libvulkan_other.so"
 if [ "$(ls "$AT/run/chameleon-vulkan-hooks" | tr '\n' ' ')" != "libhook_impl.so libmain_hook.so " ] ||
     [ "$(readlink "$AT/run/chameleon-vulkan-hooks/libhook_impl.so")" != "$AT/usr/lib/libhook_impl.so" ] ||
@@ -470,7 +478,7 @@ if [ "$(ls "$AT/run/chameleon-vulkan-hooks" | tr '\n' ' ')" != "libhook_impl.so 
     exit 1
 fi
 echo "  ok    CHAMELEON_VULKAN_DRIVER, the hook libraries' directory: links to the two, nothing else"
-other_driver "a second program: the directory as it is" "Android's Vulkan is given the driver $AT/driver/libvulkan_other.so" \
+other_driver "a second program: the directory as it is" "the driver $AT/driver/libvulkan_other.so is loaded and drives " \
     "$ASKED" CHAMELEON_VULKAN_DRIVER="$AT/driver/libvulkan_other.so"
 other_driver "no such file: the phone's own driver" "CHAMELEON_VULKAN_DRIVER=$AT/driver/missing.so: No such file or directory; using the phone's own driver" \
     "" CHAMELEON_VULKAN_DRIVER="$AT/driver/missing.so"
@@ -482,6 +490,33 @@ other_driver "no runtime directory: the phone's own driver" "CHAMELEON_VULKAN_DR
     "" CHAMELEON_VULKAN_DRIVER="$AT/driver/libvulkan_other.so" XDG_RUNTIME_DIR=
 other_driver "libadrenotools fails: the linker's reason, the phone's own driver" "libadrenotools cannot open Android's Vulkan with $AT/driver/libvulkan_other.so (/nowhere/libhook_impl.so: " \
     "$ASKED" CHAMELEON_VULKAN_DRIVER="$AT/driver/libvulkan_other.so" FAKE_ADRENOTOOLS_FAIL=1
+# also LINE...: the last program was told these too, and passed nothing of
+# them over in silence: Android's log has its lines still.
+also() {
+    for line; do
+        if ! grep -qF "$line" "$AT/out"; then
+            cat "$AT/out"
+            echo "CHAMELEON_VULKAN_DRIVER, told: $line: FAILED"
+            exit 1
+        fi
+    done
+}
+other_driver "the driver doesn't know the GPU: why, and the phone's own driver" \
+    "the driver $AT/driver/libvulkan_other.so was loaded but finds no GPU it can drive; using the phone's own driver" \
+    "$ASKED" CHAMELEON_VULKAN_DRIVER="$AT/driver/libvulkan_other.so" FAKE_DRIVER=refuses LD_LIBRARY_PATH="$AT/log"
+also "vulkan:   Android's log: TU: tu_device.cc:1724: device (chip_id = 44050A99, gpu_id = 0) is unsupported" \
+    "logd TU: tu_device.cc:1724" "vulkan:   nothing was heard of libadrenotools' hook library" "vulkan: the phone's own driver names the GPU "
+other_driver "the driver isn't loaded: why, and the phone's own driver" \
+    "the driver $AT/driver/libvulkan_other.so was not loaded, and Android's Vulkan has no GPU then; using the phone's own driver" \
+    "$ASKED" CHAMELEON_VULKAN_DRIVER="$AT/driver/libvulkan_other.so" FAKE_DRIVER=missing LD_LIBRARY_PATH="$AT/log"
+also "vulkan:   Android's log: hook_impl: hook_android_dlopen_ext: filename: vulkan.adreno.so" \
+    "vulkan:   the linker's last complaint: /nowhere/libhook_impl.so: "
+other_driver "the hook takes the phone's own driver: said" \
+    "the driver $AT/driver/libvulkan_other.so was not loaded; Android's Vulkan took the phone's own (" \
+    "$ASKED" CHAMELEON_VULKAN_DRIVER="$AT/driver/libvulkan_other.so" FAKE_DRIVER=own
+other_driver "no log to listen to (Android 10): the phone's own driver all the same" \
+    "the driver $AT/driver/libvulkan_other.so was loaded but finds no GPU it can drive; using the phone's own driver" \
+    "$ASKED" CHAMELEON_VULKAN_DRIVER="$AT/driver/libvulkan_other.so" FAKE_DRIVER=refuses
 # A Vulkan program's window: a real Wayland server on one side, the loader
 # and this driver on the other, and the stand-in's swapchain presenting into
 # the fake Android window between them. Again under the validation layer.

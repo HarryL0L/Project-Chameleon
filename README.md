@@ -421,8 +421,8 @@ takes its size from the app's first report.
 **Smoothness:** some phones slow down apps that aren't on the maker's game
 list. Adding both **Chameleon** and **Termux** there can help.
 
-**A GPU driver of your own:** install Termux's `libadrenotools` and put the
-driver's path in front, for one program or a whole session:
+**A GPU driver of your own:** put the driver's path in front, for one program
+or a whole session:
 
 ```sh
 CHAMELEON_VULKAN_DRIVER=$HOME/drivers/turnip.so chameleon startplasma-wayland

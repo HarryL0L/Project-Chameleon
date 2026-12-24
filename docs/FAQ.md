@@ -114,16 +114,17 @@ this problem, and is drawn by the GPU as well.
 
 ## Can I use my own GPU driver (Turnip, PanVK)?
 
-Yes, for Vulkan. Install Termux's `libadrenotools` and put the driver's path
-in front of a program or a whole session:
+Yes, for Vulkan. Put the driver's path in front of a program or a whole
+session:
 
 ```sh
 CHAMELEON_VULKAN_DRIVER=$HOME/drivers/turnip.so chameleon startplasma-wayland
 ```
 
 It must be an Android build of the driver (the kind emulators load), not a
-Linux one. If it can't be loaded, Chameleon says why and uses the phone's
-driver. OpenGL ES stays on the phone's driver.
+Linux one. If it can't be loaded, or doesn't know the phone's GPU, Chameleon
+says so and uses the phone's driver; `chameleon --probe vulkan` with the
+variable in front shows it. OpenGL ES stays on the phone's driver.
 
 ## Games, Wine, Box64, Steam?
 

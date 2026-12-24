@@ -357,15 +357,19 @@ an X server started in a session keeps `tty`, as after `startx`
   copy of that library of its own and answers the copy's request for the
   driver, using functions inside Android's linker that aren't public (arm64,
   Android 9 and later; an Android update may end it). It isn't part of
-  Chameleon: it is Termux's package `libadrenotools`, whose
+  Chameleon: it is Termux's package `libadrenotools`, installed along with it, whose
   `$PREFIX/lib/libadrenotools.so` the driver loads when the variable is
   set. The library's two hook libraries are handed to it in a directory of
   the session's that links to them and holds nothing else, because it has
   Android's libraries looked up there too and Termux's `lib` has files named
   as some of those. The driver file must be where programs may load
-  libraries from (Termux's home, not shared storage). If any of it fails the
-  program is told why and runs on the phone's driver; `vulkaninfo` shows
-  which driver answered (`driverName`). The compositor's OpenGL ES stays the
+  libraries from (Termux's home, not shared storage). Android's
+  Vulkan opens that file only with its first instance and says nothing of a
+  failure but that there is no GPU, so the driver makes an instance at once
+  and looks. If any of it fails - the file isn't loaded, or it doesn't know
+  the phone's GPU - the program is told so, with what Android's log had on
+  it (Android 11 and later) and the GPU's number, and runs on the phone's
+  driver; `vulkaninfo` shows which driver answered (`driverName`). The compositor's OpenGL ES stays the
   phone's.
 
 ## Test on a desktop
