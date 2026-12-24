@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/types.h>
 
 #define CHAM_EXPORT __attribute__((visibility("default")))
@@ -186,6 +187,15 @@ CHAM_EXPORT int cham_dmabuf_write_fence(int dmabuf, int fence);
 CHAM_EXPORT int cham_dmabuf_write_fence_why(int dmabuf, int fence, int *why);
 
 CHAM_EXPORT void cham_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* CHAMELEON_LOG=quiet: the lines that only tell what goes on (cham_info())
+ * aren't printed; what went wrong or was refused (cham_log()) always is.
+ * A session being recorded (chameleon --debug-log) keeps them all. */
+static inline int cham_quiet(void)
+{
+    const char *log = getenv("CHAMELEON_LOG");
+    return log && strcmp(log, "quiet") == 0 && !getenv("CHAMELEON_DEBUG_LOG");
+}
+#define cham_info(...) do { if (!cham_quiet()) cham_log(__VA_ARGS__); } while (0)
 
 #ifdef __cplusplus
 }

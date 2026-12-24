@@ -124,7 +124,7 @@ static void ask_done(void *data, struct wl_proxy *callback, uint32_t serial)
     if (g_ask_late)
         cham_log("the compositor answers again, after %u s", ms / 1000);
     else if (g_ask_logged)
-        cham_log("the compositor answered in %u ms", ms);
+        cham_info("the compositor answered in %u ms", ms);
     wl.proxy_destroy(callback);
     ask_forget();
 }
@@ -197,7 +197,7 @@ static int connect_wayland(void)
     wl.add_listener(g_registry, k_registry_listener, NULL);
     wl.roundtrip(g_display);
     wl.roundtrip(g_display); /* the globals' first events (keymap) */
-    cham_log("input: connected to the compositor");
+    cham_info("input: connected to the compositor");
     clipboard_connected(g_display);
     return 1;
 }
@@ -213,7 +213,7 @@ static void config(uint32_t width, uint32_t height, uint32_t refresh_mhz)
         const char *env = getenv("CHAMELEON_RESIZE");
         disabled = env && strcmp(env, "0") == 0;
         if (disabled)
-            cham_log("CHAMELEON_RESIZE=0: the compositor's screen keeps its size");
+            cham_info("CHAMELEON_RESIZE=0: the compositor's screen keeps its size");
     }
     if (!disabled && width && height && kms_panel(width, height, refresh_mhz))
         evdev_uevent(CHAM_UEVENT_CARD_HOTPLUG);

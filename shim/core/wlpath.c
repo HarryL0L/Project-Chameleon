@@ -82,7 +82,7 @@ void input_socket_path(char *out, size_t size)
     if (strcmp(found, g_chosen) != 0) {
         snprintf(g_chosen, sizeof g_chosen, "%s", found);
         if (*found)
-            cham_log("the compositor's Wayland socket: %s", found);
+            cham_info("the compositor's Wayland socket: %s", found);
     }
     snprintf(out, size, "%s", g_chosen);
     pthread_mutex_unlock(&g_path_lock);

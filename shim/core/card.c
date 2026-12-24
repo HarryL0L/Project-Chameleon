@@ -240,8 +240,8 @@ static int64_t file_open(struct caller *c, int render, int *read_end)
             comm[strcspn(comm, "\n")] = 0;
         fclose(fp);
     }
-    cham_log("%s (pid %d) opened the %s%s", comm, (int)c->pid, render ? "render node" : "card",
-             f->master ? ", DRM master" : "");
+    cham_info("%s (pid %d) opened the %s%s", comm, (int)c->pid, render ? "render node" : "card",
+              f->master ? ", DRM master" : "");
     return CARD_FILE(f->id, render);
 }
 

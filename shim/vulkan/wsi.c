@@ -905,13 +905,13 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateSwapchainKHR(VkDevice device, const 
     if (!why) {
         static int said;
         if (!said++)
-            cham_log("vulkan: windows get this driver's own swapchains (%u images%s)", sc->count,
-                     sc->copy ? ", each copied into its buffer" : sc->srgb_view ? ", sRGB through views" : "");
+            cham_info("vulkan: windows get this driver's own swapchains (%u images%s)", sc->count,
+                      sc->copy ? ", each copied into its buffer" : sc->srgb_view ? ", sRGB through views" : "");
         static int told;
         if ((pCreateInfo->imageFormat == VK_FORMAT_R8G8B8A8_SRGB ||
              pCreateInfo->imageFormat == VK_FORMAT_B8G8R8A8_SRGB) && !told++)
-            cham_log("vulkan: an sRGB swapchain (image use 0x%x): %s", (unsigned)pCreateInfo->imageUsage,
-                     sc->srgb_view ? "drawn without a copy" : "each frame copied");
+            cham_info("vulkan: an sRGB swapchain (image use 0x%x): %s", (unsigned)pCreateInfo->imageUsage,
+                      sc->srgb_view ? "drawn without a copy" : "each frame copied");
         sc->own = 1;
         sc->real = (VkSwapchainKHR)(uintptr_t)sc;
     } else if (s && pCreateInfo->imageFormat != VK_FORMAT_R8G8B8A8_UNORM &&

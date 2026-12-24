@@ -127,7 +127,7 @@ static void keyboard_keymap(void *data, struct wl_proxy *kb, uint32_t format, in
     /* KWin sends a keymap again whenever it changes. */
     static int logged;
     if (!logged++)
-        cham_log("input: typed text goes to the evdev keyboard through the desktop's layout");
+        cham_info("input: typed text goes to the evdev keyboard through the desktop's layout");
 }
 
 static void (*k_keyboard_listener[])(void) = {

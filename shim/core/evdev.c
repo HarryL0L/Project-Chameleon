@@ -378,11 +378,11 @@ static void serve(int c)
                 g_monitors[i].fd = c;
                 g_monitors[i].subsystems = subsystems;
                 c = -1;
-                cham_log("udev: a program watches %s devices",
-                         subsystems == CHAM_UEVENT_SUBSYSTEM_DRM     ? "drm"
-                         : subsystems == CHAM_UEVENT_SUBSYSTEM_INPUT ? "input"
-                         : subsystems                                ? "drm and input"
-                                                                     : "other");
+                cham_info("udev: a program watches %s devices",
+                          subsystems == CHAM_UEVENT_SUBSYSTEM_DRM     ? "drm"
+                          : subsystems == CHAM_UEVENT_SUBSYSTEM_INPUT ? "input"
+                          : subsystems                                ? "drm and input"
+                                                                      : "other");
             }
         pthread_mutex_unlock(&g_evdev_lock);
         goto done;
@@ -409,8 +409,8 @@ static void serve(int c)
     int readers = d->reader_count;
     pthread_mutex_unlock(&g_evdev_lock);
     if (c < 0)
-        cham_log("evdev: a program opened the %s (%d reader%s)", d->info.name + strlen("Chameleon "), readers,
-                 readers == 1 ? "" : "s");
+        cham_info("evdev: a program opened the %s (%d reader%s)", d->info.name + strlen("Chameleon "), readers,
+                  readers == 1 ? "" : "s");
 done:
     if (c >= 0)
         close(c);
@@ -469,7 +469,7 @@ static void *server_main(void *arg)
             d->reader_count--;
             if (d->grab == i)
                 d->grab = -1;
-            cham_log("evdev: a program closed the %s", d->info.name + strlen("Chameleon "));
+            cham_info("evdev: a program closed the %s", d->info.name + strlen("Chameleon "));
         }
         pthread_mutex_unlock(&g_evdev_lock);
     }
@@ -540,7 +540,7 @@ void evdev_uevent(uint32_t what)
         if (n > 0) /* half a record: its stream is broken, it ends here */
             shutdown(g_monitors[i].fd, SHUT_RDWR);
     }
-    cham_log("udev: card hotplug sent to %d monitor%s", sent, sent == 1 ? "" : "s");
+    cham_info("udev: card hotplug sent to %d monitor%s", sent, sent == 1 ? "" : "s");
     pthread_mutex_unlock(&g_evdev_lock);
 }
 

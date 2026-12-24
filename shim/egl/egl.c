@@ -174,8 +174,8 @@ EGLAPI EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay dpy, EGLConfig config,
         int priority = a[0] == EGL_CONTEXT_PRIORITY_LEVEL_IMG;
         if ((robust && !keep("robust")) || (priority && !keep("priority"))) {
             if (logged++ < 8)
-                cham_log("dropping context attribute 0x%x (set CHAMELEON_EGL_KEEP=%s to keep it)", a[0],
-                         robust ? "robust" : "priority");
+                cham_info("dropping context attribute 0x%x (set CHAMELEON_EGL_KEEP=%s to keep it)", a[0],
+                          robust ? "robust" : "priority");
             continue;
         }
         filtered[n++] = a[0];

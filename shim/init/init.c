@@ -154,9 +154,10 @@ static void pick_cores(void)
         return;
     }
     core_list(&chosen, list, sizeof list);
+    const char *log = getenv("CHAMELEON_LOG");
     if (sched_setaffinity(0, sizeof chosen, &chosen) != 0)
         fprintf(stderr, "chameleon: init: the session stays on every core: can't put it on cores %s: %s\n", list, strerror(errno));
-    else
+    else if (!log || strcmp(log, "quiet") != 0 || getenv("CHAMELEON_DEBUG_LOG")) /* as cham_info() */
         fprintf(stderr, "chameleon: the session runs on cores %s%s\n", list, why);
 }
 

@@ -86,7 +86,7 @@ const char *cham_wl_vendor_string(void)
     if (qt < 0) {
         qt = qt_is_desktop_gl();
         if (qt)
-            cham_log("wayland: desktop-OpenGL Qt: steering it to OpenGL ES (EGL vendor string with \"NVIDIA\")");
+            cham_info("wayland: desktop-OpenGL Qt: steering it to OpenGL ES (EGL vendor string with \"NVIDIA\")");
     }
     return qt ? "Chameleon (Android OpenGL ES; no desktop GL, like NVIDIA EGL for Qt)" : NULL;
 }

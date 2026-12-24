@@ -197,7 +197,7 @@ static int driver_works(void *vulkan, const char *dir, const char *name, const s
         set_logger(g_heard.android);
 
     if (gpus > 0 && loaded) {
-        cham_log("vulkan: the driver %s%s is loaded and drives %s", dir, name, gpu.deviceName);
+        cham_info("vulkan: the driver %s%s is loaded and drives %s", dir, name, gpu.deviceName);
         return 1;
     }
     if (gpus > 0)

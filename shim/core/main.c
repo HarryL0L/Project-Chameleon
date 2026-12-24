@@ -143,6 +143,6 @@ int main(int argc, char **argv)
         sleep(1);
     if (report_debug())
         report_write(stderr);
-    cham_log("the session ended: chameleon-kernel stops");
+    cham_info("the session ended: chameleon-kernel stops");
     return 0;
 }

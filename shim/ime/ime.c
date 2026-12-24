@@ -144,7 +144,9 @@ static void connect_shim(void)
     }
     g_shim = fd;
     g_shim_since = now_ms();
-    if (!g_retry_ms)
+    const char *log = getenv("CHAMELEON_LOG");
+    int quiet = log && strcmp(log, "quiet") == 0 && !getenv("CHAMELEON_DEBUG_LOG"); /* as cham_info() */
+    if (!g_retry_ms && !quiet)
         LOG("connected; the Android keyboard's text goes to text fields\n");
     tell_shim();
 }

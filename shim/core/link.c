@@ -115,12 +115,12 @@ static void stats_maybe_log_locked(void)
         return;
     if (g_stats.commits || g_stats.flips) {
         unsigned shown = g_stats.flips - g_stats.simulated;
-        cham_log("last 5 s: %u commits, %u presented, %u not shown (no app surface), %u flips (%u simulated); "
-                 "commit to shown %.1f ms avg, %.1f max; %u waited for Android, %u used a second frame there; "
-                 "%u on the display's vsync",
-                 g_stats.commits, g_stats.presented, g_stats.not_shown, g_stats.flips, g_stats.simulated,
-                 shown ? g_stats.wait_sum / shown / 1e6 : 0.0, g_stats.wait_max / 1e6, g_stats.held,
-                 g_stats.second, g_stats.on_vsync);
+        cham_info("last 5 s: %u commits, %u presented, %u not shown (no app surface), %u flips (%u simulated); "
+                  "commit to shown %.1f ms avg, %.1f max; %u waited for Android, %u used a second frame there; "
+                  "%u on the display's vsync",
+                  g_stats.commits, g_stats.presented, g_stats.not_shown, g_stats.flips, g_stats.simulated,
+                  shown ? g_stats.wait_sum / shown / 1e6 : 0.0, g_stats.wait_max / 1e6, g_stats.held,
+                  g_stats.second, g_stats.on_vsync);
     }
     g_total.commits += g_stats.commits;
     g_total.presented += g_stats.presented;
@@ -250,7 +250,7 @@ static void vsync_seen_locked(uint64_t t)
             g_vsync_ref_ns = t, g_vsync_period = 0; /* the display runs at another rate */
     }
     if (!g_vsync_ns)
-        cham_log("vblank ticks follow the display's vsync (Android's present fences)");
+        cham_info("vblank ticks follow the display's vsync (Android's present fences)");
     g_vsync_ns = t;
 }
 
@@ -567,7 +567,7 @@ static void schedule_tick_locked(void)
     int queue = g_android_queue ? g_android_queue : g_back_pressure ? 2 : 1;
     static int logged;
     if (queue != logged) {
-        cham_log("up to %d frame%s may wait in Android", queue, queue > 1 ? "s" : "");
+        cham_info("up to %d frame%s may wait in Android", queue, queue > 1 ? "s" : "");
         logged = queue;
     }
     uint64_t must_latch = queue >= 2 ? g_flip.prev2_frame : g_flip.prev_frame;
@@ -815,7 +815,7 @@ static void surface_changed_locked(int had_surface)
         uint64_t s = (now_ns() - g_surface_gone_ns) / 1000000000ull;
         g_surface_gone_ns = 0;
         if (s >= 2) {
-            cham_log("the app's window is back after %llu s", (unsigned long long)s);
+            cham_info("the app's window is back after %llu s", (unsigned long long)s);
             g_returned = 1;
         }
     }
@@ -947,7 +947,7 @@ static void *reader_main(void *arg)
             link_screen_off_locked(1); /* the app shows "tap to wake" */
         memset(g_slots, 0, sizeof g_slots);
         pthread_mutex_unlock(&g_lock);
-        cham_log("connected to the presenter (pid %d)", (int)getpid());
+        cham_info("connected to the presenter (pid %d)", (int)getpid());
 
         for (;;) {
             struct cham_msg m;

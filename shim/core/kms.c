@@ -262,7 +262,7 @@ static void kms_init(void)
     int timeout_ms = (wait ? atoi(wait) : 30) * 1000;
     cham_log("waiting up to %d s for the Chameleon app to report its screen", timeout_ms / 1000);
     if (link_wait_config(&w, &h, &mhz, &win_w, &win_h, timeout_ms)) {
-        cham_log("screen %ux%u @ %.2f Hz (window %ux%u)", w, h, mhz / 1000.0, win_w, win_h);
+        cham_info("screen %ux%u @ %.2f Hz (window %ux%u)", w, h, mhz / 1000.0, win_w, win_h);
     } else {
         const char *mode = getenv("CHAMELEON_MODE");
         double hz = 60;
@@ -307,7 +307,7 @@ int kms_panel(uint32_t width, uint32_t height, uint32_t refresh_mhz)
                   abs((int32_t)refresh_mhz - (int32_t)g_mode_mhz) > REFRESH_SLACK_MHZ;
     if (changed) {
         make_mode(width, height, refresh_mhz);
-        cham_log("connector mode now %ux%u @ %.2f Hz", width, height, refresh_mhz / 1000.0);
+        cham_info("connector mode now %ux%u @ %.2f Hz", width, height, refresh_mhz / 1000.0);
     }
     pthread_mutex_unlock(&g_lock);
     return changed;
@@ -1429,7 +1429,7 @@ static int apply(struct fake_fd *f, struct kms_state s, int touched, uint32_t fl
     free_unused_fbs(); /* a closed framebuffer the plane just let go of */
 
     if (new_size)
-        cham_log("the compositor set mode %ux%u", mode->hdisplay, mode->vdisplay);
+        cham_info("the compositor set mode %ux%u", mode->hdisplay, mode->vdisplay);
     /* Off after having been on: the compositor's DPMS off (CRTC inactive, mode
      * cleared) or the DPMS property; e.g. Plasma's power management after a
      * while without input. */
@@ -1437,7 +1437,7 @@ static int apply(struct fake_fd *f, struct kms_state s, int touched, uint32_t fl
         g_screen_was_on = 1;
     int screen_off = g_screen_was_on && !(on && s.dpms == 0);
     if (screen_off != g_screen_off) {
-        cham_log("the compositor turned its screen %s", screen_off ? "off" : "on");
+        cham_info("the compositor turned its screen %s", screen_off ? "off" : "on");
         link_screen_off_locked(screen_off);
     }
     g_screen_off = screen_off;

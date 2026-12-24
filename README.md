@@ -431,8 +431,9 @@ CHAMELEON_VULKAN_DRIVER=$HOME/drivers/turnip.so chameleon startplasma-wayland
 The driver must be an Android build (the kind emulators load), not a Linux
 one. If it can't be loaded, Chameleon says why and uses the phone's driver.
 
-More switches and the details of each piece are in
-[`shim/README.md`](shim/README.md).
+Every switch, such as `CHAMELEON_LOG=quiet` for fewer lines in the terminal,
+is listed in [`docs/VARIABLES.md`](docs/VARIABLES.md); the details of each
+piece are in [`shim/README.md`](shim/README.md).
 Questions people ask often (phones, GPUs, proot, other desktops) are
 answered in [`docs/FAQ.md`](docs/FAQ.md).
 

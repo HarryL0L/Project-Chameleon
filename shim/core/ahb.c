@@ -690,8 +690,8 @@ static struct cham_bo *bo_new(AHardwareBuffer *buffer, const native_handle *nh, 
     } else {
         static int said;
         if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
-            cham_log("buffers: this kernel's dmabufs can't be told apart (before Linux 5.3); "
-                     "each buffer goes by a file of its own instead");
+            cham_info("buffers: this kernel's dmabufs can't be told apart (before Linux 5.3); "
+                      "each buffer goes by a file of its own instead");
         fd = (int)syscall(__NR_memfd_create, STAND_IN_NAME, 1u /* MFD_CLOEXEC */);
         /* as long as the buffer, for who asks a dmabuf its size */
         if (fd >= 0 && ftruncate(fd, (off_t)(stride ? stride : width * cham_format_cpp(format)) * height) != 0) {
@@ -714,8 +714,8 @@ static struct cham_bo *bo_new(AHardwareBuffer *buffer, const native_handle *nh, 
          * need a framebuffer's pitch to say. */
         static int said;
         if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
-            cham_log("buffers: the phone's allocator gives no row length for a %ux%u buffer; "
-                     "%u bytes (the width) are reported", width, height, width * cham_format_cpp(format));
+            cham_info("buffers: the phone's allocator gives no row length for a %ux%u buffer; "
+                      "%u bytes (the width) are reported", width, height, width * cham_format_cpp(format));
         stride = width * cham_format_cpp(format);
     }
     struct cham_bo *bo = calloc(1, sizeof *bo);

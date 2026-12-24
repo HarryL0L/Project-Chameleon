@@ -194,7 +194,7 @@ static void build_extensions_locked(void)
             memcpy(out, p, n);
             out += n;
         } else if (n) {
-            cham_log("hiding GL extension %.*s", (int)n, p);
+            cham_info("hiding GL extension %.*s", (int)n, p);
         }
         p = e;
     }
@@ -206,7 +206,7 @@ static void build_extensions_locked(void)
         strcpy(out, k_implied[i].name);
         out += strlen(out);
         g_ext_count++;
-        cham_log("adding GL extension %s (provided by the driver under another name)", k_implied[i].name);
+        cham_info("adding GL extension %s (provided by the driver under another name)", k_implied[i].name);
     }
     /* glGetStringi needs NUL-terminated names: split a private copy */
     char *names = strdup(g_ext_string);
@@ -375,7 +375,7 @@ static int stamps_check(void)
     const char *exts = dpy != EGL_NO_DISPLAY && G.query_string ? G.query_string(dpy, EGL_EXTENSIONS) : NULL;
     if (!exts || !strstr(exts, "EGL_ANDROID_native_fence_sync") || !G.create || !G.destroy || !G.dup || !G.flush ||
         !G.counter || !G.get_i64 || !(G.get_i64_ext || G.get_ui64_ext)) {
-        cham_log("hiding GL extension " TIMER_QUERY ": no native fences to time the GPU with");
+        cham_info("hiding GL extension " TIMER_QUERY ": no native fences to time the GPU with");
         return 0;
     }
     uint64_t before = monotonic_ns(), ns = 0;
@@ -393,9 +393,9 @@ static int stamps_check(void)
     uint64_t after = monotonic_ns();
     ok = r == 1 && ns + 1000000 >= before && ns <= after + 1000000;
     if (ok)
-        cham_log("GPU timestamps come from Android fences (not the driver's clock)");
+        cham_info("GPU timestamps come from Android fences (not the driver's clock)");
     else
-        cham_log("hiding GL extension " TIMER_QUERY ": fences report no usable time");
+        cham_info("hiding GL extension " TIMER_QUERY ": fences report no usable time");
     g_stamps = ok;
     return ok;
 }

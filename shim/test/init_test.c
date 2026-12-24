@@ -371,6 +371,10 @@ int main(int argc, char **argv)
         fake_cores(dir, allowed, two_kinds);
         CHECK(cores_of(init, argv[0], said, sizeof said) == upper && strstr(said, "the session runs on cores"),
               "two kinds of core: the session runs on the faster (%s)", said);
+        setenv("CHAMELEON_LOG", "quiet", 1);
+        CHECK(cores_of(init, argv[0], said, sizeof said) == upper && !strstr(said, "the session runs on"),
+              "CHAMELEON_LOG=quiet: the same cores, not said");
+        unsetenv("CHAMELEON_LOG");
         if (g_cores >= 3) {
             fake_cores(dir, allowed, three_kinds);
             CHECK(cores_of(init, argv[0], said, sizeof said) == upper, "three kinds: all but the slowest kind");

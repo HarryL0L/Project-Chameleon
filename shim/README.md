@@ -118,26 +118,8 @@ and the default display with `CHAMELEON_EGL_DEFAULT=1`; X11 windows and other
 compositors still go to Mesa. Check it
 with the probe: `CHAMELEON_PROBE_GLVND=1 CHAMELEON_EGL_DEFAULT=1 ./ahb_probe`.
 
-Useful variables: `CHAMELEON_WAIT` (seconds to wait for the app, default 30),
-`CHAMELEON_MODE=1080x2400@120` (mode if the app isn't open), `CHAMELEON_DPI`
-(default 400; decides KWin's default scale), `CHAMELEON_RESIZE=0` (KWin's
-screen keeps its first size instead of following the app's window),
-`CHAMELEON_VULKAN=0` (the session without the card's Vulkan driver) or
-`CHAMELEON_VULKAN=all` (every installed Vulkan driver next to it),
-`CHAMELEON_VULKAN_DRIVER=/a/driver.so` (another driver below the card's
-Vulkan driver in place of the phone's own; see below),
-`CHAMELEON_ANDROID_NAMESPACE=0` (Android's libraries loaded among the
-program's own, as before there was a namespace for them; see below),
-`CHAMELEON_VULKAN_WSI=android` (Vulkan windows on Android's own swapchain
-instead of the driver's; see below),
-`CHAMELEON_SYNC_WAIT=1` (programs wait for the GPU before handing any frame
-over, whoever reads it; see the buffers' fences below),
-`CHAMELEON_CPUS=all` (the session on every core; by default `chameleon-init`
-puts it on the cores whose top clock is above the slowest kind's, which the
-terminal names; a list such as `CHAMELEON_CPUS=4-7` names the cores),
-`CHAMELEON_OWN_FILES=refuse` (a program's stat of one of its own open files
-that Android refuses stays refused; by default it is answered, as Linux
-answers it, since Chromium's GPU process stops when it is not).
+The variables Chameleon reads, with their defaults, are listed in
+[`docs/VARIABLES.md`](../docs/VARIABLES.md).
 `LIBSEAT_BACKEND` is set to `noop` unless already set: compositors that
 open their devices through libseat (sway, Weston) find no seatd or logind
 in a session, and libseat never picks `noop` by itself.

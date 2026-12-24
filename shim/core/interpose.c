@@ -245,8 +245,8 @@ static int own_stat(int ret, int fd, struct stat *st)
     st->st_gid = getgid();
     st->st_blksize = 4096;
     if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4)
-        cham_log("Android refuses this program a stat of its own open file %s; it is answered here, as "
-                 "Linux would (CHAMELEON_OWN_FILES=refuse leaves the refusal)", link);
+        cham_info("Android refuses this program a stat of its own open file %s; it is answered here, as "
+                  "Linux would (CHAMELEON_OWN_FILES=refuse leaves the refusal)", link);
     return 0;
 }
 

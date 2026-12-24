@@ -50,7 +50,7 @@ void text_ime_attach(int fd)
         close(g_ime); /* a new one replaces it (the compositor restarted it) */
     g_ime = fd;
     g_ime_active = 0;
-    cham_log("text: Chameleon's input method connected");
+    cham_info("text: Chameleon's input method connected");
 }
 
 int text_ime_fd(void)
