@@ -276,6 +276,11 @@ tree_check "nothing to say when it is right" '[ ! -s "$OUT/tree-quiet.txt" ]'
 cc -O1 -Wall -Wextra -o "$OUT/small_stack_test" shim/test/small_stack_test.c -lpthread
 CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR="$OUT/tree-run" LD_PRELOAD="$OUT/libchameleon_udev.so" \
     "$OUT/small_stack_test"
+cc -O1 -g -Wall -Wextra -shared -fPIC -DPLUGIN -o "$OUT/udev_plugin.so" shim/test/udev_plugin_test.c \
+    $(pkg-config --cflags --libs libudev)
+cc -O1 -g -Wall -Wextra -o "$OUT/udev_plugin_test" shim/test/udev_plugin_test.c -ldl
+CHAMELEON_DRM_CARD=0 CHAMELEON_DRM_RENDER=128 XDG_RUNTIME_DIR="$OUT/tree-run" LD_PRELOAD="$OUT/libchameleon_udev.so" \
+    "$OUT/udev_plugin_test" "$OUT/udev_plugin.so"
 env -u CHAMELEON_DRM_CARD -u CHAMELEON_DRM_RENDER XDG_RUNTIME_DIR="$OUT/tree-run" LD_PRELOAD="$OUT/libchameleon_udev.so" \
     readlink /sys/dev/char/226:0 2>&1 > /dev/null | { grep "chameleon:" || :; } > "$OUT/tree-numbers.txt"
 tree_check "a program without the session's numbers says so" \

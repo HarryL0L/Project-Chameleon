@@ -45,10 +45,24 @@ struct udev_device;
 struct udev_enumerate;
 struct udev_list_entry;
 
+/* The real libudev's `name`. A plugin can bring libudev into the program long
+ * after its start, where RTLD_NEXT doesn't look. The handle is kept: NEXT
+ * keeps the function's address, so libudev must stay when the plugin goes. */
+static void *real_udev(const char *name)
+{
+    void *f = cham_next(name);
+    if (f)
+        return f;
+    void *h = dlopen("libudev.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (!h)
+        h = dlopen("libudev.so", RTLD_LAZY | RTLD_NOLOAD); /* Termux's */
+    return h ? dlsym(h, name) : NULL;
+}
+
 #define NEXT(name)                                     \
     static __typeof__(name) *next_##name;              \
     if (!next_##name)                                  \
-        *(void **)&next_##name = cham_next(#name)
+        *(void **)&next_##name = real_udev(#name)
 
 #define MAGIC_ENTRY 0x43484d4c454e5452ull  /* "CHMLENTR" */
 #define MAGIC_DEVICE 0x43484d4c44455643ull /* "CHMLDEVC" */
@@ -403,6 +417,26 @@ DEVICE_GETTER(struct udev_list_entry *, udev_device_get_devlinks_list_entry, NUL
 DEVICE_GETTER(struct udev_list_entry *, udev_device_get_tags_list_entry,
               d->ntags ? (struct udev_list_entry *)d->tags : NULL)
 DEVICE_GETTER(struct udev_list_entry *, udev_device_get_sysattr_list_entry, NULL)
+DEVICE_GETTER(struct udev_list_entry *, udev_device_get_current_tags_list_entry,
+              d->ntags ? (struct udev_list_entry *)d->tags : NULL)
+DEVICE_GETTER(unsigned long long, udev_device_get_usec_since_initialized, 0)
+
+EXPORT int udev_device_has_tag(struct udev_device *device, const char *tag);
+EXPORT int udev_device_has_current_tag(struct udev_device *device, const char *tag)
+{
+    if (is_dev(device))
+        return udev_device_has_tag(device, tag);
+    NEXT(udev_device_has_current_tag);
+    return next_udev_device_has_current_tag ? next_udev_device_has_current_tag(device, tag) : 0;
+}
+
+EXPORT int udev_device_set_sysattr_value(struct udev_device *device, const char *sysattr, const char *value)
+{
+    if (is_dev(device))
+        return -ENOENT;
+    NEXT(udev_device_set_sysattr_value);
+    return next_udev_device_set_sysattr_value ? next_udev_device_set_sysattr_value(device, sysattr, value) : -ENOSYS;
+}
 
 EXPORT struct udev_device *udev_device_ref(struct udev_device *device)
 {
