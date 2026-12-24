@@ -90,6 +90,7 @@ static struct mt {         /* a multitouch device (protocol B) */
 } g_touch, g_pad;
 static int32_t g_pad_size; /* the touchpad's axes: the screen's longer side, in pixels */
 static uint32_t g_window_w, g_window_h; /* input thread: the app's whole window, 0 = not reported */
+static uint32_t g_surface_w, g_surface_h; /* input thread: the part of it that shows the desktop, likewise */
 static int32_t g_wheel_rest[2]; /* hi-res wheel movement short of a whole notch */
 static int64_t g_event_time; /* ns, from CHAM_INPUT_TIME; 0 = none yet */
 static struct device *g_pointer = &g_dev[DEV_MOUSE]; /* the mouse or the tablet, whichever moved last */
@@ -710,6 +711,41 @@ void evdev_window(uint32_t width, uint32_t height)
     g_window_h = height;
 }
 
+void evdev_surface(uint32_t width, uint32_t height)
+{
+    g_surface_w = width;
+    g_surface_h = height;
+}
+
+/* v (16.16) of `size` pixels, as a fraction of the `len` pixels from `at` on;
+ * outside them, their edge. */
+static int32_t part_of(int32_t v, int64_t size, int64_t at, int64_t len)
+{
+    int64_t f = (v * size - at * 65536) / len;
+    return (int32_t)(f < 0 ? 0 : f > 65535 ? 65535 : f);
+}
+
+/* A place on the app's surface as one on the desktop. They are the same
+ * until the compositor sets a mode of another shape than the panel's: the
+ * app then shows the desktop as large as it fits, centred, with black bars
+ * (its place() in presenter.cpp has the same rule). */
+static void on_desktop(int32_t *x, int32_t *y)
+{
+    int64_t w = g_surface_w, h = g_surface_h;
+    uint32_t mode_w, mode_h;
+    kms_mode_size(&mode_w, &mode_h);
+    if (!w || !h || !mode_w || !mode_h || (mode_w >= w && mode_h >= h && mode_w - w < 8 && mode_h - h < 8))
+        return;
+    int64_t fit_w = mode_w * h / mode_h;
+    if (fit_w > 0 && fit_w < w - 1) {
+        *x = part_of(*x, w, (w - fit_w) / 2, fit_w);
+    } else if (fit_w > w + 1) {
+        int64_t fit_h = mode_h * w / mode_w;
+        if (fit_h > 0)
+            *y = part_of(*y, h, (h - fit_h) / 2, fit_h);
+    }
+}
+
 /* pos as fractions of the screen; the touchpad's axes are its pixels. The
  * touchpad is the app's whole window, also where the keyboard covers the
  * desktop, so its pixels don't change with the desktop's size; an app that
@@ -741,6 +777,8 @@ static void position(struct device *d, struct mt *t, int slot, uint64_t pos)
             x = x < size ? x : size - 1;
             y = y < size ? y : size - 1;
         }
+    } else {
+        on_desktop(&x, &y);
     }
     if (x == t->x[slot] && y == t->y[slot])
         return;
@@ -890,8 +928,10 @@ int evdev_input(const struct cham_msg *m)
     case CHAM_INPUT_POINTER_ABS: {
         struct device *t = &g_dev[DEV_TABLET];
         g_pointer = t;
-        add(t, EV_ABS, ABS_X, (int32_t)CHAM_INPUT_X(m->b));
-        add(t, EV_ABS, ABS_Y, (int32_t)CHAM_INPUT_Y(m->b));
+        int32_t x = (int32_t)CHAM_INPUT_X(m->b), y = (int32_t)CHAM_INPUT_Y(m->b);
+        on_desktop(&x, &y);
+        add(t, EV_ABS, ABS_X, x);
+        add(t, EV_ABS, ABS_Y, y);
         flush(t);
         return 1;
     }

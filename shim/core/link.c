@@ -37,6 +37,7 @@ static int g_sock = -1;
 static uint64_t g_gen;              /* bumped per presenter connection */
 static struct cham_bo *g_slots[MAX_SLOTS];
 static uint32_t g_cfg_w, g_cfg_h;
+static uint32_t g_cfg_mhz;          /* the panel's refresh rate, as this app's CONFIG says */
 static int g_cfg_seen;              /* a non-zero CONFIG ever arrived */
 static uint64_t g_surface_gone_ns;  /* when the app's surface went away (0: it has one, or never had) */
 static int g_returned;              /* it is back: the next PING's answer from the compositor is logged */
@@ -194,7 +195,7 @@ static int g_present_fd[PRESENT_FENCES]; /* not signalled yet, oldest first */
 static int g_present_fds;
 static uint64_t g_vsync_ns;              /* newest vsync seen */
 static uint64_t g_vsync_ref_ns;          /* an older one: the period is measured from it */
-static uint64_t g_vsync_period;          /* measured, 0 until known */
+static uint64_t g_vsync_period;          /* the panel's, measured; 0 until known */
 static uint64_t g_mode_period;           /* the mode's (the compositor's) refresh period */
 static uint64_t g_latches[LATCHES];      /* recent latch times */
 static unsigned g_latch_next;
@@ -231,9 +232,19 @@ static int fence_time(int fd, uint64_t *ns)
     return t ? 1 : -1;
 }
 
+/* The panel's refreshes in one of the mode's: 2 for a 60 Hz mode while the
+ * panel runs at 120 Hz. 0: no whole number (60 Hz on a 90 Hz panel). */
+static uint64_t panel_refreshes_locked(void)
+{
+    uint64_t twentieths = g_mode_period * g_cfg_mhz / 50000000000ull, n = (twentieths + 10) / 20;
+    if (!g_cfg_mhz || n <= 1) /* a panel slower than the mode: as if it ran at its rate */
+        return !g_cfg_mhz || twentieths <= 22 ? 1 : 0;
+    return twentieths + n >= 20 * n && twentieths <= 21 * n ? n : 0;
+}
+
 static void vsync_seen_locked(uint64_t t)
 {
-    uint64_t p = g_mode_period;
+    uint64_t every = panel_refreshes_locked(), p = every ? g_mode_period / every : 0;
     if (!p || t <= g_vsync_ns)
         return;
     if (!g_vsync_ref_ns || t - g_vsync_ref_ns > 4000000000ull)
@@ -296,11 +307,12 @@ static uint64_t phase_of(uint64_t t, uint64_t base, uint64_t p)
     return (uint64_t)(r < 0 ? r + (int64_t)p : r);
 }
 
-/* The grid: ticks at anchor + k * period. 1: on the display's vsync; 0: on
+/* The grid: ticks at anchor + k * period. 1: on the display's vsync (each of
+ * the panel's, tick_locked() takes the mode's of them); 0: on
  * the last latch (no vsyncs known); -1: none yet. */
 static int grid_locked(uint64_t now, uint64_t *anchor, uint64_t *period)
 {
-    uint64_t p = g_mode_period, v = g_vsync_period;
+    uint64_t every = panel_refreshes_locked(), p = every ? g_mode_period / every : 0, v = g_vsync_period;
     int measured = v > p - p / 20 && v < p + p / 20; /* ...and still the mode's rate */
     if (measured)
         p = v;
@@ -368,6 +380,10 @@ static uint64_t tick_locked(uint64_t t, int nearest)
     if (grid == 1) {
         while (g_last_flip_ns && tick < g_last_flip_ns + p / 2)
             tick += p;
+        /* a mode slower than the panel: whole refreshes of the mode apart */
+        uint64_t every = panel_refreshes_locked(), since = tick - g_last_flip_ns;
+        if (every > 1 && g_last_flip_ns && since < GRID_MAX_AGE_NS)
+            tick += (every - (since + p / 2) / p % every) % every * p;
         g_flip.grid = 1;
     }
     return tick;
@@ -828,6 +844,10 @@ static void handle_msg_locked(const struct cham_msg *m, int *fd)
         int had_surface = g_cfg_w && g_cfg_h;
         g_cfg_w = CHAM_CONFIG_WIDTH(m);
         g_cfg_h = CHAM_CONFIG_HEIGHT(m);
+        if ((uint32_t)m->b != g_cfg_mhz) {
+            g_cfg_mhz = (uint32_t)m->b;
+            g_vsync_ref_ns = g_vsync_period = 0; /* measured at the old rate */
+        }
         surface_changed_locked(had_surface);
         g_back_pressure = !!(m->id & CHAM_CONFIG_BACK_PRESSURE);
         g_cfg_cursor = !!(m->id & CHAM_CONFIG_CURSOR);

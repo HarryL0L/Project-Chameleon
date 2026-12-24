@@ -163,9 +163,13 @@ session running.
 <summary><b>Display</b>: the card, modes, planes and page flips</summary>
 
 - One connector with an EDID (the phone's physical size, the app's window
-  size and the panel's refresh rate as its mode), one CRTC, a primary plane
+  size and the panel's refresh rate as its own mode), one CRTC, a primary plane
   and a cursor plane. The cursor is its own Android layer, so moving the
   pointer doesn't redraw the desktop.
+- Lower resolutions such as 1920x1080 and 1280x720 are listed next to the
+  phone's own, as for a laptop's panel, so any desktop can offer them. The
+  picture is scaled to the screen with its shape kept, touches land on what
+  they show, and in portrait the sizes are turned sideways.
 - Atomic commits behave as the kernel's do: `TEST_ONLY`, `EBUSY` while a
   flip is pending, fences in and events out. Each open file has its own DRM
   state, released when its last copy closes, even in a process that died.

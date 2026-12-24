@@ -618,6 +618,53 @@ static int run_self(const char *mode, const char *arg)
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* 120 flips on the display of VSYNC_PERIOD, whose refreshes the mode takes
+ * `every` of: whole refreshes of the mode apart, though Android's latch
+ * times wander. */
+static void vsync_flips(int fd, uint32_t plane_id, uint32_t p_fb, const uint32_t *fbs, unsigned every)
+{
+    const uint64_t period = VSYNC_PERIOD * every;
+    g_recorded = 0;
+    static uint64_t v0; /* one display: its vsync goes on between calls */
+    if (!v0)
+        v0 = now_ns();
+    g_vsync0 = v0;
+    int ok = 1;
+    for (int i = 0; i < 160 && ok; i++) {
+        g_record = i >= 40; /* the grid is known by then */
+        flip_to(fd, plane_id, p_fb, fbs[i % 3]);
+        ok = wait_flip(fd, 200);
+    }
+    g_record = 0;
+    usleep(30000);
+    g_vsync0 = 0;
+    int whole = 0, phase_ok = 0;
+    double worst = 0, worst_phase = 0;
+    for (int i = 0; i < g_recorded; i++) {
+        if (i) {
+            uint64_t d = g_flip_times[i] - g_flip_times[i - 1];
+            uint64_t n = (d + period / 2) / period;
+            double off = ((double)d - (double)(n * period)) / 1e6;
+            off = off < 0 ? -off : off;
+            whole += n >= 1 && off < 0.25;
+            if (off > worst)
+                worst = off;
+        }
+        /* at the start of the stretch Android latches in */
+        double ph = (double)((g_flip_times[i] + VSYNC_LATCH - v0) % VSYNC_PERIOD) / 1e6;
+        if (ph > VSYNC_PERIOD / 2e6)
+            ph -= VSYNC_PERIOD / 1e6;
+        phase_ok += ph > -0.3 && ph < 0.8;
+        if ((ph < 0 ? -ph : ph) > (worst_phase < 0 ? -worst_phase : worst_phase))
+            worst_phase = ph;
+    }
+    CHECK(ok && g_recorded == 120, "120 flips while Android's latch times wander by 3 ms");
+    CHECK(whole == g_recorded - 1, "...all whole refreshes apart (%d of %d; worst %.2f ms off)", whole,
+          g_recorded - 1, worst);
+    CHECK(phase_ok == g_recorded, "...at the point Android latches in (%d of %d; worst %.2f ms off)", phase_ok,
+          g_recorded, worst_phase);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "exec-card") == 0)
@@ -680,7 +727,7 @@ int main(int argc, char **argv)
     }
     uint32_t crtc_id = res->crtcs[0], conn_id = res->connectors[0];
     drmModeConnector *conn = drmModeGetConnector(fd, conn_id);
-    CHECK(conn && conn->connection == DRM_MODE_CONNECTED && conn->count_modes == 1, "connector connected, 1 mode");
+    CHECK(conn && conn->connection == DRM_MODE_CONNECTED && conn->count_modes >= 1, "connector connected");
     if (!conn || !conn->count_modes) {
         printf("\nFAILED: no connector mode to test\n");
         return 1;
@@ -1068,42 +1115,25 @@ int main(int argc, char **argv)
     /* Page-flip events come on the display's vsync, whole refreshes apart,
      * though Android's latch times wander. */
     printf("flips on the display's vsync\n");
-    uint64_t v0 = now_ns();
-    g_vsync0 = v0;
-    ok = 1;
-    for (int i = 0; i < 160 && ok; i++) {
-        g_record = i >= 40; /* the grid is known by then */
-        flip_to(fd, plane_id, p_fb, fbs[i % 3]);
-        ok = wait_flip(fd, 200);
-    }
-    g_record = 0;
-    usleep(30000);
-    g_vsync0 = 0;
-    int whole = 0, phase_ok = 0;
-    double worst = 0, worst_phase = 0;
-    for (int i = 0; i < g_recorded; i++) {
-        if (i) {
-            uint64_t d = g_flip_times[i] - g_flip_times[i - 1];
-            uint64_t n = (d + VSYNC_PERIOD / 2) / VSYNC_PERIOD;
-            double off = ((double)d - (double)(n * VSYNC_PERIOD)) / 1e6;
-            off = off < 0 ? -off : off;
-            whole += n >= 1 && off < 0.25;
-            if (off > worst)
-                worst = off;
-        }
-        /* at the start of the stretch Android latches in */
-        double ph = (double)((g_flip_times[i] + VSYNC_LATCH - v0) % VSYNC_PERIOD) / 1e6;
-        if (ph > VSYNC_PERIOD / 2e6)
-            ph -= VSYNC_PERIOD / 1e6;
-        phase_ok += ph > -0.3 && ph < 0.8;
-        if ((ph < 0 ? -ph : ph) > (worst_phase < 0 ? -worst_phase : worst_phase))
-            worst_phase = ph;
-    }
-    CHECK(ok && g_recorded == 120, "120 flips while Android's latch times wander by 3 ms");
-    CHECK(whole == g_recorded - 1, "...all whole refreshes apart (%d of %d; worst %.2f ms off)", whole,
-          g_recorded - 1, worst);
-    CHECK(phase_ok == g_recorded, "...at the point Android latches in (%d of %d; worst %.2f ms off)", phase_ok,
-          g_recorded, worst_phase);
+    vsync_flips(fd, plane_id, p_fb, fbs, 1);
+
+    /* A 60 Hz mode while the panel runs at 120 Hz, as a compositor picks one
+     * from the list: each of its frames is two of the panel's refreshes. */
+    printf("a 60 Hz mode on the 120 Hz panel\n");
+    drmModeModeInfo half = mode;
+    half.clock = mode.clock / 2;
+    half.vrefresh = 60;
+    uint32_t half_blob = 0;
+    drmModeCreatePropertyBlob(fd, &half, sizeof half, &half_blob);
+    req = drmModeAtomicAlloc();
+    drmModeAtomicAddProperty(req, crtc_id, p_mode, half_blob);
+    CHECK(drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL) == 0, "the mode is set");
+    drmModeAtomicFree(req);
+    vsync_flips(fd, plane_id, p_fb, fbs, 2);
+    req = drmModeAtomicAlloc();
+    drmModeAtomicAddProperty(req, crtc_id, p_mode, blob);
+    CHECK(drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL) == 0, "back to 120 Hz");
+    drmModeAtomicFree(req);
 
     printf("app reconnects\n");
     int added = g_buffers_added, accepts = g_accepts;

@@ -275,6 +275,7 @@ static void *input_main(void *arg)
         for (size_t i = 0; i < count; i++) {
             const struct cham_msg *m = &batch[i];
             if (m->type == CHAM_CONFIG) {
+                evdev_surface(CHAM_CONFIG_WIDTH(m), CHAM_CONFIG_HEIGHT(m));
                 config(CHAM_CONFIG_WIDTH(m), CHAM_CONFIG_HEIGHT(m), (uint32_t)m->b);
             } else if (m->type == CHAM_WINDOW) {
                 evdev_window(CHAM_CONFIG_WIDTH(m), CHAM_CONFIG_HEIGHT(m));

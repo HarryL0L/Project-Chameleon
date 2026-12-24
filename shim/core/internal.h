@@ -162,6 +162,8 @@ int evdev_input(const struct cham_msg *m);
 void evdev_app_gone(void); /* input thread: the app went away, release what it held */
 /* The app's whole window (CHAM_WINDOW, input thread): the touchpad spans it. */
 void evdev_window(uint32_t width, uint32_t height);
+/* The part of it that shows the desktop (CHAM_CONFIG, input thread). */
+void evdev_surface(uint32_t width, uint32_t height);
 /* Whether the keyboard device has this Linux key code. */
 int evdev_keyboard_has(unsigned code);
 

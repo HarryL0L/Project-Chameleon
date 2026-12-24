@@ -180,6 +180,108 @@ static int late_app(int c, pthread_t *opener)
     return failures != 0;
 }
 
+/* Where event device n's single finger or pointer went (ABS_X, ABS_Y). */
+static void abs_position(int dev, int *x, int *y)
+{
+    struct input_absinfo ax = {0}, ay = {0};
+    ioctl(dev, EVIOCGABS(ABS_X), &ax);
+    ioctl(dev, EVIOCGABS(ABS_Y), &ay);
+    *x = ax.value;
+    *y = ay.value;
+}
+
+/* The modes named "WxH@Hz " in the connector's order. */
+static void mode_names(const drmModeConnector *conn, char *out, size_t size)
+{
+    out[0] = 0;
+    for (int i = 0; conn && i < conn->count_modes; i++)
+        snprintf(out + strlen(out), size - strlen(out), "%s@%u ", conn->modes[i].name, conn->modes[i].vrefresh);
+}
+
+/* The lower resolutions listed next to the 900x1600 panel's own mode, and
+ * where touches land once one of another shape is set: 768x1024 is shown
+ * 900x1200 in the middle, with 200 pixels of black above and below. */
+static void lower_modes(int c, int fd, drmModeConnector *conn, drmModeRes *res)
+{
+    char names[512], faster[512];
+    mode_names(conn, names, sizeof names);
+    CHECK(strcmp(names, "900x1600@60 900x1440@60 800x1280@60 720x1280@60 768x1024@60 600x800@60 480x640@60 ") == 0,
+          "then the common ones that fit, turned like it: %s", names);
+    int preferred = 0;
+    for (int i = 0; conn && i < conn->count_modes; i++)
+        preferred += !!(conn->modes[i].type & DRM_MODE_TYPE_PREFERRED);
+    CHECK(preferred == 1, "only the panel's own is preferred (%d)", preferred);
+
+    /* the keyboard opens and the panel speeds up: what was picked stays */
+    struct cham_msg cfg = {CHAM_CONFIG, 0, 900 | (uint64_t)1300 << 32, 120000};
+    cham_send(c, &cfg, -1);
+    usleep(200000);
+    drmModeConnector *now = drmModeGetConnector(fd, conn->connector_id);
+    mode_names(now, faster, sizeof faster);
+    CHECK(strcmp(faster, "900x1300@120 800x1280@120 800x1280@60 720x1280@120 720x1280@60 768x1024@120 768x1024@60 "
+                         "600x800@120 600x800@60 480x640@120 480x640@60 ") == 0, "at 120 Hz each at both rates: %s", faster);
+    int same = 0;
+    for (int i = 1; now && i < now->count_modes; i++)
+        for (int k = 1; k < conn->count_modes; k++)
+            same += memcmp(&now->modes[i], &conn->modes[k], sizeof now->modes[i]) == 0;
+    CHECK(same == 5, "...the 60 Hz ones exactly as before (%d of 5)", same);
+    drmModeFreeConnector(now);
+    cfg.a = 900 | (uint64_t)1600 << 32;
+    cfg.b = 60000;
+    cham_send(c, &cfg, -1);
+    usleep(200000);
+
+    drmModeModeInfo *m = NULL;
+    for (int i = 0; conn && i < conn->count_modes; i++)
+        if (strcmp(conn->modes[i].name, "768x1024") == 0)
+            m = &conn->modes[i];
+    uint32_t handle = 0, pitch = 0, fb = 0;
+    uint64_t size = 0;
+    int ok = m && drmModeCreateDumbBuffer(fd, 768, 1024, 32, 0, &handle, &pitch, &size) == 0 &&
+             drmModeAddFB(fd, 768, 1024, 24, 32, pitch, handle, &fb) == 0 &&
+             drmModeSetCrtc(fd, res->crtcs[0], fb, 0, 0, &conn->connector_id, 1, m) == 0;
+    CHECK(ok, "a lower mode is set");
+    int touch = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int tablet = open("/dev/input/event4", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    /* sent: fractions of the panel; want: fractions of the desktop */
+    static const struct {
+        int x, y, want_x, want_y;
+    } k_at[] = {{16384, 32768, 16384, 32768}, {16384, 36864, 16384, 38229}, {65535, 2000, 65535, 0}, {0, 65000, 0, 65535}};
+    int touch_ok = 1, tablet_ok = 1, x, y;
+    for (int i = 0; i < 4; i++) {
+        send_input(c, CHAM_INPUT_TOUCH_DOWN, 5, CHAM_INPUT_POS(k_at[i].x, k_at[i].y));
+        send_input(c, CHAM_INPUT_TOUCH_FRAME, 0, 0);
+        send_input(c, CHAM_INPUT_POINTER_ABS, 0, CHAM_INPUT_POS(k_at[i].x, k_at[i].y));
+        usleep(100000);
+        abs_position(touch, &x, &y);
+        if (abs(x - k_at[i].want_x) > 1 || abs(y - k_at[i].want_y) > 1)
+            touch_ok = 0, printf("  touch %d: %d,%d\n", i, x, y);
+        abs_position(tablet, &x, &y);
+        if (abs(x - k_at[i].want_x) > 1 || abs(y - k_at[i].want_y) > 1)
+            tablet_ok = 0, printf("  pointer %d: %d,%d\n", i, x, y);
+        send_input(c, CHAM_INPUT_TOUCH_UP, 5, 0);
+        send_input(c, CHAM_INPUT_TOUCH_FRAME, 0, 0);
+    }
+    CHECK(touch_ok, "touches land on what the smaller picture shows there");
+    CHECK(tablet_ok, "...and so does the uncaptured mouse");
+    drmModeSetCrtc(fd, res->crtcs[0], 0, 0, 0, NULL, 0, NULL);
+    send_input(c, CHAM_INPUT_TOUCH_DOWN, 5, CHAM_INPUT_POS(16384, 2000));
+    send_input(c, CHAM_INPUT_TOUCH_FRAME, 0, 0);
+    usleep(100000);
+    abs_position(touch, &x, &y);
+    CHECK(x == 16384 && y == 2000, "without a mode: as they come (%d,%d)", x, y);
+    send_input(c, CHAM_INPUT_TOUCH_UP, 5, 0);
+    send_input(c, CHAM_INPUT_TOUCH_FRAME, 0, 0);
+    if (touch >= 0)
+        close(touch);
+    if (tablet >= 0)
+        close(tablet);
+    if (fb)
+        drmModeRmFB(fd, fb);
+    if (handle)
+        drmModeDestroyDumbBuffer(fd, handle);
+}
+
 int main(void)
 {
     const char *dev_path = getenv("CHAMELEON_DRM_PATH");
@@ -632,13 +734,16 @@ int main(void)
         udev_device_unref(uev);
     drmModeRes *res = drmModeGetResources(fd);
     drmModeConnector *conn = res && res->count_connectors ? drmModeGetConnector(fd, res->connectors[0]) : NULL;
-    CHECK(conn && conn->count_modes == 1 && conn->modes[0].hdisplay == 900 && conn->modes[0].vdisplay == 1600 &&
+    CHECK(conn && conn->count_modes >= 1 && conn->modes[0].hdisplay == 900 && conn->modes[0].vdisplay == 1600 &&
               conn->modes[0].vrefresh == 60 && (conn->modes[0].type & DRM_MODE_TYPE_PREFERRED),
-          "the connector's one mode is the window: %dx%d@%d, preferred", conn && conn->count_modes ? conn->modes[0].hdisplay : 0,
+          "the connector's first mode is the window: %dx%d@%d, preferred", conn && conn->count_modes ? conn->modes[0].hdisplay : 0,
           conn && conn->count_modes ? conn->modes[0].vdisplay : 0, conn && conn->count_modes ? conn->modes[0].vrefresh : 0);
     CHECK(conn && conn->mmWidth == 69 && conn->mmHeight == 152,
           "the screen's physical size is the whole window's: %ux%u mm (want 69x152)", conn ? conn->mmWidth : 0,
           conn ? conn->mmHeight : 0);
+    lower_modes(c, fd, conn, res);
+    while (poll(&mp, 1, 0) == 1 && (uev = udev_monitor_receive_device(drm_mon))) /* its two changes of the window */
+        udev_device_unref(uev);
     drmModeFreeConnector(conn);
     drmModeFreeResources(res);
     drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);

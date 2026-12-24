@@ -31,6 +31,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,15 +173,15 @@ static int g_unique_set;            /* SET_VERSION 1.1 named the master (GET_UNI
 
 static struct drm_mode_modeinfo g_mode;
 static uint32_t g_mode_mhz;
+#define REFRESH_SLACK_MHZ 1000 /* the display's rate wobbles a little */
 static uint8_t g_edid[128];
 static struct blob g_edid_blob = {.id = ID_EDID_BLOB, .length = sizeof g_edid, .data = g_edid};
 static uint32_t g_screen_width, g_screen_height, g_mm_width, g_mm_height;
 
 /* ---- setup ---- */
 
-static void make_mode(uint32_t w, uint32_t h, uint32_t mhz)
+static void fill_mode(struct drm_mode_modeinfo *m, uint32_t w, uint32_t h, uint32_t mhz, uint32_t type)
 {
-    struct drm_mode_modeinfo *m = &g_mode;
     memset(m, 0, sizeof *m);
     m->hdisplay = (uint16_t)w;
     m->hsync_start = (uint16_t)(w + 48);
@@ -193,9 +194,43 @@ static void make_mode(uint32_t w, uint32_t h, uint32_t mhz)
     m->clock = (uint32_t)(((uint64_t)m->htotal * m->vtotal * mhz + 500000) / 1000000); /* kHz */
     m->vrefresh = (mhz + 500) / 1000;
     m->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
-    m->type = DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER;
+    m->type = type | DRM_MODE_TYPE_DRIVER;
     snprintf(m->name, sizeof m->name, "%ux%u", w, h);
+}
+
+/* The panel's own mode: the app's surface. */
+static void make_mode(uint32_t w, uint32_t h, uint32_t mhz)
+{
+    fill_mode(&g_mode, w, h, mhz, DRM_MODE_TYPE_PREFERRED);
     g_mode_mhz = mhz;
+}
+
+/* Lower resolutions a laptop's panel is offered with too, scaled to it (as
+ * amdgpu's common modes); biggest first, as the kernel sorts a mode list. */
+static const struct {
+    uint16_t w, h;
+} k_common_modes[] = {{1920, 1200}, {1920, 1080}, {1600, 1200}, {1680, 1050}, {1600, 900}, {1280, 1024},
+                      {1440, 900},  {1280, 800},  {1280, 720},  {1024, 768},  {800, 600},  {640, 480}};
+#define MAX_MODES (1 + 2 * (int)(sizeof k_common_modes / sizeof k_common_modes[0]))
+
+/* The connector's modes: the panel's own, then the common ones that fit in
+ * it, turned like it. Each comes at 60 Hz, and at the panel's rate if that is
+ * higher. Their timings don't depend on the panel's size, and the 60 Hz ones
+ * not on its rate either: a mode somebody picked stays in the list when the
+ * keyboard opens or Android changes the refresh rate. */
+static int list_modes(struct drm_mode_modeinfo *modes)
+{
+    int n = 0, tall = g_mode.vdisplay > g_mode.hdisplay;
+    modes[n++] = g_mode;
+    for (size_t i = 0; i < sizeof k_common_modes / sizeof k_common_modes[0]; i++) {
+        uint32_t w = tall ? k_common_modes[i].h : k_common_modes[i].w, h = tall ? k_common_modes[i].w : k_common_modes[i].h;
+        if (w > g_mode.hdisplay || h > g_mode.vdisplay || (w == g_mode.hdisplay && h == g_mode.vdisplay))
+            continue;
+        if (g_mode_mhz > 60000 + REFRESH_SLACK_MHZ)
+            fill_mode(&modes[n++], w, h, g_mode_mhz, 0);
+        fill_mode(&modes[n++], w, h, 60000, 0);
+    }
+    return n;
 }
 
 /* An EDID 1.4 base block for the panel: vendor "CML" (not a registered PNP
@@ -296,8 +331,6 @@ void kms_init_once(void)
 {
     pthread_once(&g_init_once, kms_init);
 }
-
-#define REFRESH_SLACK_MHZ 1000 /* the display's rate wobbles a little */
 
 int kms_panel(uint32_t width, uint32_t height, uint32_t refresh_mhz)
 {
@@ -486,9 +519,11 @@ static int get_connector(struct fake_fd *f, struct drm_mode_get_connector *c)
     c->mm_width = g_mm_width;
     c->mm_height = g_mm_height;
     c->subpixel = 1; /* DRM_MODE_SUBPIXEL_UNKNOWN */
-    if (c->count_modes >= 1 && copy_to_user(c->modes_ptr, &g_mode, sizeof g_mode))
+    struct drm_mode_modeinfo modes[MAX_MODES];
+    uint32_t n = (uint32_t)list_modes(modes);
+    if (c->count_modes >= n && copy_to_user(c->modes_ptr, modes, n * sizeof modes[0]))
         return -EFAULT;
-    c->count_modes = 1;
+    c->count_modes = n;
     c->encoder_id = g_state.conn_crtc ? ID_ENCODER : 0; /* the one it drives now */
     return put_props(f, ID_CONNECTOR, k_conn_props, sizeof k_conn_props / sizeof k_conn_props[0], c->props_ptr,
                      c->prop_values_ptr, &c->count_props);
@@ -1142,13 +1177,13 @@ void kms_screen_size(uint32_t *width, uint32_t *height, uint32_t *mm_width, uint
     *mm_height = g_mm_height;
 }
 
+static _Atomic uint32_t g_mode_size; /* the mode set: width | height << 16; input reads it for every touch */
+
 void kms_mode_size(uint32_t *width, uint32_t *height)
 {
-    pthread_mutex_lock(&g_lock);
-    const struct drm_mode_modeinfo *m = state_mode(&g_state);
-    *width = m ? m->hdisplay : 0;
-    *height = m ? m->vdisplay : 0;
-    pthread_mutex_unlock(&g_lock);
+    uint32_t size = atomic_load(&g_mode_size);
+    *width = size & 0xffff;
+    *height = size >> 16;
 }
 
 struct cham_bo *kms_screen_bo_locked(void)
@@ -1425,6 +1460,7 @@ static int apply(struct fake_fd *f, struct kms_state s, int touched, uint32_t fl
     int new_size = modeset && mode && (!old_mode || mode->hdisplay != old_mode->hdisplay ||
                                        mode->vdisplay != old_mode->vdisplay);
     g_state = s;
+    atomic_store(&g_mode_size, mode ? mode->hdisplay | (uint32_t)mode->vdisplay << 16 : 0);
     free_destroyed_blobs(); /* the old mode's too, if the compositor destroyed it */
     free_unused_fbs(); /* a closed framebuffer the plane just let go of */
 

@@ -180,8 +180,8 @@ an X server started in a session keeps `tty`, as after `startx`
   libudev, without its monitor events. Any program in the session
   (`libinput debug-events`) sees the same devices while KWin runs.
 - KWin's screen follows the app's window (rotation, keyboard) and the
-  display's refresh rate (battery saver): the connector's one mode becomes
-  the window's, and the card sends a hotplug uevent to udev monitors, which
+  display's refresh rate (battery saver): the connector's preferred mode
+  becomes the window's, and the card sends a hotplug uevent to udev monitors, which
   are connections to the same server (`core/kms.c`, `udev/udev.c`).
 - Clipboard: text is shared with Android both ways through KWin's
   `ext_data_control_v1` (KWin 6.4+; `core/clipboard.c`), only in pipes.
