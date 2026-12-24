@@ -150,6 +150,18 @@ has it for most makers.
 If it keeps happening, start it with `chameleon --debug-log startplasma-wayland`
 and [report it](#how-do-i-report-a-problem) with that log.
 
+## Everything is slow on a Samsung phone
+
+Samsung's One UI can keep the desktop on the phone's slowest cores while
+Chameleon is in front, because the desktop runs in Termux. Use
+`chameleon-shareduid.apk` instead of `chameleon.apk`: Android then counts the
+desktop as the app in front. It needs Termux from GitHub, not F-Droid, and
+the normal Chameleon app has to be uninstalled first. Releases after 0.2.0
+include it. On a Galaxy S22 it raised vkmark from about 650 to about 4000.
+
+If that isn't possible, keeping Termux open in a pop-up window over the
+desktop helps too.
+
 ## The desktop is slow or stutters
 
 Some phones slow down apps that aren't on the maker's game list. Adding
