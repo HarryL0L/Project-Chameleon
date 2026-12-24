@@ -7,7 +7,7 @@ Chameleon is tested with.
 Put a variable in front of the command that starts the session:
 
 ```sh
-CHAMELEON_LOG=quiet chameleon startplasma-wayland
+CHAMELEON_LOG=0 chameleon startplasma-wayland
 ```
 
 The programs of the session inherit it. Those marked *program* can also be
@@ -18,7 +18,7 @@ session starts.
 
 | Variable | What it does |
 |---|---|
-| `CHAMELEON_LOG=quiet` | Leaves out the lines that only tell what goes on (a program opened the card, the mode changed, frame counts every 5 s). Errors, refusals and warnings are still printed. Not set: every line. *program* |
+| `CHAMELEON_LOG=0` | Leaves out the lines that only tell what goes on (a program opened the card, the mode changed, frame counts every 5 s). Errors, refusals and warnings are still printed. Not set: every line. *program* |
 | `CHAMELEON_DEBUG_DIR=DIR` | Where `chameleon --debug-log` puts its file. Default: the home directory. |
 | `CHAMELEON_CRASH=0` | No crash report (signal, last GL call, backtrace) when a program using the card crashes. *program* |
 

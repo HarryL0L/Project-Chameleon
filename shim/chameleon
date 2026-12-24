@@ -146,6 +146,7 @@ case "$1" in
     shift
     system_lines
     export CHAMELEON_WAIT=${CHAMELEON_WAIT:-1}
+    unset CHAMELEON_LOG # what it prints is what was asked for
     set -- "$SHIM_DIR/chameleon-probe" "$@"
     ;;
 --debug-log)

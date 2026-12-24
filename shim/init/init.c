@@ -38,6 +38,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../../common/chameleon_log.h"
+
 static pid_t g_command;
 
 /* Reads a core list such as "0-3,6" into *set; 0 if it isn't one. */
@@ -154,10 +156,9 @@ static void pick_cores(void)
         return;
     }
     core_list(&chosen, list, sizeof list);
-    const char *log = getenv("CHAMELEON_LOG");
     if (sched_setaffinity(0, sizeof chosen, &chosen) != 0)
         fprintf(stderr, "chameleon: init: the session stays on every core: can't put it on cores %s: %s\n", list, strerror(errno));
-    else if (!log || strcmp(log, "quiet") != 0 || getenv("CHAMELEON_DEBUG_LOG")) /* as cham_info() */
+    else if (!cham_quiet())
         fprintf(stderr, "chameleon: the session runs on cores %s%s\n", list, why);
 }
 

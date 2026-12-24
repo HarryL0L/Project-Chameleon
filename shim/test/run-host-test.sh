@@ -221,7 +221,7 @@ for want in '^probe:   ok   /dev/dri/card0 opens$' '^probe:   ok   /dev/dri/rend
     fi
 done
 log_check "the probe's exit status says something failed" '[ "$status" = 1 ]'
-# CHAMELEON_LOG=quiet leaves out the lines that only tell what goes on, keeps
+# CHAMELEON_LOG=0 leaves out the lines that only tell what goes on, keeps
 # those about what is wrong, and changes nothing in a recorded session.
 quiet_check() {
     if eval "$2"; then
@@ -235,8 +235,8 @@ quiet_check() {
 for kind in plain quiet recorded; do
     case $kind in
     plain) set -- ;;
-    quiet) set -- CHAMELEON_LOG=quiet ;;
-    recorded) set -- CHAMELEON_LOG=quiet CHAMELEON_DEBUG_LOG=/dev/null ;;
+    quiet) set -- CHAMELEON_LOG=0 ;;
+    recorded) set -- CHAMELEON_LOG=0 CHAMELEON_DEBUG_LOG=/dev/null ;;
     esac
     mkdir -p "$OUT/runtime-$kind" && chmod 700 "$OUT/runtime-$kind"
     env "$@" XDG_RUNTIME_DIR="$OUT/runtime-$kind" CHAMELEON_SOCKET="$OUT/presenter-$kind" CHAMELEON_WAIT=1 \
@@ -246,9 +246,9 @@ for kind in plain quiet recorded; do
 done
 quiet_check "without it, both kinds of line" \
     'grep -q "opened the render node" "$OUT/said-plain.txt" && grep -q "no app yet" "$OUT/said-plain.txt"'
-quiet_check "quiet: what is wrong only" \
+quiet_check "0: what is wrong only" \
     '! grep -q "opened the" "$OUT/said-quiet.txt" && grep -q "no app yet" "$OUT/said-quiet.txt"'
-quiet_check "quiet in a recorded session: all of it" 'grep -q "opened the render node" "$OUT/said-recorded.txt"'
+quiet_check "0 in a recorded session: all of it" 'grep -q "opened the render node" "$OUT/said-recorded.txt"'
 # udev monitors are Chameleon's; libinput's udev backend starts on them.
 cc $CFLAGS -shared -fvisibility=hidden -o "$OUT/libchameleon_udev.so" shim/udev/*.c -Wl,-soname,libchameleon_udev.so
 cc -O1 -g -Wall -Wextra -o "$OUT/udev_test" shim/test/udev_test.c $(pkg-config --cflags --libs libinput libudev)

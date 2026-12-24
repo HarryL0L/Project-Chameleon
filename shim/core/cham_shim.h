@@ -13,6 +13,8 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include "../../common/chameleon_log.h"
+
 #define CHAM_EXPORT __attribute__((visibility("default")))
 
 /* dlopen() for one of Android's own libraries. Loaded the plain way, such a
@@ -187,14 +189,7 @@ CHAM_EXPORT int cham_dmabuf_write_fence(int dmabuf, int fence);
 CHAM_EXPORT int cham_dmabuf_write_fence_why(int dmabuf, int fence, int *why);
 
 CHAM_EXPORT void cham_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-/* CHAMELEON_LOG=quiet: the lines that only tell what goes on (cham_info())
- * aren't printed; what went wrong or was refused (cham_log()) always is.
- * A session being recorded (chameleon --debug-log) keeps them all. */
-static inline int cham_quiet(void)
-{
-    const char *log = getenv("CHAMELEON_LOG");
-    return log && strcmp(log, "quiet") == 0 && !getenv("CHAMELEON_DEBUG_LOG");
-}
+/* A line that only tells what goes on: not printed with CHAMELEON_LOG=0. */
 #define cham_info(...) do { if (!cham_quiet()) cham_log(__VA_ARGS__); } while (0)
 
 #ifdef __cplusplus
