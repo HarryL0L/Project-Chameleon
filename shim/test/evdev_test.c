@@ -93,13 +93,17 @@ static struct libinput_event *wait_event(struct libinput *li, enum libinput_even
     return NULL;
 }
 
-/* Keeps key events coming while the test forks. */
+/* Keeps key events coming while the test forks: several times faster than the
+ * app sends keys (one a ms), but not so fast that chameleon-kernel's input
+ * thread can't keep up and drops what comes after them. */
 static volatile int g_typing;
 static void *type_keys(void *arg)
 {
     int c = *(int *)arg;
-    for (int down = 1; g_typing; down = !down)
+    for (int down = 1; g_typing; down = !down) {
         send_input(c, CHAM_INPUT_KEY, KEY_B, (uint64_t)down);
+        usleep(200);
+    }
     return NULL;
 }
 
@@ -675,7 +679,7 @@ int main(void)
     send_input(c, CHAM_INPUT_TOUCH_DOWN, 9, CHAM_INPUT_POS(32768, 32768));
     send_input(c, CHAM_INPUT_TOUCH_FRAME, 0, 0);
     int held = 0;
-    for (int i = 0; li && i < 50 && !held && (ev = wait_event(li, LIBINPUT_EVENT_KEYBOARD_KEY)); i++) {
+    while (li && !held && (ev = wait_event(li, LIBINPUT_EVENT_KEYBOARD_KEY))) {
         struct libinput_event_keyboard *k = libinput_event_get_keyboard_event(ev);
         held = libinput_event_keyboard_get_key(k) == KEY_BACKSPACE &&
                libinput_event_keyboard_get_key_state(k) == LIBINPUT_KEY_STATE_PRESSED;
@@ -685,7 +689,7 @@ int main(void)
     close(c);
     c = -1;
     int let_go = 0;
-    for (int i = 0; li && i < 50 && !let_go && (ev = wait_event(li, LIBINPUT_EVENT_KEYBOARD_KEY)); i++) {
+    while (li && !let_go && (ev = wait_event(li, LIBINPUT_EVENT_KEYBOARD_KEY))) {
         struct libinput_event_keyboard *k = libinput_event_get_keyboard_event(ev);
         let_go = libinput_event_keyboard_get_key(k) == KEY_BACKSPACE &&
                  libinput_event_keyboard_get_key_state(k) == LIBINPUT_KEY_STATE_RELEASED;
