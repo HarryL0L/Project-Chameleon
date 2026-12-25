@@ -26,23 +26,26 @@ set -e
 SHIM_DIR=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 
 # In a recorded session: the busiest processes of the last 5 s, as a share
-# of one core, and each core's clock where Android lets it be read.
+# of one core, and each core's clock where Android lets it be read. A process
+# is its id and its start time: names change, and ids are used again. One that
+# wasn't there at the last count has used all its time since.
 cpu_lines() {
     prev="$run/chameleon-cpu.$$"
     hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
     : > "$prev"
     while :; do # the first round only notes where the counts stand
         cat /proc/[0-9]*/stat 2>/dev/null | awk -v prev="$prev" -v hz="$hz" '
-            BEGIN { while ((getline l < prev) > 0) { split(l, f, " "); old[f[1]] = f[2] } }
+            BEGIN { while ((getline l < prev) > 0) { split(l, f, " "); old[f[1]] = f[2]; counted = 1 } }
             {
                 o = index($0, "("); c = 0
                 for (i = length($0); i > o; i--) if (substr($0, i, 1) == ")") { c = i; break }
-                if (!c) next
-                key = substr($0, 1, o - 2) "/" substr($0, o + 1, c - o - 1)
-                gsub(/ /, "_", key)
+                if (o < 2 || !c) next
                 split(substr($0, c + 2), f, " ")
+                key = substr($0, 1, o - 2) "/" f[20]
+                name[key] = substr($0, o + 1, c - o - 1)
+                gsub(/ /, "_", name[key])
                 t = f[12] + f[13]; now[key] = t
-                if (key in old) d[key] = t - old[key]
+                if (counted) d[key] = t - old[key]
             }
             END {
                 printf "" > prev
@@ -52,8 +55,7 @@ cpu_lines() {
                     best = ""; bv = 0
                     for (k in d) if (d[k] > bv) { bv = d[k]; best = k }
                     if (best == "") break
-                    nm = best; sub(/^[0-9]+\//, "", nm)
-                    line = line sprintf("%s %s %.0f%%", line == "" ? "" : ",", nm, bv * 100 / hz / 5)
+                    line = line sprintf("%s %s %.0f%%", line == "" ? "" : ",", name[best], bv * 100 / hz / 5)
                     delete d[best]
                 }
                 if (line != "") print "chameleon: cpu time: the last 5 s (100% = one core):" line

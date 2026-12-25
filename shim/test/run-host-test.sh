@@ -166,14 +166,11 @@ log_check "no wait for a program that stays" '! grep -q "\\] late$" "$DL"'
 log_check "the pipe is gone" '[ -z "$(ls "$OUT/dl/run")" ]'
 # ...and of a session that lasts: the busiest processes every 5 s, and KWin's
 # own frame timing file summed up (and removed, having been asked for here).
-# The busy one runs before the session: the first count must find it there.
+# The busy one starts after the first count, as a session's programs do.
 mkdir -p "$OUT/dl/home2"
-timeout 30 sh -c 'while :; do :; done' &
-busy=$!
 (cd "$OUT/dl/home" && XDG_RUNTIME_DIR="$OUT/dl/run" CHAMELEON_DEBUG_DIR="$OUT/dl/home2" HOME="$OUT/dl/home" \
-    "$OUT/dl/chameleon" --debug-log sh -c 'printf "h\n1000,1100,10,500,100,8000000,0,0,3000000\n1000,9000000,10,500,100,8000000,0,0,3000000\n" > "kwin perf statistics DSI-1.csv"; sleep 6' \
+    "$OUT/dl/chameleon" --debug-log sh -c 'printf "h\n1000,1100,10,500,100,8000000,0,0,3000000\n1000,9000000,10,500,100,8000000,0,0,3000000\n" > "kwin perf statistics DSI-1.csv"; sleep 1; timeout 30 sh -c "while :; do :; done" & sleep 7; kill $!' \
     > "$OUT/dl/out2.txt" 2>&1) || true
-kill "$busy"
 log_check "the busiest processes" 'grep -q "chameleon: cpu time: the last 5 s (100% = one core):.* sh [1-9][0-9]*%" "$OUT/dl/out2.txt"'
 log_check "KWin's frame timing file, summed up and removed" \
     'grep -q "chameleon:   2 frames at 8.00 ms a refresh: 50.0% on time, 50.0% late though drawn in time" "$OUT/dl/out2.txt" && [ -z "$(ls "$OUT/dl/home" | grep csv)" ] && [ -z "$(ls "$OUT/dl/run")" ]'
