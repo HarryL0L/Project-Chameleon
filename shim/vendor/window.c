@@ -299,6 +299,8 @@ typedef struct ANativeWindow ANativeWindow;
 #define AHB_USAGE_GPU_DATA_BUFFER (1ULL << 24)
 #define AHB_USAGE_CPU_READ_RARELY 2ULL
 #define AHB_USAGE_CPU_WRITE_RARELY (2ULL << 4)
+/* Rare CPU use makes gralloc keep plain rows of pixels. */
+#define AHB_USAGE_PLAIN_ROWS (AHB_USAGE_CPU_READ_RARELY | AHB_USAGE_CPU_WRITE_RARELY)
 #define AMEDIA_OK 0
 #define AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE (-30001)
 #define AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED (-30002)
@@ -649,6 +651,13 @@ struct display {
     struct wl_display *wl;
     struct wl_event_queue *queue;
     struct wl_proxy *dmabuf;
+    /* The formats the compositor names plain rows (LINEAR) for, and whether
+     * it takes a layout it isn't told (INVALID) as well. */
+    struct {
+        uint32_t format;
+        int rows, unnamed;
+    } formats[64];
+    int n_formats;
     struct display *next;
 };
 
@@ -677,6 +686,46 @@ int cham_window_x11_available(void)
     return base_available() && load_xcb();
 }
 
+static void dmabuf_format(void *data, struct wl_proxy *dmabuf, uint32_t format)
+{
+    (void)data, (void)dmabuf, (void)format; /* "modifier" says more */
+}
+
+static void dmabuf_modifier(void *data, struct wl_proxy *dmabuf, uint32_t format, uint32_t hi, uint32_t lo)
+{
+    (void)dmabuf;
+    struct display *d = data;
+    uint64_t modifier = (uint64_t)hi << 32 | lo;
+    if (modifier != DRM_FORMAT_MOD_LINEAR && modifier != DRM_FORMAT_MOD_INVALID)
+        return;
+    int i = 0;
+    while (i < d->n_formats && d->formats[i].format != format)
+        i++;
+    if (i == (int)(sizeof d->formats / sizeof d->formats[0]))
+        return;
+    if (i == d->n_formats)
+        d->formats[d->n_formats++].format = format;
+    if (modifier == DRM_FORMAT_MOD_LINEAR)
+        d->formats[i].rows = 1;
+    else
+        d->formats[i].unnamed = 1;
+}
+
+static void (*k_dmabuf_listener[])(void) = {
+    (void (*)(void))dmabuf_format,
+    (void (*)(void))dmabuf_modifier,
+};
+
+/* The compositor takes buffers of this format only as plain rows named so
+ * (Weston's Vulkan renderer); most take the driver's own layout, unnamed. */
+static int wants_rows(const struct display *d, uint32_t format)
+{
+    for (int i = 0; i < d->n_formats; i++)
+        if (d->formats[i].format == format)
+            return d->formats[i].rows && !d->formats[i].unnamed;
+    return 0;
+}
+
 static void registry_global(void *data, struct wl_proxy *registry, uint32_t name, const char *iface,
                             uint32_t version)
 {
@@ -684,6 +733,8 @@ static void registry_global(void *data, struct wl_proxy *registry, uint32_t name
     if (strcmp(iface, "zwp_linux_dmabuf_v1") == 0 && !d->dmabuf && version >= 2) {
         uint32_t v = version < 3 ? version : 3;
         d->dmabuf = wl.marshal_flags(registry, 0 /* bind */, &k_dmabuf_iface, v, 0, name, iface, v, NULL);
+        if (d->dmabuf)
+            wl.add_listener(d->dmabuf, k_dmabuf_listener, d);
     }
 }
 
@@ -723,6 +774,7 @@ static struct display *display_for(struct wl_display *wd)
             free(d);
             d = NULL;
         } else {
+            wl.roundtrip_queue(wd, d->queue); /* its formats */
             d->next = g_displays;
             g_displays = d;
         }
@@ -894,7 +946,8 @@ struct cham_window *cham_window_create(void *wl_display, void *wl_surface, int w
     s->d = d;
     s->drm_format = opaque ? DRM_FORMAT_XBGR8888 : DRM_FORMAT_ABGR8888;
     if (android.reader_new(width > 0 ? width : 1, height > 0 ? height : 1,
-                           opaque ? AHB_FORMAT_R8G8B8X8 : AHB_FORMAT_R8G8B8A8, AHB_USAGE_GPU_SAMPLED_IMAGE,
+                           opaque ? AHB_FORMAT_R8G8B8X8 : AHB_FORMAT_R8G8B8A8,
+                           AHB_USAGE_GPU_SAMPLED_IMAGE | (wants_rows(d, s->drm_format) ? AHB_USAGE_PLAIN_ROWS : 0),
                            READER_IMAGES, &s->reader) != AMEDIA_OK ||
         android.reader_get_window(s->reader, &s->native) != AMEDIA_OK || !s->native) {
         cham_log("wayland: AImageReader %dx%d failed", width, height);
@@ -1142,10 +1195,13 @@ static struct buffer *buffer_for(struct cham_window *s, AHardwareBuffer *ahb)
     if (s->d) {
         struct wl_proxy *params = wl.marshal_flags(s->dmabuf, 1 /* create_params */, &k_params_iface,
                                                    wl.get_version(s->dmabuf), 0, NULL);
-        /* implicit layout: DRM_FORMAT_MOD_INVALID */
+        /* The layout is the driver's own business, unless the compositor
+         * takes nothing but plain rows and these are. */
+        uint64_t modifier = wants_rows(s->d, format) && (desc.usage & AHB_USAGE_PLAIN_ROWS) == AHB_USAGE_PLAIN_ROWS
+                                ? DRM_FORMAT_MOD_LINEAR
+                                : DRM_FORMAT_MOD_INVALID;
         wl.marshal_flags(params, PARAMS_ADD, NULL, wl.get_version(params), 0, bo->dmabuf_fd, 0u, 0u, pitch_of(&desc),
-                         (uint32_t)(DRM_FORMAT_MOD_INVALID >> 32),
-                         (uint32_t)(DRM_FORMAT_MOD_INVALID & 0xffffffff));
+                         (uint32_t)(modifier >> 32), (uint32_t)(modifier & 0xffffffff));
         wl_buffer = wl.marshal_flags(params, PARAMS_CREATE_IMMED, wl.buffer_iface, wl.get_version(params), 0, NULL,
                                      (int32_t)width, (int32_t)height, format, 0u);
         wl.marshal_flags(params, PARAMS_DESTROY, NULL, wl.get_version(params), WL_MARSHAL_FLAG_DESTROY);
@@ -1413,9 +1469,8 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
 
 /* ---- buffers of a caller's own (a Vulkan swapchain's images) ---- */
 
-/* Rare CPU use makes gralloc keep plain rows of pixels: a driver loaded
- * below ours (a Mesa build) can't read the GPU-only layout gralloc would
- * pick otherwise. */
+/* Plain rows: a driver loaded below ours (a Mesa build) can't read the
+ * GPU-only layout gralloc would pick otherwise. */
 static ahb_desc own_desc(int width, int height, enum cham_buffer_kind kind)
 {
     return (ahb_desc){.width = (uint32_t)width, .height = (uint32_t)height, .layers = 1,
@@ -1423,7 +1478,7 @@ static ahb_desc own_desc(int width, int height, enum cham_buffer_kind kind)
                                 : kind == CHAM_BUFFER_BGRA ? AHB_FORMAT_B8G8R8A8
                                                            : AHB_FORMAT_R8G8B8A8,
                       .usage = AHB_USAGE_GPU_SAMPLED_IMAGE | AHB_USAGE_GPU_COLOR_OUTPUT |
-                               AHB_USAGE_CPU_READ_RARELY | AHB_USAGE_CPU_WRITE_RARELY};
+                               AHB_USAGE_PLAIN_ROWS};
 }
 
 int cham_window_makes(enum cham_buffer_kind kind)

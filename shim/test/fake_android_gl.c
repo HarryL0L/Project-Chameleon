@@ -180,10 +180,10 @@ typedef struct AHardwareBuffer {
     struct { int version, numFds, numInts; int data[1]; } nh;
 } AHardwareBuffer;
 
-static AHardwareBuffer *fake_ahb_new(uint32_t w, uint32_t h, uint32_t format)
+static AHardwareBuffer *fake_ahb_new(uint32_t w, uint32_t h, uint32_t format, uint64_t usage)
 {
     AHardwareBuffer *b = calloc(1, sizeof *b);
-    b->desc = (ahb_desc){.width = w, .height = h, .layers = 1, .format = format,
+    b->desc = (ahb_desc){.width = w, .height = h, .layers = 1, .format = format, .usage = usage,
                         .stride = getenv("FAKE_AHB_NO_STRIDE") ? 0 : w}; /* as some phones' allocators answer */
     b->refs = 1;
     b->nh.numFds = 1;
@@ -194,8 +194,7 @@ static AHardwareBuffer *fake_ahb_new(uint32_t w, uint32_t h, uint32_t format)
 }
 API int AHardwareBuffer_allocate(const ahb_desc *d, AHardwareBuffer **out)
 {
-    *out = fake_ahb_new(d->width, d->height, d->format);
-    (*out)->desc.usage = d->usage;
+    *out = fake_ahb_new(d->width, d->height, d->format, d->usage);
     return 0;
 }
 API void AHardwareBuffer_describe(const AHardwareBuffer *b, ahb_desc *d) { *d = b->desc; }
@@ -243,6 +242,7 @@ typedef struct {
 } fake_window;
 typedef struct AImageReader {
     int32_t width, height, format, max_images, acquired;
+    uint64_t usage;
     int32_t buffer_width, buffer_height; /* what the window gives (setBuffersGeometry) */
     AHardwareBuffer *buffers[READER_SLOTS];
     int state[READER_SLOTS];
@@ -256,17 +256,17 @@ typedef struct AImage {
 API int AImageReader_newWithUsage(int32_t w, int32_t h, int32_t format, uint64_t usage, int32_t max_images,
                                   AImageReader **out)
 {
-    (void)usage;
     fake_state.readers++;
     AImageReader *r = calloc(1, sizeof *r);
     r->width = r->buffer_width = w;
     r->height = r->buffer_height = h;
     r->format = format;
     r->max_images = max_images;
+    r->usage = usage;
     r->window.magic = 0x5f776e64;
     r->window.reader = r;
     for (int i = 0; i < READER_SLOTS; i++)
-        r->buffers[i] = fake_ahb_new((uint32_t)w, (uint32_t)h, (uint32_t)format);
+        r->buffers[i] = fake_ahb_new((uint32_t)w, (uint32_t)h, (uint32_t)format, usage);
     *out = r;
     return 0;
 }
@@ -357,7 +357,8 @@ API AHardwareBuffer *fake_window_queue(fake_window *w)
             if ((int32_t)b->desc.width != r->buffer_width || (int32_t)b->desc.height != r->buffer_height) {
                 /* the queue reallocates a buffer of another size */
                 AHardwareBuffer_release(b);
-                r->buffers[i] = fake_ahb_new((uint32_t)r->buffer_width, (uint32_t)r->buffer_height, (uint32_t)r->format);
+                r->buffers[i] = fake_ahb_new((uint32_t)r->buffer_width, (uint32_t)r->buffer_height,
+                                             (uint32_t)r->format, r->usage);
             }
             r->state[i] = QUEUED;
             return r->buffers[i];

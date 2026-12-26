@@ -578,6 +578,11 @@ vulkan_window "$OUT/runtime-vkw5" FAKE_AHB_NO_DEEP=1
 # ...and with a driver that names no Vulkan format for a BGRA buffer (the
 # stock Mali): no BGRA offered, a BGRA swapchain refused.
 vulkan_window "$OUT/runtime-vkw7" FAKE_NO_BGRA=1
+# ...and under a compositor that takes plain rows only (Weston's Vulkan
+# renderer): EGL and Vulkan windows' buffers are made and named so.
+wayland_test "$OUT/runtime-wl6" "" COMPOSITOR_ROWS_ONLY=1
+vulkan_window "$OUT/runtime-vkw8" COMPOSITOR_ROWS_ONLY=1
+vulkan_window "$OUT/runtime-vkw9" COMPOSITOR_ROWS_ONLY=1 CHAMELEON_VULKAN_WSI=android
 # ...and on a kernel whose dmabufs can't be told apart: EGL and Vulkan
 # windows' buffers go by files of their own.
 (
