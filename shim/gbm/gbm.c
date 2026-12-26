@@ -134,6 +134,7 @@ struct gbm_bo *gbm_bo_import(struct gbm_device *gbm, uint32_t type, void *buffer
     (void)flags;
     int fd;
     uint32_t width, height, stride, format;
+    uint64_t modifier = DRM_FORMAT_MOD_INVALID;
     if (type == GBM_BO_IMPORT_FD) {
         const struct gbm_import_fd_data *d = buffer;
         fd = d->fd;
@@ -143,8 +144,10 @@ struct gbm_bo *gbm_bo_import(struct gbm_device *gbm, uint32_t type, void *buffer
         format = d->format;
     } else if (type == GBM_BO_IMPORT_FD_MODIFIER) {
         const struct gbm_import_fd_modifier_data *d = buffer;
-        /* one plane at its start, in the driver's own layout */
-        if (d->num_fds != 1 || d->offsets[0] != 0 || d->modifier != DRM_FORMAT_MOD_INVALID) {
+        modifier = d->modifier;
+        /* one plane at its start, in the driver's own layout or plain rows */
+        if (d->num_fds != 1 || d->offsets[0] != 0 ||
+            (modifier != DRM_FORMAT_MOD_INVALID && modifier != DRM_FORMAT_MOD_LINEAR)) {
             errno = EINVAL;
             return NULL;
         }
@@ -164,7 +167,8 @@ struct gbm_bo *gbm_bo_import(struct gbm_device *gbm, uint32_t type, void *buffer
     struct cham_bo *cb = cham_bo_import(fd);
     if (!cb)
         return NULL;
-    if (cb->width != width || cb->height != height || cb->stride != stride) {
+    if (cb->width != width || cb->height != height || cb->stride != stride ||
+        (modifier == DRM_FORMAT_MOD_LINEAR && !cham_bo_cpu(cb))) {
         cham_bo_unref(cb);
         errno = EINVAL;
         return NULL;
@@ -178,7 +182,7 @@ struct gbm_bo *gbm_bo_import(struct gbm_device *gbm, uint32_t type, void *buffer
     bo->device = gbm;
     bo->cb = cb;
     bo->handle = cham_bo_handle_open(cb, gbm->fd);
-    bo->modifier = DRM_FORMAT_MOD_INVALID;
+    bo->modifier = modifier;
     cham_gbm_bo_set(bo, cb);
     return bo;
 }
@@ -196,12 +200,29 @@ void gbm_bo_destroy(struct gbm_bo *bo)
     free(bo);
 }
 
+/* A buffer made without GBM_BO_USE_WRITE, _LINEAR or _CURSOR is in the GPU's
+ * own layout, which Android gives the CPU no way to write: the lock succeeds,
+ * but on some GPUs (Mali) nothing written ever shows. Such a write fails here
+ * instead of getting lost. */
+static int writable(struct gbm_bo *bo)
+{
+    if (cham_bo_cpu(bo->cb))
+        return 1;
+    static int said;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        cham_log("gbm: refusing the CPU's write to a %ux%u buffer made for the GPU only "
+                 "(it needs GBM_BO_USE_WRITE or GBM_BO_USE_LINEAR)", bo->cb->width, bo->cb->height);
+    errno = EINVAL;
+    return 0;
+}
+
 void *gbm_bo_map(struct gbm_bo *bo, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t flags,
                  uint32_t *stride, void **map_data)
 {
     (void)width;
     (void)height;
-    (void)flags;
+    if ((flags & GBM_BO_TRANSFER_WRITE) && !writable(bo))
+        return NULL;
     char *base = cham_bo_lock(bo->cb);
     if (!base) {
         errno = EINVAL;
@@ -220,6 +241,8 @@ void gbm_bo_unmap(struct gbm_bo *bo, void *map_data)
 
 int gbm_bo_write(struct gbm_bo *bo, const void *buf, size_t count)
 {
+    if (!writable(bo))
+        return -1;
     void *dst = cham_bo_lock(bo->cb);
     if (!dst)
         return -1;

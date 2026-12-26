@@ -110,6 +110,9 @@ CHAM_EXPORT int cham_bo_export_fd(struct cham_bo *bo);
 CHAM_EXPORT int cham_format_supported(uint32_t format);
 /* Bytes a pixel of a format takes. */
 CHAM_EXPORT uint32_t cham_format_cpp(uint32_t format);
+/* Whether the buffer was made for the CPU to write: it has plain rows, and
+ * what the CPU writes reaches the GPU. */
+CHAM_EXPORT int cham_bo_cpu(const struct cham_bo *bo);
 /* CPU access for gbm_bo_map(); returns NULL if the allocation forbids it. */
 CHAM_EXPORT void *cham_bo_lock(struct cham_bo *bo);
 CHAM_EXPORT void cham_bo_unlock(struct cham_bo *bo);

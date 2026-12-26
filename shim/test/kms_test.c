@@ -829,7 +829,8 @@ int main(int argc, char **argv)
                   gbm_device_is_format_supported(gbm, DRM_FORMAT_ABGR8888, GBM_BO_USE_RENDERING),
               "an allocator without the deep formats: gbm has none of them");
     } else {
-        struct gbm_bo *f16 = gbm_bo_create(gbm, 640, 480, DRM_FORMAT_ABGR16161616F, GBM_BO_USE_RENDERING);
+        struct gbm_bo *f16 = gbm_bo_create(gbm, 640, 480, DRM_FORMAT_ABGR16161616F,
+                                           GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
         struct gbm_bo *b30 = gbm_bo_create(gbm, 640, 480, DRM_FORMAT_ABGR2101010, GBM_BO_USE_RENDERING);
         CHECK(gbm_device_is_format_supported(gbm, DRM_FORMAT_ABGR16161616F, GBM_BO_USE_RENDERING) && f16 &&
                   gbm_bo_get_format(f16) == DRM_FORMAT_ABGR16161616F && gbm_bo_get_bpp(f16) == 64 &&
@@ -1498,7 +1499,8 @@ int main(int argc, char **argv)
         uint32_t lfb[2] = {0};
         int ok = lc != NULL;
         for (int i = 0; i < 2; i++) {
-            lb[i] = gbm_bo_create(gbm, lmode.hdisplay, lmode.vdisplay, GBM_FORMAT_XRGB8888, GBM_BO_USE_SCANOUT);
+            lb[i] = gbm_bo_create(gbm, lmode.hdisplay, lmode.vdisplay, GBM_FORMAT_XRGB8888,
+                                  GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR);
             ok = ok && lb[i] && drmModeAddFB(fd, lmode.hdisplay, lmode.vdisplay, 24, 32, gbm_bo_get_stride(lb[i]),
                                               gbm_bo_get_handle(lb[i]).u32, &lfb[i]) == 0;
         }
@@ -2144,6 +2146,40 @@ int main(int argc, char **argv)
         struct gbm_bo *again = ofd >= 0 ? gbm_bo_import(g, GBM_BO_IMPORT_FD, &od, 0) : NULL;
         CHECK(again && gbm_bo_get_handle(again).u32 == gbm_bo_get_handle(own).u32,
               "this process's own buffer imports as itself");
+        /* Written by the CPU: only a buffer made for it; anywhere else the
+         * GPU may never see what was written. */
+        uint32_t px = 0x11223344, map_stride = 0;
+        void *map_data = NULL, *w, *r;
+        errno = 0;
+        w = own ? gbm_bo_map(own, 0, 0, 32, 32, GBM_BO_TRANSFER_WRITE, &map_stride, &map_data) : NULL;
+        CHECK(own && !w && errno == EINVAL, "a buffer for the GPU only isn't mapped for writing: EINVAL");
+        errno = 0;
+        CHECK(own && gbm_bo_write(own, &px, sizeof px) != 0 && errno == EINVAL, "...nor written to: EINVAL");
+        r = own ? gbm_bo_map(own, 0, 0, 32, 32, GBM_BO_TRANSFER_READ, &map_stride, &map_data) : NULL;
+        CHECK(r != NULL, "...but mapped for reading");
+        if (r)
+            gbm_bo_unmap(own, map_data);
+        /* A linear one, handed over by its layout's name (Weston's screen
+         * buffers with its Vulkan renderer). */
+        struct gbm_bo *lin = gbm_bo_create(g, 32, 32, GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+        int lfd = lin ? gbm_bo_get_fd(lin) : -1;
+        struct gbm_import_fd_modifier_data lm = {32, 32, GBM_FORMAT_XRGB8888, 1, {lfd},
+                                                 {lin ? (int)gbm_bo_get_stride(lin) : 0}, {0}, DRM_FORMAT_MOD_LINEAR};
+        struct gbm_bo *lin2 = lfd >= 0 ? gbm_bo_import(g, GBM_BO_IMPORT_FD_MODIFIER, &lm, GBM_BO_USE_SCANOUT) : NULL;
+        CHECK(lin2 && gbm_bo_get_modifier(lin2) == DRM_FORMAT_MOD_LINEAR &&
+                  gbm_bo_get_handle(lin2).u32 == gbm_bo_get_handle(lin).u32,
+              "a linear buffer imports as a linear one");
+        CHECK(lin && gbm_bo_write(lin, &px, sizeof px) == 0, "...and the CPU may write to it");
+        lm.modifier = DRM_FORMAT_MOD_LINEAR + 1;
+        errno = 0;
+        CHECK(lfd >= 0 && !gbm_bo_import(g, GBM_BO_IMPORT_FD_MODIFIER, &lm, 0) && errno == EINVAL,
+              "...but not under another layout's name: EINVAL");
+        if (lin2)
+            gbm_bo_destroy(lin2);
+        if (lfd >= 0)
+            close(lfd);
+        if (lin)
+            gbm_bo_destroy(lin);
         if (again)
             gbm_bo_destroy(again);
         if (ofd >= 0)

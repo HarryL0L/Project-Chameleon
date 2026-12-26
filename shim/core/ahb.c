@@ -45,6 +45,7 @@ typedef struct {
 #define AHB_FORMAT_R10G10B10A2 0x2b
 #define AHB_USAGE_CPU_READ_OFTEN 3ULL
 #define AHB_USAGE_CPU_WRITE_OFTEN (3ULL << 4)
+#define AHB_USAGE_CPU_WRITE_MASK (15ULL << 4)
 #define AHB_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
 #define AHB_USAGE_GPU_COLOR_OUTPUT (1ULL << 9)
 
@@ -994,6 +995,13 @@ int cham_bo_export_fd(struct cham_bo *bo)
 AHardwareBuffer *cham_bo_ahb(struct cham_bo *bo)
 {
     return bo->ahb;
+}
+
+int cham_bo_cpu(const struct cham_bo *bo)
+{
+    ahb_desc d;
+    ahb.describe(bo->ahb, &d);
+    return (d.usage & AHB_USAGE_CPU_WRITE_MASK) != 0;
 }
 
 void *cham_bo_lock(struct cham_bo *bo)
