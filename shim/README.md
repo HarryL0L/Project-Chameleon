@@ -311,6 +311,9 @@ an X server started in a session keeps `tty`, as after `startx`
   program is told the buffer's real row length, and an import that names
   another is refused. A buffer handed over without a modifier is in the
   layout Android's driver finds in it, whatever the program takes it for.
+  Windows' buffers, EGL's and Vulkan's, are handed over the same way, unless
+  the compositor takes only plain rows (Weston's Vulkan renderer): then they
+  are made as plain rows and named `LINEAR`.
   Left out: the debug extensions (the loader and the validation layer
   provide those).
 - Android's own libraries (`libEGL.so`, `libGLESv2.so`, `libvulkan.so`,

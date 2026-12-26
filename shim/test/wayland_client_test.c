@@ -83,6 +83,7 @@ static const struct wl_interface k_params_iface = {"zwp_linux_buffer_params_v1",
 static int g_render = -1; /* the compositor's render node */
 static struct {
     int buffers_created, buffers_known_to_kwin, buffers_unknown, buffers_prime;
+    int buffers_rows; /* those named LINEAR */
     int commits, releases, frames_done;
     int last_width, last_height, last_stride;
     uint8_t shown[4]; /* the first pixel of the buffer on screen */
@@ -168,6 +169,7 @@ static void params_create_immed(struct wl_client *client, struct wl_resource *r,
     srv.last_stride = (int)p->stride;
     srv.last_format = format;
     srv.last_modifier = p->modifier;
+    srv.buffers_rows += p->modifier == DRM_FORMAT_MOD_LINEAR;
     struct buffer *b = calloc(1, sizeof *b);
     b->width = w;
     b->height = h;
@@ -206,7 +208,27 @@ static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, 
     (void)data;
     struct wl_resource *r = wl_resource_create(client, &k_dmabuf_iface, (int)version, id);
     wl_resource_set_implementation(r, &k_dmabuf_impl, NULL, NULL);
-    wl_resource_post_event(r, 0 /* format */, DRM_FORMAT_ABGR8888);
+    /* As KWin: plain rows, and the driver's own layout unnamed; or as
+     * Weston's Vulkan renderer: plain rows and nothing else. */
+    static const uint32_t formats[] = {DRM_FORMAT_ABGR8888,    DRM_FORMAT_XBGR8888,    DRM_FORMAT_ARGB8888,
+                                       DRM_FORMAT_XRGB8888,    DRM_FORMAT_ABGR2101010, DRM_FORMAT_XBGR2101010};
+    for (unsigned i = 0; i < sizeof formats / sizeof formats[0]; i++) {
+        wl_resource_post_event(r, 0 /* format */, formats[i]);
+        if (!getenv("COMPOSITOR_ROWS_ONLY"))
+            wl_resource_post_event(r, 1 /* modifier */, formats[i], (uint32_t)(DRM_FORMAT_MOD_INVALID >> 32),
+                                   (uint32_t)DRM_FORMAT_MOD_INVALID);
+        wl_resource_post_event(r, 1 /* modifier */, formats[i], 0u, 0u);
+    }
+}
+
+/* Every window buffer so far came with the layout this compositor takes. */
+static int layouts_right(void)
+{
+    return srv.buffers_created > 0 && srv.buffers_rows == (getenv("COMPOSITOR_ROWS_ONLY") ? srv.buffers_created : 0);
+}
+static const char *layout_name(void)
+{
+    return getenv("COMPOSITOR_ROWS_ONLY") ? "named as plain rows" : "implicit modifier";
 }
 
 struct surface {
@@ -1394,9 +1416,9 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
               srv.buffers_known_to_kwin == srv.buffers_created && srv.buffers_prime == srv.buffers_created,
           "%d zero-copy buffers, all known to KWin and its render node", srv.buffers_created);
     CHECK(srv.last_width == 64 && srv.last_height == 32 && srv.last_stride == 256 &&
-              srv.last_format == DRM_FORMAT_XBGR8888 && srv.last_modifier == DRM_FORMAT_MOD_INVALID,
-          "dmabuf %dx%d stride %d, XBGR8888 (opaque), implicit modifier", srv.last_width, srv.last_height,
-          srv.last_stride);
+              srv.last_format == DRM_FORMAT_XBGR8888 && layouts_right(),
+          "dmabuf %dx%d stride %d, XBGR8888 (opaque), %s", srv.last_width, srv.last_height, srv.last_stride,
+          layout_name());
     CHECK(srv.releases == 5 && srv.frames_done == 6, "buffers released (%d) and frames paced (%d callbacks)",
           srv.releases, srv.frames_done);
     struct { int buffers_imported, android_swapchains, sync_files; } *vk_state =
@@ -1643,6 +1665,7 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
     vkDestroySurfaceKHR(inst, vk_surface, NULL);
     vkDestroyInstance(inst, NULL);
     wl_display_roundtrip(display);
+    CHECK(layouts_right(), "all %d buffers of every swapchain: %s", srv.buffers_created, layout_name());
     CHECK(1, "swapchain, device, surface and instance gone");
 }
 
@@ -1761,8 +1784,8 @@ int main(void)
     CHECK(srv.buffers_prime == srv.buffers_created, "...and each imports on the render node by PRIME (%d of %d)",
           srv.buffers_prime, srv.buffers_created);
     CHECK(srv.last_width == 64 && srv.last_height == 32 && srv.last_stride == 256 &&
-              srv.last_format == DRM_FORMAT_ABGR8888 && srv.last_modifier == DRM_FORMAT_MOD_INVALID,
-          "dmabuf %dx%d stride %d, ABGR8888, implicit modifier", srv.last_width, srv.last_height, srv.last_stride);
+              srv.last_format == DRM_FORMAT_ABGR8888 && layouts_right(),
+          "dmabuf %dx%d stride %d, ABGR8888, %s", srv.last_width, srv.last_height, srv.last_stride, layout_name());
     CHECK(srv.releases == 5 && srv.frames_done >= 5, "buffers released (%d) and frames paced (%d callbacks)",
           srv.releases, srv.frames_done);
 
@@ -1822,6 +1845,7 @@ int main(void)
      * Xwayland's glamor does: attaching such a buffer waits for the GPU work
      * of the thread's current context (core/wlsync.c). Its requests also
      * check that arguments of every kind pass through unchanged. */
+    CHECK(layouts_right(), "all %d buffers of the EGL window: %s", srv.buffers_created, layout_name());
     printf("a client handing over its own dmabufs (Xwayland's glamor)\n");
     struct cham_bo *(*bo_create)(uint32_t, uint32_t, uint32_t, uint32_t);
     uint32_t (*bo_handle_open)(struct cham_bo *, int);
