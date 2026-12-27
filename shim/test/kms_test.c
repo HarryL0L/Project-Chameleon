@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -665,6 +666,25 @@ static void vsync_flips(int fd, uint32_t plane_id, uint32_t p_fb, const uint32_t
           g_recorded, worst_phase);
 }
 
+/* Exports a syncobj made signalled as a sync file: 0, or the errno. */
+static void *first_fence(void *dev_path)
+{
+    int fd = open(dev_path, O_RDWR | O_CLOEXEC);
+    struct drm_syncobj_create c = {.flags = DRM_SYNCOBJ_CREATE_SIGNALED};
+    long ret = ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &c) == 0 ? 0 : errno;
+    struct drm_syncobj_handle h = {.handle = c.handle, .fd = -1,
+                                   .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE};
+    if (!ret && ioctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &h) != 0)
+        ret = errno;
+    struct pollfd p = {.fd = h.fd, .events = POLLIN};
+    if (!ret && poll(&p, 1, 0) != 1)
+        ret = -1; /* not signalled */
+    if (h.fd >= 0)
+        close(h.fd);
+    close(fd);
+    return (void *)ret;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "exec-card") == 0)
@@ -690,6 +710,20 @@ int main(int argc, char **argv)
     CHECK(fd >= 0, "open fake path");
     CHECK(fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 226, "fstat: DRM char device");
     CHECK(drmIsKMS(fd), "drmIsKMS");
+    {
+        /* Before anything was drawn: compositors ask while they start, two
+         * programs at once here. Where the driver gives none: refused. */
+        int none = getenv("CHAM_TEST_NO_FENCE") != NULL;
+        pthread_t other;
+        void *a, *b = (void *)-2;
+        pthread_create(&other, NULL, first_fence, (void *)dev_path);
+        a = first_fence((void *)dev_path);
+        pthread_join(other, &b);
+        long want = none ? ENOMEM : 0;
+        CHECK((long)a == want && (long)b == want, "a signalled syncobj as a sync file, before any fence was seen: %s",
+              none ? "ENOMEM without one from the driver" : "a signalled fence");
+        CHECK((long)first_fence((void *)dev_path) == want, "...and again");
+    }
     drmVersion *ver = drmGetVersion(fd);
     CHECK(ver && strcmp(ver->name, "chameleon") == 0, "drmGetVersion name '%s'", ver ? ver->name : "?");
     drmFreeVersion(ver);

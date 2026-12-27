@@ -15,6 +15,7 @@
  *   chameleon-kernel --report
  *
  * asks the session's running service for its report (report.c) and prints it.
+ * (--first-fence: the service's own, first_fence.c.)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -109,6 +110,8 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--report"))
         return print_report();
+    if (argc > 1 && !strcmp(argv[1], "--first-fence"))
+        return fence_first_main();
     pid_t session = argc > 1 ? (pid_t)atoi(argv[1]) : 0;
     if (session <= 0) {
         fprintf(stderr, "usage: %s SESSION_PID\n", argv[0]);

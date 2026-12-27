@@ -212,6 +212,10 @@ an X server started in a session keeps `tty`, as after `startx`
   `poll()` of the dmabuf alone is answered (polled with other files, or
   with epoll, it always reads as ready), and only fences of GPU work that
   writes are made.
+  A fence that has signalled already, which the kernel can always hand out
+  (gamescope and Smithay ask for one while they start), comes from the GPU
+  driver: a short-lived copy of `chameleon-kernel` gets one the first time
+  it is needed.
 - Buffers are known everywhere by their dmabuf's file (device and inode), as
   the kernel knows its own. Kernels before Linux 5.3 without the later
   backport (4.9 and older, and early vendor 4.14/4.19 ones) give every dmabuf

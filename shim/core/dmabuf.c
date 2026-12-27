@@ -18,27 +18,31 @@
  * buffer's reader has ever asked for its fences. If not, the writer waits
  * for its work itself before it hands the buffer on, as it always did.
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <linux/dma-buf.h>
 #include <linux/sync_file.h>
-#ifdef CHAM_HOST_TEST
-#include <sys/eventfd.h>
-#endif
 
+#include "../../common/cham_io.h"
 #include "cham_shim.h"
 #include "internal.h"
 
 /* A fence that has signalled, for a buffer with nothing pending
  * (dma_fence_get_stub()): the first one seen to signal is kept. */
 static int g_stub = -1;
+#define FIRST_FENCE_MS 3000
 
 static int signalled(int fd)
 {
@@ -60,11 +64,66 @@ static void retire_locked(int fd)
 /* A new fd of a signalled fence, or -1 when none has been seen yet. */
 static int stub_locked(void)
 {
-#ifdef CHAM_HOST_TEST
-    if (g_stub < 0)
-        g_stub = eventfd(1, EFD_CLOEXEC); /* the host tests' kind of fence: readable = signalled */
-#endif
     return g_stub >= 0 ? fcntl(g_stub, F_DUPFD_CLOEXEC, 0) : -1;
+}
+
+/* The kernel makes such a fence out of nothing; here only the GPU driver can
+ * make one. A program that asks before the session has drawn anything has it
+ * made once, by a short-lived copy of this program (fence_first_main()), so
+ * the driver isn't loaded into the service. Its fence, or -1. */
+static int first_fence(void)
+{
+    int sv[2], fd = -1, status;
+    pid_t pid;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0)
+        return -1;
+    char *argv[] = {"chameleon-kernel", "--first-fence", NULL};
+    posix_spawn_file_actions_t act;
+    posix_spawn_file_actions_init(&act);
+    posix_spawn_file_actions_adddup2(&act, sv[1], 0);
+    int failed = posix_spawn(&pid, "/proc/self/exe", &act, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&act);
+    close(sv[1]);
+    if (!failed) {
+        struct cham_msg m;
+        struct pollfd p = {.fd = sv[0], .events = POLLIN};
+        if (poll(&p, 1, FIRST_FENCE_MS) > 0 && cham_recv(sv[0], &m, &fd) != 1)
+            fd = -1;
+        kill(pid, SIGKILL); /* sent, given up, or stuck in the driver */
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            ;
+    }
+    close(sv[0]);
+    if (fd >= 0 && !signalled(fd)) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+/* Sees to it that there is a signalled fence, if there can be one. Returns 1
+ * if it let g_lock go: what was looked up under it must be looked up again. */
+int fence_first_locked(void)
+{
+    static pthread_mutex_t making = PTHREAD_MUTEX_INITIALIZER; /* taken before g_lock */
+    static int none; /* under g_lock: the driver gives none */
+    if (g_stub >= 0 || none)
+        return 0;
+    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_lock(&making);
+    pthread_mutex_lock(&g_lock);
+    int needed = g_stub < 0 && !none; /* not made while we waited */
+    pthread_mutex_unlock(&g_lock);
+    int fd = needed ? first_fence() : -1;
+    pthread_mutex_lock(&g_lock);
+    retire_locked(fd);
+    if (g_stub < 0 && !none) {
+        none = 1;
+        cham_log("fences: the GPU driver gives no fence as a file, so none can be handed out that has "
+                 "signalled already, until one is seen");
+    }
+    pthread_mutex_unlock(&making);
+    return 1;
 }
 
 int fence_stub_locked(void) { return stub_locked(); }
@@ -140,8 +199,10 @@ int64_t dmabuf_sync(dev_t dev, ino_t ino, int op, unsigned arg, int fence, int *
             ;
         else if (w >= 0 || r >= 0)
             *out = fcntl(w >= 0 ? w : r, F_DUPFD_CLOEXEC, 0);
-        else
+        else {
+            fence_first_locked(); /* `bo` is held */
             *out = stub_locked();
+        }
         if (*out < 0)
             ret = -ENOTTY; /* nothing to give: as a kernel without the call */
         bo->watched = 1;

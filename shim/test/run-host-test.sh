@@ -17,7 +17,7 @@ mkdir -p "$OUT"
 CFLAGS="-O1 -g -Wall -Wextra -Wno-missing-field-initializers -fPIC -DCHAM_HOST_TEST $(pkg-config --cflags libdrm)"
 LIB_SRC="shim/core/interpose.c shim/core/crash.c shim/core/ahb.c shim/core/wlsync.c"
 KERNEL_SRC="shim/core/main.c shim/core/card.c shim/core/kms.c shim/core/link.c shim/core/evdev.c shim/core/input.c \
-    shim/core/keymap.c shim/core/clipboard.c shim/core/text.c shim/core/ahb.c shim/core/wlpath.c shim/core/dmabuf.c shim/core/syncobj.c shim/core/report.c"
+    shim/core/keymap.c shim/core/clipboard.c shim/core/text.c shim/core/ahb.c shim/core/wlpath.c shim/core/dmabuf.c shim/core/first_fence.c shim/core/syncobj.c shim/core/report.c"
 cc $CFLAGS -shared -fvisibility=hidden -Ishim/include/libdrm -o "$OUT/libchameleon.so" $LIB_SRC -ldl -lpthread \
     -Wl,-soname,libchameleon.so
 cc $CFLAGS -Ishim/include/libdrm -o "$OUT/chameleon-kernel" $KERNEL_SRC -ldl -lpthread
@@ -59,9 +59,10 @@ for want in '^chameleon report: ' '^frames: [1-9][0-9]* commits' '^card requests
 done
 # The same card where the phone's allocator gives no row length for a buffer
 # only the GPU touches (as Samsung's does): framebuffers must still be made.
-# And where it has no deep formats: gbm then has none.
+# And where it has no deep formats: gbm then has none. Nor does its GPU
+# driver give fences as files.
 (
-    export FAKE_AHB_NO_STRIDE=1 FAKE_AHB_NO_DEEP=1
+    export FAKE_AHB_NO_STRIDE=1 FAKE_AHB_NO_DEEP=1 CHAM_TEST_NO_FENCE=1
     start_kernel "$OUT/runtime-kms2" "$OUT/presenter2" 5
     CHAMELEON_DRM_PATH="$OUT/card13" CHAMELEON_SOCKET="$OUT/presenter2" XDG_RUNTIME_DIR="$OUT/runtime-kms2" \
         LD_LIBRARY_PATH="$OUT/names" LD_PRELOAD="$OUT/libchameleon.so" "$OUT/kms_test"

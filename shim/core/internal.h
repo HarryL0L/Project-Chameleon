@@ -323,8 +323,11 @@ enum {
 int64_t dmabuf_sync(dev_t dev, ino_t ino, int op, unsigned arg, int fence, int *out);
 int is_sync_file(int fd); /* kms.c */
 /* Under g_lock: a new fd of a fence that has signalled (-1 if none has
- * been seen yet), and handing back one we are done with (kept as that). */
+ * been seen yet), and handing back one we are done with (kept as that).
+ * fence_first_locked() has one made if none was seen; 1: it let g_lock go. */
 int fence_stub_locked(void);
+int fence_first_locked(void);
+int fence_first_main(void); /* first_fence.c: chameleon-kernel --first-fence */
 void fence_retire_locked(int fd);
 /* One new fence that signals when both have, or -1; neither is taken over. */
 int fence_merge(int a, int b);

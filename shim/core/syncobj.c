@@ -216,14 +216,11 @@ static int export_sync_file(struct fake_fd *f, struct drm_syncobj_handle *a)
     uint64_t point = a->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE ? a->point : 0;
     if (point > s->point)
         return -EINVAL; /* dma_fence_chain_find_seqno: no chain, or one that ends before the point */
+    if (s->fence < 0 && fence_first_locked())
+        return export_sync_file(f, a); /* the lock was let go */
     int fd = s->fence >= 0 ? fcntl(s->fence, F_DUPFD_CLOEXEC, 0) : fence_stub_locked();
-    if (fd < 0) {
-        static int logged;
-        if (!logged++)
-            cham_log("syncobj: no fence that has signalled has been seen yet, so a signalled syncobj "
-                     "can't be exported as a sync file (ENOMEM)");
+    if (fd < 0)
         return -ENOMEM;
-    }
     return give(fd, &a->fd);
 }
 
