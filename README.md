@@ -504,6 +504,28 @@ libxcb-present0 libx11-xcb1`; the conformance tests also need
 - [ ] Windows of programs on a separate Mesa driver (Termux's Turnip or PanVK)
 - [ ] Each app window as an Android window of its own
 
+## Releases
+
+A new version comes about every two months. If something isn't ready by the
+freeze, it waits for the next one.
+
+| Step | When | What happens |
+|---|---|---|
+| Freeze | 2 weeks before the release | Only fixes go in from here. A beta comes out for testing |
+| Release | the planned date | The new version, for example 0.3.0 |
+| Fix releases | about 1, 3 and 6 weeks later | Only fixes, for example 0.3.1. Skipped when there is nothing to fix |
+
+| Version | Beta | Release |
+|---|---|---|
+| 0.3.0 | 10 January 2027 | 24 January 2027 |
+| 0.4.0 | 14 March 2027 | 28 March 2027 |
+
+These dates are planned and can move, for example when a serious bug turns up
+in the beta.
+
+`main` holds the latest release and `experimental` holds the next one. Install
+the app and the Termux package from the same release.
+
 ## Notes
 
 - Not affiliated with KDE, Termux or Google. The "W" disc in the logo is a
