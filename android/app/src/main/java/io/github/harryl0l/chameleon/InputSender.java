@@ -3,7 +3,7 @@ package io.github.harryl0l.chameleon;
 
 /**
  * Sends CHAM_INPUT messages (common/chameleon_proto.h) to the connected
- * producer; the KWin shim serves them as evdev devices, and the Android
+ * producer; chameleon-kernel serves them as evdev devices, and the Android
  * keyboard's text through its input method or as keys.
  */
 final class InputSender {

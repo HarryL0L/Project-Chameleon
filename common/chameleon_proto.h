@@ -143,8 +143,9 @@ enum cham_input_kind {
  * as the *next* frame's FRAME_DONE arrives (like a page flip), not when
  * RELEASE arrives. SurfaceFlinger still scans that buffer out for one more
  * vsync, so the presenter blits each frame into its own buffer pool and
- * sends RELEASE (with the blit fence) right after the copy is queued. KWin
- * via the shim uses this. */
+ * sends RELEASE (with the blit fence) right after the copy is queued. The
+ * presenter always copies now; the flag is still sent for the app of 0.2.0
+ * and older, which copies only when asked. */
 #define CHAM_HELLO_COPY 1u
 
 /* CONFIG flags.

@@ -84,7 +84,6 @@ struct cham_bo {
 };
 
 /* GBM usage bits the core understands (same values as GBM_BO_USE_*). */
-#define CHAM_USE_SCANOUT (1u << 0)
 #define CHAM_USE_CURSOR (1u << 1)
 #define CHAM_USE_RENDERING (1u << 2)
 #define CHAM_USE_WRITE (1u << 3)

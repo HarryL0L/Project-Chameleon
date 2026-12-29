@@ -7,6 +7,8 @@ Wayland-style "W" disc: the Android app holding a Wayland desktop.
 - `logo-1024.png`: 1024 px export
 - `preview-sizes.png`: 192 / 96 / 48 px in a circular mask, dark and light
 - `icon-preview.png`: the app's adaptive icon under circle / squircle / rounded masks + themed
+- `architecture-*.svg`, `frame-*.svg`: the README's pictures, light and dark, written by `make_diagrams.py`
+- `screenshots/`: the README's screenshots
 
 `make_logo.py` also writes the Android adaptive launcher icon (foreground,
 monochrome, background colour) into `android/app/src/main/res/`, fitted

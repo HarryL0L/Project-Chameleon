@@ -240,7 +240,7 @@ an X server started in a session keeps `tty`, as after `startx`
   that count, only its own fds are seen (`core/ahb.c`). A process keeps a
   buffer it made that way itself only while `chameleon-kernel` doesn't have
   it. A dmabuf of another device can't be imported (ENODEV, as virtio-gpu).
-- KWin frames are copied once on the GPU by the app (copy mode) because KWin
+- KWin frames are copied once on the GPU by the app because KWin
   reuses a buffer as soon as the next one is latched, while SurfaceFlinger
   still scans it out for one more vsync.
 - Vulkan: `libvulkan_chameleon.so` is listed to the session's Vulkan loader

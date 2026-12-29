@@ -22,7 +22,7 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * Clipboard sharing with the desktop (the "Clipboard sharing" setting; the
- * KWin shim's side is shim/core/clipboard.c). Text only, passed in pipes:
+ * session's side is shim/core/clipboard.c). Text only, passed in pipes:
  * the desktop's copies arrive as CHAM_CLIPBOARD_DATA and go onto Android's
  * clipboard; Android's new text is announced with CHAM_CLIPBOARD_OFFER and
  * written into each CHAM_CLIPBOARD_REQUEST pipe when a desktop app pastes.

@@ -2,7 +2,7 @@
 
 Checks, on the phone, that a plain Termux process can use the Android vendor
 GPU driver (e.g. `/vendor/lib64/egl/libGLES_mali.so`, loaded through
-`/system/lib64/libEGL.so`) the way the Project-Chameleon KWin shim needs:
+`/system/lib64/libEGL.so`) the way Project Chameleon needs:
 
 1. system `libEGL` / `libGLESv2` / `libnativewindow` load from Termux
 2. EGL initialises; extensions KWin needs are listed (surfaceless, no-config, …)

@@ -2,7 +2,7 @@
 /*
  * ahb_probe - check whether a plain Termux process can drive the Android
  * vendor GPU driver (e.g. /vendor/lib64/egl/libGLES_mali.so) the way the
- * Project-Chameleon KWin shim needs it to.
+ * Project Chameleon needs it to.
  *
  * Everything is resolved at runtime with dlopen()/dlsym() from the *system*
  * libraries, so the binary never links against Termux's Mesa libEGL and no

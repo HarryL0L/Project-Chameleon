@@ -56,7 +56,7 @@ import java.util.List;
 
 /**
  * Full-screen SurfaceView. The native presenter attaches an ASurfaceControl to
- * it and shows AHardwareBuffers from a Termux process (for KWin, after one GPU
+ * it and shows AHardwareBuffers from a Termux process (after one GPU
  * copy; see presenter.cpp), over a socket the Termux broker hands over
  * (BrokerLink).
  *
@@ -64,9 +64,9 @@ import java.util.List;
  * mouse, hardware keys and the Android keyboard. A small toolbar in the top
  * corner opens the keyboard and the settings.
  *
- * The surface's size goes to the producer too; the KWin shim makes KWin's
- * screen follow it, so rotating the phone (and, if enabled, opening the
- * keyboard, which shrinks the surface) resizes the desktop.
+ * The surface's size goes to the producer too; Chameleon's card makes the
+ * desktop's screen follow it, so rotating the phone (and, if enabled, opening
+ * the keyboard, which shrinks the surface) resizes the desktop.
  */
 public class PresenterActivity extends Activity
         implements SurfaceHolder.Callback, DisplayManager.DisplayListener {

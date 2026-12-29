@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Chameleon presenter: receives AHardwareBuffers + acquire fences from one
 // Termux producer over a SOCK_SEQPACKET socket and shows them on an
-// ASurfaceControl child of the activity's SurfaceView. In direct mode nothing
-// is copied: SurfaceFlinger (and usually an HWC overlay) reads the producer's
-// buffer.
+// ASurfaceControl child of the activity's SurfaceView.
 //
-// Copy mode (CHAM_HELLO_COPY, used by the KWin shim): the producer reuses a
-// buffer as soon as the next frame is latched, KMS-style, while
-// SurfaceFlinger still scans it out for one more vsync. Each frame is then
-// blitted on the GPU into a small presenter-owned pool and the pool buffer is
-// shown instead.
+// The producer reuses a buffer as soon as the next frame is latched,
+// KMS-style, while SurfaceFlinger would still scan it out for one more vsync.
+// Each frame is therefore blitted on the GPU into a small presenter-owned
+// pool, and the pool buffer is shown.
 //
 // Protocol: common/chameleon_proto.h.
 
@@ -59,12 +56,12 @@ struct Buffer {
     AHardwareBuffer *ahb = nullptr;
     int32_t width = 0;
     int32_t height = 0;
-    // Copy mode only: the producer buffer as a blit source.
+    // The producer's buffer as a blit source.
     EGLImageKHR image = EGL_NO_IMAGE_KHR;
     GLuint tex = 0, fbo = 0;
 };
 
-// Copy mode: presenter-owned buffers that SurfaceFlinger actually shows.
+// Presenter-owned buffers that SurfaceFlinger actually shows.
 struct PoolBuf {
     AHardwareBuffer *ahb = nullptr;
     EGLImageKHR image = EGL_NO_IMAGE_KHR;
@@ -93,10 +90,8 @@ ASurfaceControl *g_sc = nullptr;
 int32_t g_width = 0, g_height = 0, g_refresh_mhz = 60000;
 int32_t g_window_width = 0, g_window_height = 0;  // the whole window, also under the keyboard
 Buffer g_buffers[kMaxBuffers];
-int64_t g_displayed = -1;   // buffer id currently latched on g_sc
 float g_frame_rate_vote = 0; // Hz; applied to g_sc on the next transaction
 bool g_vote_dirty = false;
-bool g_copy_mode = false;    // negotiated per connection via HELLO
 bool g_screen_off = false;   // the producer turned its screen off (CHAM_SCREEN)
 // Android's text is the desktop's clipboard: its CHAM_CLIPBOARD_OFFER (a), or
 // -1 since the desktop copied. Offered again to each producer that connects.
@@ -279,12 +274,11 @@ void send_config_locked()
 struct FrameCtx {
     uint64_t gen;
     ASurfaceControl *sc;  // compared by address only, never dereferenced
-    uint32_t id;
-    int64_t prev;
+    uint32_t id;   // pool index
+    int64_t prev;  // ...of the buffer this frame replaced, or -1
     uint64_t frame;
     bool frame_done_on_commit;
     std::atomic<int> refs;  // one per registered callback
-    bool copy = false;       // id/prev are pool indices
     uint64_t serial = 0;     // pool serial of `prev`
     int64_t cursor_prev = -1;   // the cursor pool buffer this transaction replaced
     uint64_t cursor_serial = 0; // ...its serial
@@ -322,7 +316,7 @@ void on_complete(void *context, ASurfaceTransactionStats *stats)
     ASurfaceTransactionStats_releaseASurfaceControls(controls);
     int64_t latch = ASurfaceTransactionStats_getLatchTime(stats);
 
-    if (ctx->copy) {
+    {
         std::lock_guard<std::mutex> lock(g_lock);
         // ...and the cursor image it replaced.
         if (ctx->cursor_prev >= 0 && g_cursor_pool[ctx->cursor_prev].serial == ctx->cursor_serial) {
@@ -344,15 +338,6 @@ void on_complete(void *context, ASurfaceTransactionStats *stats)
         }
         if (ctx->gen == g_client_gen && !ctx->frame_done_on_commit)
             send_locked(CHAM_FRAME_DONE, 0, ctx->frame, (uint64_t)latch);
-    } else {
-        std::lock_guard<std::mutex> lock(g_lock);
-        if (ctx->gen == g_client_gen) {
-            // The buffer this frame replaced is free once release_fence signals.
-            if (ctx->prev >= 0 && ctx->prev != ctx->id)
-                send_locked(CHAM_RELEASE, (uint32_t)ctx->prev, 0, 0, release_fence);
-            if (!ctx->frame_done_on_commit)
-                send_locked(CHAM_FRAME_DONE, 0, ctx->frame, (uint64_t)latch);
-        }
     }
     if (release_fence >= 0)
         close(release_fence);
@@ -370,7 +355,7 @@ void on_complete(void *context, ASurfaceTransactionStats *stats)
 
 // Activity counters, logged every 5 s (logcat -s Chameleon).
 struct {
-    unsigned presents, shown, copied, skipped;
+    unsigned presents, shown, skipped;
     int64_t since;
     bool sample;          // read back the next copied frame's centre pixel
     uint8_t pixel[4];     // ...last result
@@ -394,8 +379,8 @@ void stats_log_locked()
     char pixel[48] = "";
     if (g_stats.have_pixel)
         snprintf(pixel, sizeof pixel, "; centre pixel %u,%u,%u", g_stats.pixel[0], g_stats.pixel[1], g_stats.pixel[2]);
-    LOGI("last 5 s: %u presents, %u shown (%u via copy), %u skipped (no surface/buffer or copy failed); surface %dx%d%s",
-         g_stats.presents, g_stats.shown, g_stats.copied, g_stats.skipped, g_width, g_height, pixel);
+    LOGI("last 5 s: %u presents, %u shown, %u skipped (no surface/buffer or copy failed); surface %dx%d%s",
+         g_stats.presents, g_stats.shown, g_stats.skipped, g_width, g_height, pixel);
     g_stats = {};
     g_stats.since = now;
     g_stats.sample = true;
@@ -423,10 +408,10 @@ void apply_frame_rate_vote_locked(ASurfaceTransaction *txn)
 
 // ---- placement ----
 
-// Where a bw x bh frame goes on the sw x sh surface. The KWin shim switches
-// KWin to the surface's size, but its modes are 8-pixel aligned in width, so
-// a frame up to 7 pixels bigger is cropped at the right/bottom and shown 1:1
-// (sharp). Any other size (a mode picked by hand, or the moment before KWin
+// Where a bw x bh frame goes on the sw x sh surface. Chameleon's
+// card offers the surface's size as a mode, but one a compositor makes itself
+// may be 8-pixel aligned in width, so a frame up to 7 pixels bigger is
+// cropped at the right/bottom and shown 1:1 (sharp). Any other size (a mode picked by hand, or the moment before KWin
 // follows a rotation) is scaled to fit, keeping its aspect ratio.
 struct Placement {
     ARect src, dst;
@@ -459,7 +444,7 @@ Placement place(int bw, int bh, int sw, int sh)
     return p;
 }
 
-// ---- copy mode (runs on the server thread, which owns the GL context) ----
+// ---- the copy (runs on the server thread, which owns the GL context) ----
 
 EGLDisplay g_dpy = EGL_NO_DISPLAY;
 EGLContext g_ctx = EGL_NO_CONTEXT;
@@ -479,7 +464,7 @@ bool gl_init()
     const EGLint attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
     g_ctx = eglCreateContext(g_dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attribs);
     if (g_ctx == EGL_NO_CONTEXT || !eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g_ctx)) {
-        LOGE("copy mode: cannot create a GLES 3 context (0x%x)", eglGetError());
+        LOGE("copy: cannot create a GLES 3 context (0x%x)", eglGetError());
         g_ctx = EGL_NO_CONTEXT;
         return false;
     }
@@ -489,13 +474,13 @@ bool gl_init()
     p_eglDupNativeFenceFDANDROID =
         (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
     if (!p_eglCreateSyncKHR || !p_eglDestroySyncKHR || !p_eglWaitSyncKHR || !p_eglDupNativeFenceFDANDROID) {
-        LOGE("copy mode: the driver has no native fence sync");
+        LOGE("copy: the driver has no native fence sync");
         eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         eglDestroyContext(g_dpy, g_ctx);
         g_ctx = EGL_NO_CONTEXT;
         return false;
     }
-    LOGI("copy mode: GL %s", (const char *)glGetString(GL_RENDERER));
+    LOGI("copy: GL %s", (const char *)glGetString(GL_RENDERER));
     return true;
 }
 
@@ -510,7 +495,7 @@ void cpu_wait(int fd)
     while (r < 0 && errno == EINTR);
     static std::atomic<bool> said;
     if (r == 0 && !said.exchange(true))
-        LOGE("copy mode: a fence didn't signal within 1 s; going on without it");
+        LOGE("copy: a fence didn't signal within 1 s; going on without it");
     close(fd);
 }
 
@@ -532,7 +517,7 @@ void gpu_wait(int fd)
     if (sync == EGL_NO_SYNC_KHR) {
         // The fd is still ours: EGL takes it only when the sync is made.
         if (!no_gpu_wait.exchange(true))
-            LOGE("copy mode: the GPU can't wait for fences (EGL error 0x%x); the CPU waits for them",
+            LOGE("copy: the GPU can't wait for fences (EGL error 0x%x); the CPU waits for them",
                  eglGetError());
         cpu_wait(fd);
         return;
@@ -625,7 +610,7 @@ int pool_acquire_in(PoolBuf *pool, int n, int32_t w, int32_t h, uint32_t format)
     desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
                  AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
     if (AHardwareBuffer_allocate(&desc, &p.ahb) != 0 || !wrap_ahb(p.ahb, &p.image, &p.tex, &p.fbo)) {
-        LOGE("copy mode: cannot allocate a %dx%d pool buffer", w, h);
+        LOGE("copy: cannot allocate a %dx%d pool buffer", w, h);
         pool_free_locked(p);
         return -1;
     }
@@ -736,7 +721,6 @@ void present_copy_locked(uint32_t id, uint64_t frame, int fence, Buffer *buf, co
     }
     PoolBuf &p = g_pool[pi];
     g_stats.shown++;
-    g_stats.copied++;
     int frame_width = pg ? pg->frame_w : buf->width, frame_height = pg ? pg->frame_h : buf->height;
     if (frame_width != g_frame_width || frame_height != g_frame_height)
         g_cursor_dirty = true;  // placed and clipped against the frame: again for this one
@@ -801,7 +785,7 @@ void present_copy_locked(uint32_t id, uint64_t frame, int fence, Buffer *buf, co
     bool commit = set_on_commit() != nullptr;
     int64_t prev = g_pool_displayed;
     uint64_t prev_serial = prev >= 0 ? g_pool[prev].serial : 0;
-    auto *ctx = new FrameCtx{g_client_gen, g_sc, (uint32_t)pi, prev, frame, commit, {commit ? 2 : 1}, true, prev_serial};
+    auto *ctx = new FrameCtx{g_client_gen, g_sc, (uint32_t)pi, prev, frame, commit, {commit ? 2 : 1}, prev_serial};
     g_pool_displayed = pi;
     apply_cursor_locked(txn, ctx);  // in the same transaction: the pointer moves with the frame
     if (commit)
@@ -817,7 +801,7 @@ void present_copy_locked(uint32_t id, uint64_t frame, int fence, Buffer *buf, co
 // Puts the last KWin frame back on a new surface (see g_pool_last).
 void reshow_last_locked()
 {
-    if (!g_sc || !g_copy_mode || g_client < 0 || g_pool_displayed >= 0 || g_pool_last < 0 ||
+    if (!g_sc || g_client < 0 || g_pool_displayed >= 0 || g_pool_last < 0 ||
         g_pool_last_gen != g_client_gen || g_width <= 0 || g_height <= 0)
         return;
     PoolBuf &p = g_pool[g_pool_last];
@@ -836,7 +820,7 @@ void reshow_last_locked()
     g_pool_displayed = idx;
     // No producer frame behind it: a generation that never matches, so no
     // FRAME_DONE goes out.
-    auto *ctx = new FrameCtx{UINT64_MAX, g_sc, (uint32_t)idx, -1, 0, false, {1}, true, 0};
+    auto *ctx = new FrameCtx{UINT64_MAX, g_sc, (uint32_t)idx, -1, 0, false, {1}, 0};
     ASurfaceTransaction_setOnComplete(txn, ctx, on_complete);
     ASurfaceTransaction_apply(txn);
     ASurfaceTransaction_delete(txn);
@@ -849,7 +833,7 @@ void present_unchanged_locked(uint64_t frame, int fence)
 {
     if (fence >= 0)
         close(fence);
-    if (!g_copy_mode || !g_sc || g_pool_displayed < 0 || !gl_init()) {
+    if (!g_sc || g_pool_displayed < 0 || !gl_init()) {
         skip_frame_locked(CHAM_PRESENT_UNCHANGED, frame, -1);
         return;
     }
@@ -858,7 +842,7 @@ void present_unchanged_locked(uint64_t frame, int fence)
     // its latch even if the cursor didn't change after all.
     ASurfaceTransaction_setVisibility(txn, g_sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
     bool commit = set_on_commit() != nullptr;
-    auto *ctx = new FrameCtx{g_client_gen, g_sc, (uint32_t)g_pool_displayed, -1, frame, commit, {commit ? 2 : 1}, true, 0};
+    auto *ctx = new FrameCtx{g_client_gen, g_sc, (uint32_t)g_pool_displayed, -1, frame, commit, {commit ? 2 : 1}, 0};
     apply_cursor_locked(txn, ctx);
     if (commit)
         set_on_commit()(txn, ctx, on_commit);
@@ -885,28 +869,7 @@ void present(uint32_t id, uint64_t frame, int fence)
         skip_frame_locked(id, frame, fence);
         return;
     }
-    if (g_copy_mode) {
-        present_copy_locked(id, frame, fence, buf, plane.set ? &plane : nullptr);
-        return;
-    }
-    g_stats.shown++;
-
-    ASurfaceTransaction *txn = ASurfaceTransaction_create();
-    // Takes ownership of the fence; SurfaceFlinger waits on it, not us.
-    ASurfaceTransaction_setBuffer(txn, g_sc, buf->ahb, fence);
-    Placement pl = place(buf->width, buf->height, g_width, g_height);
-    ASurfaceTransaction_setGeometry(txn, g_sc, pl.src, pl.dst, ANATIVEWINDOW_TRANSFORM_IDENTITY);
-    ASurfaceTransaction_setBufferTransparency(txn, g_sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-    ASurfaceTransaction_setVisibility(txn, g_sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-    apply_frame_rate_vote_locked(txn);
-    bool commit = set_on_commit() != nullptr;
-    auto *ctx = new FrameCtx{g_client_gen, g_sc, id, g_displayed, frame, commit, {commit ? 2 : 1}};
-    g_displayed = id;
-    if (commit)
-        set_on_commit()(txn, ctx, on_commit);
-    ASurfaceTransaction_setOnComplete(txn, ctx, on_complete);
-    ASurfaceTransaction_apply(txn);
-    ASurfaceTransaction_delete(txn);
+    present_copy_locked(id, frame, fence, buf, plane.set ? &plane : nullptr);
 }
 
 void add_buffer(uint32_t id, AHardwareBuffer *ahb)
@@ -1005,8 +968,6 @@ void serve(int client, int arrivals)
             g_client = client;
             g_client_gen++;
         }
-        g_displayed = -1;
-        g_copy_mode = false;
         g_ping_sent = 0;
         g_ping_waiting = 0;
         g_pong_seen = false;
@@ -1058,8 +1019,7 @@ void serve(int client, int arrivals)
                 goto done;
             }
             g_mismatch = false;
-            g_copy_mode = (msg.b & CHAM_HELLO_COPY) != 0;
-            LOGI("producer protocol v%llu%s", (unsigned long long)msg.a, g_copy_mode ? ", copy mode" : "");
+            LOGI("producer protocol v%llu", (unsigned long long)msg.a);
             if (g_clip_offer >= 0)
                 send_locked(CHAM_CLIPBOARD_OFFER, 0, (uint64_t)g_clip_offer, 0);
             break;
@@ -1158,7 +1118,6 @@ done:
             g_client = -1;  // before close(client) below: no send reaches a reused fd
             g_client_gen++;
         }
-        g_displayed = -1;
         g_screen_off = false;
         for (uint32_t i = 0; i < kMaxBuffers; i++)
             remove_buffer_locked(i);
@@ -1250,7 +1209,6 @@ Java_io_github_harryl0l_chameleon_PresenterActivity_nativeSurfaceCreated(JNIEnv 
     g_sc = sc;
     g_cursor_sc = cursor;
     g_cursor_dirty = true;  // its image again, with the next frame
-    g_displayed = -1;
     g_vote_dirty = true;
     LOGI("surface control %s", sc ? "created" : "FAILED");
 }
@@ -1299,9 +1257,6 @@ Java_io_github_harryl0l_chameleon_PresenterActivity_nativeSurfaceDestroyed(JNIEn
     g_pool_last_serial = g_pool_displayed >= 0 ? g_pool[g_pool_displayed].serial : 0;
     g_pool_last_gen = g_client_gen;
     g_pool_displayed = -1;
-    if (g_displayed >= 0)
-        send_locked(CHAM_RELEASE, (uint32_t)g_displayed, 0, 0);
-    g_displayed = -1;
     g_width = g_height = 0;
     send_config_locked();  // 0x0: producer pauses
 }
@@ -1326,7 +1281,7 @@ Java_io_github_harryl0l_chameleon_PresenterActivity_nativeStatus(JNIEnv *, jclas
         std::lock_guard<std::mutex> lock(g_lock);
         connected = g_client >= 0;
         if (connected && !g_mismatch)
-            status = g_displayed >= 0 || g_pool_displayed >= 0 ? SHOWING : CONNECTED;
+            status = g_pool_displayed >= 0 ? SHOWING : CONNECTED;
     }
     const uint64_t now = (uint64_t)mono_ns(), kSecond = 1000000000ull;
     if (now - g_status_asked.exchange(now) > 2 * kSecond) {
