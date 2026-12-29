@@ -99,16 +99,23 @@ static int host_supported(const ahb_desc *d)
 {
     return d->format < AHB_FORMAT_R16G16B16A16_FLOAT || !getenv("FAKE_AHB_NO_DEEP");
 }
+/* The file's size: the rows as described (a 0 stands for the width). */
+static size_t host_size(const ahb_desc *d)
+{
+    return (size_t)(d->stride ? d->stride : d->width) * d->height * host_cpp(d->format);
+}
 static int host_allocate(const ahb_desc *d, AHardwareBuffer **out)
 {
     AHardwareBuffer *b = calloc(1, sizeof *b);
     b->desc = *d;
     b->desc.stride = getenv("FAKE_AHB_NO_STRIDE") ? 0 : d->width; /* as some phones' allocators answer */
+    if (getenv("FAKE_AHB_LONG_ROWS")) /* rows padded, as others' */
+        b->desc.stride = d->width + d->width / 2;
     b->refs = 1;
     b->nh = calloc(1, sizeof(native_handle) + sizeof(int));
     b->nh->numFds = 1;
     b->nh->data[0] = memfd_create("fake-ahb", MFD_CLOEXEC);
-    if (ftruncate(b->nh->data[0], (off_t)d->width * d->height * host_cpp(d->format)) != 0)
+    if (ftruncate(b->nh->data[0], (off_t)host_size(&b->desc)) != 0)
         return -1;
     *out = b;
     return 0;
@@ -119,7 +126,7 @@ static void host_release(AHardwareBuffer *b)
     if (--b->refs > 0)
         return;
     if (b->map)
-        munmap(b->map, (size_t)b->desc.width * b->desc.height * host_cpp(b->desc.format));
+        munmap(b->map, host_size(&b->desc));
     close(b->nh->data[0]);
     free(b->nh);
     free(b);
@@ -182,7 +189,7 @@ static int host_send(const AHardwareBuffer *b, int sock)
 static int host_lock(AHardwareBuffer *b, uint64_t usage, int32_t fence, const void *rect, void **out)
 {
     (void)usage, (void)fence, (void)rect;
-    size_t size = (size_t)b->desc.width * b->desc.height * host_cpp(b->desc.format);
+    size_t size = host_size(&b->desc);
     if (!b->map && (b->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, b->nh->data[0], 0)) == MAP_FAILED)
         b->map = NULL;
     *out = b->map;

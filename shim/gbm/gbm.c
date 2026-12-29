@@ -239,6 +239,9 @@ void gbm_bo_unmap(struct gbm_bo *bo, void *map_data)
     cham_bo_unlock(bo->cb);
 }
 
+/* The bytes are the caller's image. gbm.h doesn't say how long its rows are:
+ * callers either follow gbm_bo_get_stride or, as Weston for its cursor, take
+ * rows of exactly the width, which some phones' allocators (Adreno 840) pad. */
 int gbm_bo_write(struct gbm_bo *bo, const void *buf, size_t count)
 {
     if (!writable(bo))
@@ -246,7 +249,13 @@ int gbm_bo_write(struct gbm_bo *bo, const void *buf, size_t count)
     void *dst = cham_bo_lock(bo->cb);
     if (!dst)
         return -1;
-    memcpy(dst, buf, count);
+    size_t row = (size_t)bo->cb->width * cham_format_cpp(bo->cb->format);
+    if (bo->cb->stride > row && count == row * bo->cb->height) {
+        for (uint32_t y = 0; y < bo->cb->height; y++)
+            memcpy((char *)dst + (size_t)y * bo->cb->stride, (const char *)buf + y * row, row);
+    } else {
+        memcpy(dst, buf, count);
+    }
     cham_bo_unlock(bo->cb);
     return 0;
 }

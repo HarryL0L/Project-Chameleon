@@ -2208,6 +2208,28 @@ int main(int argc, char **argv)
         errno = 0;
         CHECK(lfd >= 0 && !gbm_bo_import(g, GBM_BO_IMPORT_FD_MODIFIER, &lm, 0) && errno == EINVAL,
               "...but not under another layout's name: EINVAL");
+        /* A phone whose allocator pads the rows: an image in rows of just the
+         * width (Weston's cursor) and one in the buffer's own both land right. */
+        setenv("FAKE_AHB_LONG_ROWS", "1", 1);
+        struct gbm_bo *cur = gbm_bo_create(g, 32, 32, GBM_FORMAT_ARGB8888, GBM_BO_USE_CURSOR | GBM_BO_USE_WRITE);
+        unsetenv("FAKE_AHB_LONG_ROWS");
+        uint32_t row = cur ? gbm_bo_get_stride(cur) / 4 : 0;
+        CHECK(row == 48, "a buffer with padded rows (%u pixels for 32)", row);
+        for (int own_rows = 0; row == 48 && own_rows < 2; own_rows++) {
+            uint32_t img[48 * 32] = {0}, from = own_rows ? row : 32;
+            for (uint32_t i = 0; i < 32 * 32; i++)
+                img[i / 32 * from + i % 32] = 0xff000000u + i + (uint32_t)own_rows * 0x10000;
+            int wrote = gbm_bo_write(cur, img, (size_t)from * 32 * 4), bad = 0;
+            char *m = gbm_bo_map(cur, 0, 0, 32, 32, GBM_BO_TRANSFER_READ, &map_stride, &map_data);
+            for (uint32_t i = 0; m && i < 32 * 32; i++)
+                bad += ((uint32_t *)(m + i / 32 * map_stride))[i % 32] != img[i / 32 * from + i % 32];
+            CHECK(wrote == 0 && m && !bad, "...takes an image in rows of %s (%d pixels wrong)",
+                  own_rows ? "its own length" : "just the width", bad);
+            if (m)
+                gbm_bo_unmap(cur, map_data);
+        }
+        if (cur)
+            gbm_bo_destroy(cur);
         if (lin2)
             gbm_bo_destroy(lin2);
         if (lfd >= 0)
