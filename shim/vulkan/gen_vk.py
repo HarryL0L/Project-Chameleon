@@ -36,6 +36,7 @@ HAND = {
     "vkEnumeratePhysicalDevices", "vkEnumeratePhysicalDeviceGroups", "vkEnumeratePhysicalDeviceGroupsKHR",
     "vkEnumerateDeviceExtensionProperties", "vkEnumerateDeviceLayerProperties",
     "vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR",
+    "vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceFeatures2KHR",
     "vkCreateDevice", "vkDestroyDevice", "vkGetDeviceQueue", "vkGetDeviceQueue2",
     "vkAllocateCommandBuffers", "vkFreeCommandBuffers", "vkDestroyCommandPool", "vkCmdExecuteCommands",
     "vkCmdPreprocessGeneratedCommandsEXT",
@@ -72,7 +73,7 @@ HAND = {
 OWN = {"vkCreateWaylandSurfaceKHR": "INSTANCE", "vkGetPhysicalDeviceWaylandPresentationSupportKHR": "PHYSICAL",
        "vkCreateXcbSurfaceKHR": "INSTANCE", "vkGetPhysicalDeviceXcbPresentationSupportKHR": "PHYSICAL",
        "vkCreateXlibSurfaceKHR": "INSTANCE", "vkGetPhysicalDeviceXlibPresentationSupportKHR": "PHYSICAL",
-       "vkGetImageDrmFormatModifierPropertiesEXT": "DEVICE"}
+       "vkGetImageDrmFormatModifierPropertiesEXT": "DEVICE", "vkWaitForPresentKHR": "DEVICE"}
 # Extensions with all their functions here, but listed by vulkan.c only where
 # windows can be shown.
 WINDOWS = {"VK_KHR_surface", "VK_KHR_swapchain"}
@@ -85,7 +86,9 @@ PLAIN_OBJECTS = {"VkDeviceMemoryReportCallbackDataEXT"}
 
 # Extensions of the header that aren't offered, with their functions.
 LEFT_OUT = {
-    # Windows beyond plain Wayland and X11 surfaces and swapchains.
+    # Windows beyond plain Wayland and X11 surfaces and swapchains. Present
+    # ids and waits and mutable swapchains are this driver's own (wsi.c),
+    # never Android's; listed by vulkan.c.
     "VK_KHR_display", "VK_KHR_display_swapchain",
     "VK_KHR_get_surface_capabilities2", "VK_KHR_get_display_properties2", "VK_KHR_incremental_present",
     "VK_KHR_shared_presentable_image", "VK_KHR_swapchain_mutable_format", "VK_KHR_surface_protected_capabilities",

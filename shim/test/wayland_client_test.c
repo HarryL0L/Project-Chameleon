@@ -80,6 +80,24 @@ static const struct wl_message k_params_events[] = {
 static const struct wl_interface k_params_iface = {"zwp_linux_buffer_params_v1", 3, 4, k_params_requests, 2,
                                                    k_params_events};
 
+/* wp_presentation: when a commit is on screen. */
+static const struct wl_interface k_feedback_iface;
+static const struct wl_interface *k_feedback_types[] = {&wl_surface_interface, &k_feedback_iface};
+static const struct wl_message k_presentation_requests[] = {
+    {"destroy", "", k_null},
+    {"feedback", "on", k_feedback_types},
+};
+static const struct wl_message k_presentation_events[] = {{"clock_id", "u", k_null}};
+static const struct wl_interface k_presentation_iface = {"wp_presentation", 1, 2, k_presentation_requests, 1,
+                                                         k_presentation_events};
+static const struct wl_interface *k_sync_types[] = {&wl_output_interface};
+static const struct wl_message k_feedback_events[] = {
+    {"sync_output", "o", k_sync_types},
+    {"presented", "uuuuuuu", k_null},
+    {"discarded", "", k_null},
+};
+static const struct wl_interface k_feedback_iface = {"wp_presentation_feedback", 1, 0, NULL, 3, k_feedback_events};
+
 static int g_render = -1; /* the compositor's render node */
 static struct {
     int buffers_created, buffers_known_to_kwin, buffers_unknown, buffers_prime;
@@ -94,15 +112,24 @@ static struct {
     volatile int hold; /* a compositor still using every buffer it was given: none released */
     struct wl_resource *held[16];
     int held_count;
+    volatile int silent; /* a window that isn't on screen: nothing said of its frames */
+    int feedbacks, discarded;
 } srv;
 
 static void *(*buffer_ahb_acquire)(int); /* libchameleon: AHardwareBuffer * or NULL */
 static void (*buffer_ahb_release)(void *);
 
+struct surface {
+    struct wl_resource *pending, *current;
+    struct wl_list frames;
+    struct wl_resource *asked, *waiting; /* feedback for the next commit, and of the one not on screen yet */
+};
+
 struct buffer {
     struct wl_resource *resource;
     int width, height;
     int fd;
+    struct surface *on; /* shown there */
 };
 
 struct params {
@@ -120,6 +147,8 @@ static const struct wl_buffer_interface k_buffer_impl = {.destroy = buffer_destr
 static void buffer_free(struct wl_resource *r)
 {
     struct buffer *b = wl_resource_get_user_data(r);
+    if (b->on)
+        b->on->current = NULL;
     close(b->fd);
     free(b);
 }
@@ -231,11 +260,6 @@ static const char *layout_name(void)
     return getenv("COMPOSITOR_ROWS_ONLY") ? "named as plain rows" : "implicit modifier";
 }
 
-struct surface {
-    struct wl_resource *pending, *current;
-    struct wl_list frames;
-};
-
 static void surface_destroy(struct wl_client *c, struct wl_resource *r)
 {
     (void)c;
@@ -259,6 +283,39 @@ static void surface_frame(struct wl_client *client, struct wl_resource *r, uint3
     wl_resource_set_implementation(cb, NULL, NULL, NULL);
     wl_list_insert(s->frames.prev, wl_resource_get_link(cb));
 }
+static void feedback_say(struct wl_resource **feedback, int event)
+{
+    if (event == 1)
+        wl_resource_post_event(*feedback, 1 /* presented */, 0u, 1u, 0u, 16666666u, 0u, 1u, 0u);
+    else
+        wl_resource_post_event(*feedback, 2 /* discarded */);
+    wl_resource_destroy(*feedback);
+    *feedback = NULL;
+}
+static void presentation_destroy(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void presentation_feedback(struct wl_client *client, struct wl_resource *r, struct wl_resource *surface,
+                                  uint32_t id)
+{
+    (void)r;
+    struct surface *s = wl_resource_get_user_data(surface);
+    s->asked = wl_resource_create(client, &k_feedback_iface, 1, id);
+    srv.feedbacks++;
+}
+static const struct {
+    void *fns[2];
+} k_presentation_impl = {{presentation_destroy, presentation_feedback}};
+static void bind_presentation(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    struct wl_resource *r = wl_resource_create(client, &k_presentation_iface, (int)version, id);
+    wl_resource_set_implementation(r, &k_presentation_impl, NULL, NULL);
+    wl_resource_post_event(r, 0 /* clock_id */, 1u);
+}
+
 static void surface_region(struct wl_client *c, struct wl_resource *r, struct wl_resource *region)
 {
     (void)c, (void)r, (void)region;
@@ -291,7 +348,10 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r)
             wl_resource_post_event(s->current, 0 /* release */);
             srv.releases++;
         }
+        if (s->current)
+            ((struct buffer *)wl_resource_get_user_data(s->current))->on = NULL;
         s->current = s->pending;
+        ((struct buffer *)wl_resource_get_user_data(s->current))->on = s;
     }
     s->pending = NULL;
     if (s->current) { /* what a compositor would sample */
@@ -303,6 +363,14 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r)
         srv.last_fd = b->fd;
     }
     srv.commits++;
+    if (s->waiting) { /* a newer frame before that one was shown */
+        feedback_say(&s->waiting, 2);
+        srv.discarded++;
+    }
+    s->waiting = s->asked;
+    s->asked = NULL;
+    if (s->waiting && !srv.silent)
+        feedback_say(&s->waiting, 1);
     struct wl_resource *cb, *tmp;
     wl_resource_for_each_safe(cb, tmp, &s->frames) {
         wl_resource_post_event(cb, 0 /* done */, 0u);
@@ -334,7 +402,10 @@ static const struct wl_surface_interface k_surface_impl = {
 };
 static void surface_free(struct wl_resource *r)
 {
-    free(wl_resource_get_user_data(r));
+    struct surface *s = wl_resource_get_user_data(r);
+    if (s->current)
+        ((struct buffer *)wl_resource_get_user_data(s->current))->on = NULL;
+    free(s);
 }
 static void compositor_create_surface(struct wl_client *client, struct wl_resource *r, uint32_t id)
 {
@@ -398,6 +469,8 @@ static VkQueue vk_queue;
 static VkCommandBuffer vk_cmd;
 static VkSemaphore vk_acquired, vk_drawn;
 
+static uint64_t vk_number; /* of vk_frame()'s next frame, if not 0 */
+
 /* One frame: the next image, filled with a colour, presented. */
 static VkResult vk_frame(VkSwapchainKHR swapchain, VkImage *images, float r, float g, float b)
 {
@@ -434,9 +507,11 @@ static VkResult vk_frame(VkSwapchainKHR swapchain, VkImage *images, float r, flo
     result = vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE);
     if (result != VK_SUCCESS)
         return result;
+    VkPresentIdKHR number = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1,
+                             .pPresentIds = &vk_number};
     VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
                                 .pWaitSemaphores = &vk_drawn, .swapchainCount = 1, .pSwapchains = &swapchain,
-                                .pImageIndices = &i};
+                                .pImageIndices = &i, .pNext = vk_number ? &number : NULL};
     result = vkQueuePresentKHR(vk_queue, &present);
     vkQueueWaitIdle(vk_queue); /* the one command buffer is free again */
     return result;
@@ -1669,6 +1744,228 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
     CHECK(1, "swapchain, device, surface and instance gone");
 }
 
+static double ms_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+
+static PFN_vkWaitForPresentKHR vk_wait;
+struct waiter {
+    VkSwapchainKHR swapchain;
+    uint64_t number;
+    VkResult result;
+};
+static void *waiter_main(void *arg)
+{
+    struct waiter *w = arg;
+    w->result = vk_wait(vk_dev, w->swapchain, w->number, 10000000000ull);
+    return NULL;
+}
+
+/* Frames with numbers, waited for until they are shown (VK_KHR_present_id,
+ * VK_KHR_present_wait), and a swapchain viewed in two formats
+ * (VK_KHR_swapchain_mutable_format). */
+static void vulkan_present_wait(struct wl_display *display, struct wl_surface *surface)
+{
+    printf("Vulkan frames waited for\n");
+    const char *instance_exts[] = {"VK_KHR_surface", "VK_KHR_wayland_surface"};
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2};
+    VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+                                .enabledExtensionCount = 2, .ppEnabledExtensionNames = instance_exts};
+    VkInstance inst;
+    if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS)
+        return;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    uint32_t n = 1;
+    vkEnumeratePhysicalDevices(inst, &n, &phys);
+    static VkExtensionProperties exts[512];
+    n = 512;
+    vkEnumerateDeviceExtensionProperties(phys, NULL, &n, exts);
+    const char *asked = getenv("CHAMELEON_PRESENT_WAIT"), *wsi = getenv("CHAMELEON_VULKAN_WSI");
+    int off = !asked || strcmp(asked, "1") != 0;
+    int wait_there = has_extension(exts, n, "VK_KHR_present_id") && has_extension(exts, n, "VK_KHR_present_wait");
+    int mutable = has_extension(exts, n, "VK_KHR_swapchain_mutable_format");
+    VkPhysicalDevicePresentWaitFeaturesKHR wait_feature = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .presentWait = 7};
+    VkPhysicalDevice16BitStorageFeatures between = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, .pNext = &wait_feature};
+    VkPhysicalDevicePresentIdFeaturesKHR id_feature = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .pNext = &between, .presentId = 7};
+    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                          .pNext = &id_feature};
+    vkGetPhysicalDeviceFeatures2(phys, &features);
+    VkBool32 want = off ? VK_FALSE : VK_TRUE;
+    CHECK(wait_there == !off && id_feature.presentId == want && wait_feature.presentWait == want &&
+              features.pNext == &id_feature && id_feature.pNext == &between && between.pNext == &wait_feature,
+          off ? "present ids and waits not offered unless CHAMELEON_PRESENT_WAIT=1 asks for them"
+              : "present ids and waits offered, as features too; the program's chain as it was");
+    int android_wsi = (wsi && strcmp(wsi, "android") == 0) || getenv("FAKE_NO_LINEAR");
+    CHECK(mutable == !android_wsi, android_wsi ? "mutable swapchains not offered on Android's swapchains"
+                                               : "mutable swapchains offered");
+    float priority = 1;
+    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
+                                   .pQueuePriorities = &priority};
+    const char *device_exts[4] = {"VK_KHR_swapchain"};
+    uint32_t count = 1;
+    if (mutable)
+        device_exts[count++] = "VK_KHR_swapchain_mutable_format";
+    if (wait_there)
+        device_exts[count++] = "VK_KHR_present_id", device_exts[count++] = "VK_KHR_present_wait";
+    between = (VkPhysicalDevice16BitStorageFeatures){.sType = between.sType, .pNext = &wait_feature};
+    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
+                              .pNext = wait_there ? &id_feature : NULL, .pQueueCreateInfos = &qci,
+                              .enabledExtensionCount = count, .ppEnabledExtensionNames = device_exts};
+    VkResult r = vkCreateDevice(phys, &dci, NULL, &vk_dev);
+    CHECK(r == VK_SUCCESS && id_feature.pNext == &between && between.pNext == &wait_feature,
+          "a device with them, which Android's driver hears nothing of (%d)", r);
+    if (r != VK_SUCCESS)
+        return;
+    vk_wait = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(vk_dev, "vkWaitForPresentKHR");
+    CHECK(!vk_wait == !wait_there, "vkWaitForPresentKHR %s", wait_there ? "is there" : "isn't there");
+    vkGetDeviceQueue(vk_dev, 0, 0, &vk_queue);
+    VkCommandPoolCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+    VkCommandPool pool;
+    vkCreateCommandPool(vk_dev, &cpci, NULL, &pool);
+    VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    vkAllocateCommandBuffers(vk_dev, &cbai, &vk_cmd);
+    VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    vkCreateSemaphore(vk_dev, &sci, NULL, &vk_acquired);
+    vkCreateSemaphore(vk_dev, &sci, NULL, &vk_drawn);
+    VkWaylandSurfaceCreateInfoKHR wsci = {.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                                          .display = display, .surface = surface};
+    VkSurfaceKHR vk_surface = VK_NULL_HANDLE;
+    vkCreateWaylandSurfaceKHR(inst, &wsci, NULL, &vk_surface);
+    VkBool32 can;
+    vkGetPhysicalDeviceSurfaceSupportKHR(phys, 0, vk_surface, &can);
+    VkSurfaceCapabilitiesKHR caps;
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, vk_surface, &caps);
+    VkSwapchainCreateInfoKHR scci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = vk_surface,
+                                     .minImageCount = caps.minImageCount, .imageFormat = VK_FORMAT_R8G8B8A8_UNORM,
+                                     .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, .imageExtent = {64, 32},
+                                     .imageArrayLayers = 1,
+                                     .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                     .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                                     .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+                                     .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE};
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE, old;
+    VkImage images[16];
+    uint32_t image_count = 16;
+    if (wait_there) {
+        int callbacks = getenv("COMPOSITOR_NO_PRESENTATION") != NULL;
+        r = vkCreateSwapchainKHR(vk_dev, &scci, NULL, &swapchain);
+        vkGetSwapchainImagesKHR(vk_dev, swapchain, &image_count, images);
+        int before = open_files();
+        double best = 1e9;
+        for (vk_number = 1; vk_number <= 5 && r == VK_SUCCESS; vk_number++) {
+            r = vk_frame(swapchain, images, 0, 1, 0);
+            double t = ms_now();
+            if (r == VK_SUCCESS)
+                r = vk_wait(vk_dev, swapchain, vk_number, UINT64_MAX);
+            t = ms_now() - t;
+            best = t < best ? t : best;
+        }
+        CHECK(r == VK_SUCCESS && best < 50 && srv.feedbacks == (callbacks ? 0 : 5),
+              "5 frames, each waited for until the compositor says it is shown%s (%d, %.1f ms)",
+              callbacks ? " (by its frame callback: no wp_presentation)" : "", r, best);
+        CHECK(vk_wait(vk_dev, swapchain, 3, 0) == VK_SUCCESS, "an older one counts as shown");
+        double t = ms_now();
+        r = vk_wait(vk_dev, swapchain, 6, 20000000);
+        t = ms_now() - t;
+        CHECK(r == VK_TIMEOUT && t >= 19, "one not presented yet: the time runs out (%d, %.1f ms)", r, t);
+
+        /* Waited for in one thread before another presents it. */
+        struct waiter w = {.swapchain = swapchain, .number = 8};
+        pthread_t thread;
+        pthread_create(&thread, NULL, waiter_main, &w);
+        usleep(30000);
+        r = VK_SUCCESS;
+        for (vk_number = 6; vk_number <= 8 && r == VK_SUCCESS; vk_number++)
+            r = vk_frame(swapchain, images, 0, 0, 1);
+        pthread_join(thread, NULL);
+        CHECK(r == VK_SUCCESS && w.result == VK_SUCCESS,
+              "waited for in a thread while another draws and presents: neither holds the other up (%d, %d)", r,
+              w.result);
+
+        if (!callbacks) {
+            /* A window that isn't on screen: no word of its frames. */
+            srv.silent = 1;
+            vk_number = 9;
+            r = vk_frame(swapchain, images, 1, 0, 0);
+            VkResult early = vk_wait(vk_dev, swapchain, 9, 20000000);
+            t = ms_now();
+            VkResult end = vk_wait(vk_dev, swapchain, 9, UINT64_MAX);
+            t = ms_now() - t;
+            CHECK(r == VK_SUCCESS && early == VK_TIMEOUT && end == VK_SUCCESS && t < 1000,
+                  "a hidden window: a wait ends all the same, 0.1 s after the GPU (%d, %d, %.0f ms)", early, end, t);
+            /* A frame replaced before it was shown never will be. */
+            srv.discarded = 0;
+            vk_number = 10;
+            r = vk_frame(swapchain, images, 1, 0, 0);
+            vk_number = 11;
+            if (r == VK_SUCCESS)
+                r = vk_frame(swapchain, images, 0, 1, 0);
+            wl_display_roundtrip(display);
+            VkResult replaced = vk_wait(vk_dev, swapchain, 10, 0), last = vk_wait(vk_dev, swapchain, 11, 0);
+            CHECK(r == VK_SUCCESS && srv.discarded == 2 && replaced == VK_SUCCESS && last == VK_TIMEOUT,
+                  "a frame replaced before it was shown is done with, the newer one not yet (%d, %d)", replaced, last);
+            srv.silent = 0;
+        }
+        /* Numbered and never asked about: nothing piles up. */
+        for (vk_number = 12; vk_number < 112 && r == VK_SUCCESS; vk_number++)
+            r = vk_frame(swapchain, images, 0, 1, 0);
+        wl_display_roundtrip(display);
+        int after = open_files();
+        VkResult last = vk_wait(vk_dev, swapchain, 111, 1000000000);
+        CHECK(r == VK_SUCCESS && last == VK_SUCCESS && after <= before + 16,
+              "100 numbered frames nobody waits for: nothing piles up (%d files, %d before)", after, before);
+    }
+    vk_number = 0;
+
+    /* Plain images, drawn into through an sRGB view of them. */
+    static const VkFormat k_views[3] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UINT};
+    VkImageFormatListCreateInfo views = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                         .viewFormatCount = 2, .pViewFormats = k_views};
+    static const char *const k_names[3] = {"viewed as integers too (a copy)", "viewed as sRGB",
+                                           "sRGB itself, viewed as plain"};
+    for (int k = 0; k < 3 && mutable; k++) {
+        old = swapchain;
+        scci.oldSwapchain = old;
+        scci.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+        scci.pNext = &views;
+        scci.imageFormat = k == 2 ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        views.viewFormatCount = k == 0 ? 3 : 2;
+        r = vkCreateSwapchainKHR(vk_dev, &scci, NULL, &swapchain);
+        vkDestroySwapchainKHR(vk_dev, old, NULL);
+        if (r != VK_SUCCESS)
+            swapchain = VK_NULL_HANDLE;
+        image_count = 16;
+        if (r == VK_SUCCESS)
+            vkGetSwapchainImagesKHR(vk_dev, swapchain, &image_count, images);
+        if (r == VK_SUCCESS)
+            r = vk_frame_view(swapchain, images, k == 2 ? k_views[0] : k_views[1], 64, 32, 0.5f);
+        wl_display_roundtrip(display);
+        int through = srv.shown[0];
+        if (r == VK_SUCCESS)
+            r = vk_frame(swapchain, images, 0.5f, 0.5f, 0.5f);
+        wl_display_roundtrip(display);
+        int direct = srv.shown[0], plain = k == 2 ? through : direct, srgb = k == 2 ? direct : through;
+        CHECK(r == VK_SUCCESS && (plain == 127 || plain == 128) && srgb >= 187 && srgb <= 188,
+              "a mutable swapchain %s: 0.5 is %d plain, %d as sRGB (%d)", k_names[k], plain, srgb, r);
+    }
+    vkDestroySwapchainKHR(vk_dev, swapchain, NULL);
+    vkDestroySemaphore(vk_dev, vk_acquired, NULL);
+    vkDestroySemaphore(vk_dev, vk_drawn, NULL);
+    vkDestroyCommandPool(vk_dev, pool, NULL);
+    vkDestroyDevice(vk_dev, NULL);
+    vkDestroySurfaceKHR(inst, vk_surface, NULL);
+    vkDestroyInstance(inst, NULL);
+    wl_display_roundtrip(display);
+}
+
 int main(void)
 {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
@@ -1693,6 +1990,8 @@ int main(void)
     }
     wl_global_create(server, &wl_compositor_interface, 4, NULL, bind_compositor);
     wl_global_create(server, &k_dmabuf_iface, 3, NULL, bind_dmabuf);
+    if (!getenv("COMPOSITOR_NO_PRESENTATION"))
+        wl_global_create(server, &k_presentation_iface, 1, NULL, bind_presentation);
     pthread_t thread;
     pthread_create(&thread, NULL, server_main, server);
 
@@ -1716,6 +2015,7 @@ int main(void)
     if (getenv("VULKAN_WINDOW_TEST")) {
         vulkan_dmabuf();
         vulkan_app(display, surface);
+        vulkan_present_wait(display, surface);
         wl_surface_destroy(surface);
         wl_display_roundtrip(display);
         wl_display_disconnect(display);

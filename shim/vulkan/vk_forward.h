@@ -764,6 +764,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumerateInstanceVersion(uint32_t* pApiVer
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkBindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo* pBindInfos);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumeratePhysicalDeviceGroups(VkInstance instance, uint32_t* pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2* pInfo, VkMemoryRequirements2* pMemoryRequirements);
+VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties2* pFormatProperties);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo, VkImageFormatProperties2* pImageFormatProperties);
@@ -787,6 +788,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetSwapchainImagesKHR(VkDevice device, VkS
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex);
+VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties);
 VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties2* pFormatProperties);
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo, VkImageFormatProperties2* pImageFormatProperties);
@@ -1379,11 +1381,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkGetImageSparseMemoryRequirements2(VkDev
     struct dev_obj *o = (struct dev_obj *)device;
     ((PFN_vkGetImageSparseMemoryRequirements2)o->t->fn[D_vkGetImageSparseMemoryRequirements2])((VkDevice)o->real, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
 }
-static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures)
-{
-    struct inst_obj *o = (struct inst_obj *)physicalDevice;
-    ((PFN_vkGetPhysicalDeviceFeatures2)o->t->fn[I_vkGetPhysicalDeviceFeatures2])((VkPhysicalDevice)o->real, pFeatures);
-}
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount, VkQueueFamilyProperties2* pQueueFamilyProperties)
 {
     struct inst_obj *o = (struct inst_obj *)physicalDevice;
@@ -1848,11 +1845,6 @@ static VKAPI_ATTR void VKAPI_CALL cham_vkCmdEndRenderingKHR(VkCommandBuffer comm
 {
     struct dev_obj *o = (struct dev_obj *)commandBuffer;
     ((PFN_vkCmdEndRenderingKHR)o->t->fn[D_vkCmdEndRenderingKHR])((VkCommandBuffer)o->real);
-}
-static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures)
-{
-    struct inst_obj *o = (struct inst_obj *)physicalDevice;
-    ((PFN_vkGetPhysicalDeviceFeatures2KHR)o->t->fn[I_vkGetPhysicalDeviceFeatures2KHR])((VkPhysicalDevice)o->real, pFeatures);
 }
 static VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceQueueFamilyProperties2KHR(VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount, VkQueueFamilyProperties2* pQueueFamilyProperties)
 {
@@ -4746,6 +4738,7 @@ static const struct entry {
     {"vkUpdateIndirectExecutionSetShaderEXT", (PFN_vkVoidFunction)cham_vkUpdateIndirectExecutionSetShaderEXT, LEVEL_DEVICE, D_vkUpdateIndirectExecutionSetShaderEXT, 0},
     {"vkUpdateVideoSessionParametersKHR", (PFN_vkVoidFunction)cham_vkUpdateVideoSessionParametersKHR, LEVEL_DEVICE, D_vkUpdateVideoSessionParametersKHR, 0},
     {"vkWaitForFences", (PFN_vkVoidFunction)cham_vkWaitForFences, LEVEL_DEVICE, D_vkWaitForFences, 0},
+    {"vkWaitForPresentKHR", (PFN_vkVoidFunction)cham_vkWaitForPresentKHR, LEVEL_DEVICE, 0, 1},
     {"vkWaitSemaphores", (PFN_vkVoidFunction)cham_vkWaitSemaphores, LEVEL_DEVICE, D_vkWaitSemaphores, 0},
     {"vkWaitSemaphoresKHR", (PFN_vkVoidFunction)cham_vkWaitSemaphoresKHR, LEVEL_DEVICE, D_vkWaitSemaphoresKHR, 0},
     {"vkWriteAccelerationStructuresPropertiesKHR", (PFN_vkVoidFunction)cham_vkWriteAccelerationStructuresPropertiesKHR, LEVEL_DEVICE, D_vkWriteAccelerationStructuresPropertiesKHR, 0},

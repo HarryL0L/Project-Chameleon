@@ -144,6 +144,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, c
 {
     if (for_another_loader(info->pNext))
         return VK_ERROR_INITIALIZATION_FAILED;
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR ||
+            s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR) {
+            fprintf(stderr, "fake_android_vulkan: a feature that isn't Android's\n");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
         const VkDeviceGroupDeviceCreateInfo *group = (const void *)s;
         if (s->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO)
@@ -161,6 +167,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, c
     mine.enabledExtensionCount = 0;
     mine.ppEnabledExtensionNames = names;
     for (uint32_t i = 0; i < info->enabledExtensionCount && i < 64; i++) {
+        if (strncmp(info->ppEnabledExtensionNames[i], "VK_KHR_present_", 15) == 0 ||
+            strcmp(info->ppEnabledExtensionNames[i], "VK_KHR_swapchain_mutable_format") == 0) {
+            fprintf(stderr, "fake_android_vulkan: %s isn't Android's\n", info->ppEnabledExtensionNames[i]);
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
         int added = 0;
         for (size_t k = 0; k < 3; k++)
             added |= strcmp(info->ppEnabledExtensionNames[i], k_added[k]) == 0;

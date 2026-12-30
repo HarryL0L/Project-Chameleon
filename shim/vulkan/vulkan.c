@@ -373,7 +373,7 @@ static int card_present(void)
 
 /* ---- extension lists ---- */
 
-#define EXTRA_EXTENSIONS 4 /* the room each list has for this driver's own */
+#define EXTRA_EXTENSIONS 7 /* the room each list has for this driver's own */
 
 static int listed(const VkExtensionProperties *all, uint32_t n, const char *name)
 {
@@ -474,8 +474,18 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkEnumerateDeviceExtensionProperties(VkPhysi
     if (card_present())
         extra[extras++] = (VkExtensionProperties){VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
                                                   VK_EXT_PHYSICAL_DEVICE_DRM_SPEC_VERSION};
-    if ((cham_wsi_available() || cham_wsi_xcb_available()) && listed(all, n, VK_KHR_SWAPCHAIN_EXTENSION_NAME))
+    if ((cham_wsi_available() || cham_wsi_xcb_available()) && listed(all, n, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         extra[extras++] = (VkExtensionProperties){VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION};
+        if (cham_wsi_present_wait_offered()) {
+            extra[extras++] =
+                (VkExtensionProperties){VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_PRESENT_ID_SPEC_VERSION};
+            extra[extras++] =
+                (VkExtensionProperties){VK_KHR_PRESENT_WAIT_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_SPEC_VERSION};
+        }
+        if (cham_wsi_mutable_offered((struct physical *)p, all, n))
+            extra[extras++] = (VkExtensionProperties){VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME,
+                                                      VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_SPEC_VERSION};
+    }
     if (cham_dmabuf_offered((struct physical *)p))
         extra[extras++] = (VkExtensionProperties){VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
                                                   VK_EXT_EXTERNAL_MEMORY_DMA_BUF_SPEC_VERSION};
@@ -748,6 +758,67 @@ VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceProperties(VkPhysicalDevice p
     pProperties->apiVersion = known_version(pProperties->apiVersion);
 }
 
+void cham_chain_take(void *first, const VkStructureType *types, int count, struct taken *out)
+{
+    out->n = 0;
+    for (VkBaseOutStructure *b = first; b->pNext;) {
+        int ours = 0;
+        for (int i = 0; i < count; i++)
+            ours |= b->pNext->sType == types[i];
+        if (!ours || out->n == (int)COUNT(out->it)) {
+            b = b->pNext;
+            continue;
+        }
+        out->before[out->n] = b;
+        out->it[out->n++] = b->pNext;
+        b->pNext = b->pNext->pNext;
+    }
+}
+
+void cham_chain_put_back(struct taken *taken)
+{
+    while (taken->n > 0) {
+        taken->n--;
+        taken->before[taken->n]->pNext = taken->it[taken->n];
+    }
+}
+
+/* The features that are this driver's (wsi.c), not Android's driver's. */
+static const VkStructureType k_own_features[] = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+                                                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+
+/* Both structures: a type, a pNext and one VkBool32. */
+static VkBool32 *own_feature(VkBaseOutStructure *s)
+{
+    return s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR
+               ? &((VkPhysicalDevicePresentIdFeaturesKHR *)s)->presentId
+               : &((VkPhysicalDevicePresentWaitFeaturesKHR *)s)->presentWait;
+}
+
+static void features2(struct inst_obj *p, PFN_vkGetPhysicalDeviceFeatures2 real, VkPhysicalDeviceFeatures2 *features)
+{
+    struct taken own;
+    cham_chain_take(features, k_own_features, COUNT(k_own_features), &own);
+    real(p->real, features);
+    for (int i = 0; i < own.n; i++)
+        *own_feature(own.it[i]) = cham_wsi_present_wait_offered() ? VK_TRUE : VK_FALSE;
+    cham_chain_put_back(&own);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
+                                                            VkPhysicalDeviceFeatures2 *pFeatures)
+{
+    struct inst_obj *p = (struct inst_obj *)physicalDevice;
+    features2(p, INST_FN(p, vkGetPhysicalDeviceFeatures2), pFeatures);
+}
+
+VKAPI_ATTR void VKAPI_CALL cham_vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice physicalDevice,
+                                                               VkPhysicalDeviceFeatures2 *pFeatures)
+{
+    struct inst_obj *p = (struct inst_obj *)physicalDevice;
+    features2(p, INST_FN(p, vkGetPhysicalDeviceFeatures2KHR), pFeatures);
+}
+
 /* The card's nodes are answered here: Android's driver never sees the
  * question, which is taken out of the chain for its call. */
 static void properties2(struct inst_obj *p, PFN_vkGetPhysicalDeviceProperties2 real,
@@ -827,8 +898,16 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateDevice(VkPhysicalDevice physicalDevi
     uint32_t kept = 0;
     int swapchain = 0, dmabuf = 0;
     for (uint32_t i = 0; i < info.enabledExtensionCount; i++) {
-        if (strcmp(info.ppEnabledExtensionNames[i], VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) != 0)
+        /* This driver's own, which Android's doesn't hear of. */
+        static const char *const k_own[] = {
+            VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME, VK_KHR_PRESENT_ID_EXTENSION_NAME,
+            VK_KHR_PRESENT_WAIT_EXTENSION_NAME, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME};
+        int own = 0;
+        for (size_t k = 0; k < COUNT(k_own); k++)
+            own |= strcmp(info.ppEnabledExtensionNames[i], k_own[k]) == 0;
+        if (!own)
             names[kept++] = info.ppEnabledExtensionNames[i];
+        dev->present_wait |= strcmp(info.ppEnabledExtensionNames[i], VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0;
         swapchain |= strcmp(info.ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
         dmabuf |= strcmp(info.ppEnabledExtensionNames[i], VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0;
         dev->dmabuf.modifiers |=
@@ -851,8 +930,16 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateDevice(VkPhysicalDevice physicalDevi
         theirs = group_before->pNext;
         group_before->pNext = (VkBaseOutStructure *)&group;
     }
+    struct taken own;
+    cham_chain_take(&info, k_own_features, COUNT(k_own_features), &own);
+    VkResult result = VK_SUCCESS;
+    for (int i = 0; i < own.n; i++)
+        if (*own_feature(own.it[i]) && !cham_wsi_present_wait_offered())
+            result = VK_ERROR_FEATURE_NOT_PRESENT;
     VkDevice created;
-    VkResult result = INST_FN(&p->o, vkCreateDevice)(p->o.real, &info, pAllocator, &created);
+    if (result == VK_SUCCESS)
+        result = INST_FN(&p->o, vkCreateDevice)(p->o.real, &info, pAllocator, &created);
+    cham_chain_put_back(&own);
     if (group_before)
         group_before->pNext = theirs;
     if (result != VK_SUCCESS) {
@@ -909,6 +996,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cham_vkGetDeviceProcAddr(VkDevice devic
     const struct entry *e = find(pName);
     if (!e || e->level != LEVEL_DEVICE)
         return NULL;
+    if (e->fn == (PFN_vkVoidFunction)cham_vkWaitForPresentKHR)
+        return dev->present_wait ? e->fn : NULL;
     return (e->own ? dev->dmabuf.modifiers : dev->table.fn[e->slot] != NULL) ? e->fn : NULL;
 }
 

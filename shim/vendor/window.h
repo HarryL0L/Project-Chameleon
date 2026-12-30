@@ -67,6 +67,21 @@ int cham_window_held(struct cham_window *w, void *ahb);
  * takes) for one if none is here. 0, or -1 when the connection is lost. */
 int cham_window_events(struct cham_window *w, int timeout_ms);
 
+/* Which of a window's frames has been shown, by numbers the caller gives them
+ * (rising; VK_KHR_present_wait). NULL on failure. Freed before the window,
+ * under the lock of its calls, as it is made. */
+struct cham_presents;
+struct cham_presents *cham_presents_new(struct cham_window *w);
+void cham_presents_free(struct cham_presents *p);
+/* The next frame committed or shown is number `id` (0: has none). */
+void cham_window_track(struct cham_window *w, struct cham_presents *p, uint64_t id);
+/* A frame could not be shown: those waiting are told. */
+void cham_presents_lost(struct cham_presents *p);
+/* Waits until frame `id` or a later one has been shown (or replaced by a
+ * newer one before it was): 0; 1 when the time is up; -1 when the window is
+ * lost. From any thread, whatever the window's other calls are doing. */
+int cham_presents_wait(struct cham_presents *p, uint64_t id, uint64_t timeout_ns);
+
 /* X11 windows: libxcb with DRI3 and Present at hand. */
 int cham_window_x11_available(void);
 /* 0 if the X server behind this xcb connection shows its clients' buffers

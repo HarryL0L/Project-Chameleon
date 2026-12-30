@@ -104,6 +104,10 @@ VKAPI_ATTR VkBool32 VKAPI_CALL cham_vkGetPhysicalDeviceXlibPresentationSupportKH
 VKAPI_ATTR VkResult VKAPI_CALL cham_vkGetImageDrmFormatModifierPropertiesEXT(
     VkDevice device, VkImage image, VkImageDrmFormatModifierPropertiesEXT *pProperties);
 
+/* ...and VK_KHR_present_wait's (wsi.c). */
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId,
+                                                       uint64_t timeout);
+
 #include "vk_forward.h"
 
 #define INST_FN(obj, name) ((PFN_##name)(obj)->t->fn[I_##name])
@@ -157,6 +161,7 @@ struct device {
     struct queue *queues;
     struct cmd *cmds; /* every command buffer: a pool's go with the pool */
     struct swapchain *swapchains;
+    int present_wait; /* VK_KHR_present_wait was asked for: frames shown are kept track of */
     /* Swapchains of this driver's own images (wsi.c): Android's buffers
      * brought into the driver, and sync files for their fences. Set when
      * the driver has what that takes and a swapchain was asked for. */
@@ -179,6 +184,15 @@ struct device {
     } dmabuf;
 };
 
+/* Structures of a pNext chain that are this driver's to answer, taken out of
+ * it for Android's call and put back after. */
+struct taken {
+    VkBaseOutStructure *before[4], *it[4];
+    int n;
+};
+void cham_chain_take(void *first, const VkStructureType *types, int count, struct taken *out);
+void cham_chain_put_back(struct taken *taken);
+
 /* ---- wsi.c: Wayland and X11 windows ---- */
 
 /* Windows can be shown from here: a Chameleon session. */
@@ -186,6 +200,11 @@ int cham_wsi_available(void);
 /* ...X11 ones too (libxcb with DRI3 and Present; Xlib's with libX11-xcb). */
 int cham_wsi_xcb_available(void);
 int cham_wsi_xlib_available(void);
+/* VK_KHR_present_id and VK_KHR_present_wait are offered (only with
+ * CHAMELEON_PRESENT_WAIT=1). */
+int cham_wsi_present_wait_offered(void);
+/* VK_KHR_swapchain_mutable_format is, on a GPU whose driver lists `have`. */
+int cham_wsi_mutable_offered(struct physical *p, const VkExtensionProperties *have, uint32_t n);
 /* What a program left behind of an instance's surfaces, a device's swapchains. */
 void cham_wsi_instance_gone(struct instance *inst);
 void cham_wsi_device_gone(struct device *dev);

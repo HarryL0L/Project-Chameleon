@@ -635,6 +635,27 @@ static const struct wl_interface k_params_iface = {
     "zwp_linux_buffer_params_v1", 3, 4, k_params_requests, 2, k_params_events,
 };
 
+/* wp_presentation (version 1): when a commit was shown, or that it never
+ * will be. */
+static const struct wl_interface k_feedback_iface;
+static const struct wl_interface *k_feedback_types[] = {NULL /* wl_surface */, &k_feedback_iface};
+static const struct wl_message k_presentation_requests[] = {
+    {"destroy", "", k_null},
+    {"feedback", "on", k_feedback_types},
+};
+static const struct wl_message k_presentation_events[] = {{"clock_id", "u", k_null}};
+static const struct wl_interface k_presentation_iface = {
+    "wp_presentation", 1, 2, k_presentation_requests, 1, k_presentation_events,
+};
+static const struct wl_message k_feedback_events[] = {
+    {"sync_output", "o", k_null},
+    {"presented", "uuuuuuu", k_null},
+    {"discarded", "", k_null},
+};
+static const struct wl_interface k_feedback_iface = {
+    "wp_presentation_feedback", 1, 0, NULL, 3, k_feedback_events,
+};
+
 enum { PARAMS_DESTROY = 0, PARAMS_ADD = 1, PARAMS_CREATE_IMMED = 3 };
 enum {
     SURFACE_ATTACH = 1,
@@ -651,6 +672,7 @@ struct display {
     struct wl_display *wl;
     struct wl_event_queue *queue;
     struct wl_proxy *dmabuf;
+    struct wl_proxy *presentation; /* wp_presentation, or NULL */
     /* The formats the compositor names plain rows (LINEAR) for, and whether
      * it takes a layout it isn't told (INVALID) as well. */
     struct {
@@ -735,6 +757,8 @@ static void registry_global(void *data, struct wl_proxy *registry, uint32_t name
         d->dmabuf = wl.marshal_flags(registry, 0 /* bind */, &k_dmabuf_iface, v, 0, name, iface, v, NULL);
         if (d->dmabuf)
             wl.add_listener(d->dmabuf, k_dmabuf_listener, d);
+    } else if (strcmp(iface, "wp_presentation") == 0 && !d->presentation) {
+        d->presentation = wl.marshal_flags(registry, 0 /* bind */, &k_presentation_iface, 1, 0, name, iface, 1, NULL);
     }
 }
 
@@ -770,6 +794,8 @@ static struct display *display_for(struct wl_display *wd)
         wl.proxy_destroy(registry);
         if (!d->dmabuf) {
             cham_log("wayland: the compositor offers no zwp_linux_dmabuf_v1; Wayland windows left to other drivers");
+            if (d->presentation)
+                wl.proxy_destroy(d->presentation);
             wl.queue_destroy(d->queue);
             free(d);
             d = NULL;
@@ -869,6 +895,8 @@ struct cham_window {
     unsigned serial; /* counts the buffer sets: sizes, swapchains */
     struct buffer buffers[MAX_BUFFERS];
     struct wl_proxy *frame_callback;
+    struct cham_presents *track; /* the next frame shown is this one's... */
+    uint64_t track_id;           /* ...with this number (0: without one) */
     /* An X11 window instead (d NULL): its frames are its buffers as DRI3
      * pixmaps, shown with Present; Present's events for it come on a queue
      * of ours, not the program's. */
@@ -1330,6 +1358,7 @@ int cham_window_wait_frame(struct cham_window *s)
 
 static int show(struct cham_window *s, struct buffer *b, int fence, int callback, int dx, int dy, const int *rects,
                 int n, int bottom_left, int *width, int *height);
+static void presents_add(struct cham_presents *p, uint64_t id, uint32_t serial, int fence);
 
 int cham_window_commit(struct cham_window *s, int callback, int dx, int dy, const int *rects, int n,
                        int bottom_left, int *width, int *height)
@@ -1385,6 +1414,10 @@ int cham_window_commit(struct cham_window *s, int callback, int dx, int dy, cons
 static int show(struct cham_window *s, struct buffer *b, int fence, int callback, int dx, int dy, const int *rects,
                 int n, int bottom_left, int *width, int *height)
 {
+    struct cham_presents *track = s->track_id ? s->track : NULL;
+    uint64_t track_id = s->track_id;
+    s->track = NULL;
+    int track_fence = track && fence >= 0 ? fcntl(fence, F_DUPFD_CLOEXEC, 0) : -1;
     b->out = 1;
     /* The fence of the frame's GPU work goes with the buffer, as a driver's
      * does on Linux, for a compositor that asks for it (core/dmabuf.c).
@@ -1425,6 +1458,8 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
         /* Shown when the server can (target MSC 0); its CompleteNotify
          * paces FIFO, its IdleNotify gives the buffer back. */
         uint32_t serial = s->x.presented + 1;
+        if (track)
+            presents_add(track, track_id, serial, track_fence);
         xcb_cookie_t ck = xcb.present_pixmap(s->x.c, s->x.window, b->pixmap, serial, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                                              0, 0, NULL);
         xcb.discard_reply(s->x.c, ck.sequence); /* errors (the window went) not to the program */
@@ -1459,12 +1494,311 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
     } else {
         wl.marshal_flags(s->wl_surface, damage_op, NULL, s->surface_version, 0, 0, 0, INT32_MAX, INT32_MAX);
     }
+    if (track)
+        presents_add(track, track_id, 0, track_fence);
     wl.marshal_flags(s->wl_surface, SURFACE_COMMIT, NULL, s->surface_version, 0);
     wl.flush(s->d->wl);
     reap_old_sets(s);
     if (t0)
         cham_frame_time(CHAM_FT_COMMIT, cham_frame_now() - t1);
     return 0;
+}
+
+/* ---- which numbered frame has been shown (VK_KHR_present_wait) ---- */
+
+/* A frame shown with a number, until the compositor or the X server says it
+ * was shown, or never will be. */
+struct shown_frame {
+    struct cham_presents *p;
+    uint64_t id;
+    uint32_t serial;       /* X11: Present's */
+    struct wl_proxy *said; /* Wayland: the object that tells */
+    int fence;             /* the end of the GPU's work on it, until seen (-1) */
+    uint64_t finished;     /* when that was seen, or 0 */
+    struct shown_frame *next;
+};
+
+/* A window that isn't on screen gets no word of its frames, and a program
+ * waiting for one would stand still: this long after the GPU has finished
+ * one it counts as shown, as Mesa has it. */
+#define SHOWN_ANYWAY_NS 100000000ull
+/* A program may number its frames and never ask; the oldest go. */
+#define SHOWN_FRAMES_MAX 64
+
+/* Its events have a queue of their own: a program waits for a frame in one
+ * thread while another draws and presents, so nothing here takes the lock
+ * the window's calls are under. */
+struct cham_presents {
+    struct cham_window *w;
+    pthread_mutex_t lock; /* all below; the events are handled under it */
+    struct wl_event_queue *queue;
+    struct wl_proxy *surface, *presentation; /* wrappers on `queue` */
+    uint32_t eid;                            /* X11: a second listener for the window's Present events */
+    xcb_special_event_t *events;
+    struct shown_frame *frames, **last; /* oldest first */
+    int count;
+    uint64_t done; /* the highest number shown, or never to be */
+    int lost;
+};
+
+static void shown_frame_free(struct shown_frame *f)
+{
+    struct cham_presents *p = f->p;
+    struct shown_frame **at = &p->frames;
+    while (*at != f)
+        at = &(*at)->next;
+    *at = f->next;
+    if (p->last == &f->next)
+        p->last = at;
+    p->count--;
+    if (f->said)
+        wl.proxy_destroy(f->said);
+    if (f->fence >= 0)
+        close(f->fence);
+    free(f);
+}
+
+static void shown_frame_done(struct shown_frame *f)
+{
+    if (f->id > f->p->done)
+        f->p->done = f->id;
+    shown_frame_free(f);
+}
+
+static void feedback_output(void *data, struct wl_proxy *feedback, struct wl_proxy *output)
+{
+    (void)data, (void)feedback, (void)output;
+}
+
+static void feedback_presented(void *data, struct wl_proxy *feedback, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
+                               uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+    (void)feedback, (void)sec_hi, (void)sec_lo, (void)nsec, (void)refresh, (void)seq_hi, (void)seq_lo, (void)flags;
+    shown_frame_done(data);
+}
+
+/* Replaced by a newer frame before it was shown. */
+static void feedback_discarded(void *data, struct wl_proxy *feedback)
+{
+    (void)feedback;
+    shown_frame_done(data);
+}
+
+static void (*k_feedback_listener[])(void) = {
+    (void (*)(void))feedback_output,
+    (void (*)(void))feedback_presented,
+    (void (*)(void))feedback_discarded,
+};
+
+/* Without wp_presentation: the frame callback. */
+static void shown_callback(void *data, struct wl_proxy *callback, uint32_t time)
+{
+    (void)callback, (void)time;
+    shown_frame_done(data);
+}
+
+static void (*k_shown_listener[])(void) = {(void (*)(void))shown_callback};
+
+/* The events already here. Under p->lock. */
+static void presents_poll(struct cham_presents *p)
+{
+    struct cham_window *s = p->w;
+    if (s->d) {
+        if (wl.dispatch_queue_pending(s->d->wl, p->queue) < 0)
+            p->lost = 1;
+        return;
+    }
+    uint8_t *ev;
+    while ((ev = xcb.poll_special(s->x.c, p->events))) {
+        uint16_t type;
+        uint32_t serial;
+        memcpy(&type, ev + 8, 2);
+        memcpy(&serial, ev + 20, 4);
+        if (type == PRESENT_EVENT_COMPLETE_NOTIFY && ev[10] == PRESENT_COMPLETE_KIND_PIXMAP)
+            while (p->frames && (int32_t)(serial - p->frames->serial) >= 0)
+                shown_frame_done(p->frames);
+        free(ev);
+    }
+    if (xcb.has_error(s->x.c))
+        p->lost = 1;
+}
+
+/* The frame about to be committed: known here before anything can be said
+ * about it. fence is taken over. */
+static void presents_add(struct cham_presents *p, uint64_t id, uint32_t serial, int fence)
+{
+    struct cham_window *s = p->w;
+    struct shown_frame *f = calloc(1, sizeof *f);
+    pthread_mutex_lock(&p->lock);
+    if (!f) {
+        p->done = id; /* nothing would ever tell */
+        pthread_mutex_unlock(&p->lock);
+        if (fence >= 0)
+            close(fence);
+        return;
+    }
+    if (p->count == SHOWN_FRAMES_MAX)
+        shown_frame_done(p->frames);
+    f->p = p;
+    f->id = id;
+    f->serial = serial;
+    f->fence = fence;
+    *p->last = f;
+    p->last = &f->next;
+    p->count++;
+    if (s->d && p->presentation) {
+        f->said = wl.marshal_flags(p->presentation, 1 /* feedback */, &k_feedback_iface, 1, 0, p->surface, NULL);
+        wl.add_listener(f->said, k_feedback_listener, f);
+    } else if (s->d) {
+        f->said = wl.marshal_flags(p->surface, SURFACE_FRAME, wl.callback_iface, s->surface_version, 0, NULL);
+        wl.add_listener(f->said, k_shown_listener, f);
+    }
+    pthread_mutex_unlock(&p->lock);
+}
+
+struct cham_presents *cham_presents_new(struct cham_window *s)
+{
+    if (s->d ? !wl.prepare_read_queue || !wl.read_events || !wl.cancel_read || !wl.get_fd || !wl.dispatch_queue_pending
+             : !xcb.get_fd)
+        return NULL;
+    struct cham_presents *p = calloc(1, sizeof *p);
+    if (!p)
+        return NULL;
+    p->w = s;
+    p->last = &p->frames;
+    if (s->d) {
+        p->queue = wl.create_queue(s->d->wl);
+        p->surface = wl.create_wrapper(s->wl_surface);
+        wl.set_queue(p->surface, p->queue);
+        if (s->d->presentation) {
+            p->presentation = wl.create_wrapper(s->d->presentation);
+            wl.set_queue(p->presentation, p->queue);
+        }
+    } else {
+        p->eid = xcb.generate_id(s->x.c);
+        p->events = xcb.register_special(s->x.c, xcb.present_id, p->eid, NULL);
+        xcb_generic_error_t *e = xcb.request_check(
+            s->x.c, xcb.present_select_input(s->x.c, p->eid, s->x.window, 1u << PRESENT_EVENT_COMPLETE_NOTIFY));
+        if (e) {
+            free(e);
+            xcb.unregister_special(s->x.c, p->events);
+            free(p);
+            return NULL;
+        }
+    }
+    pthread_mutex_init(&p->lock, NULL);
+    return p;
+}
+
+void cham_presents_free(struct cham_presents *p)
+{
+    struct cham_window *s = p->w;
+    if (s->track == p)
+        s->track = NULL;
+    while (p->frames)
+        shown_frame_free(p->frames);
+    if (s->d) {
+        wl.wrapper_destroy(p->surface);
+        if (p->presentation)
+            wl.wrapper_destroy(p->presentation);
+        wl.queue_destroy(p->queue);
+    } else {
+        xcb_cookie_t ck = xcb.present_select_input(s->x.c, p->eid, s->x.window, 0);
+        xcb.discard_reply(s->x.c, ck.sequence);
+        xcb.unregister_special(s->x.c, p->events);
+    }
+    pthread_mutex_destroy(&p->lock);
+    free(p);
+}
+
+void cham_window_track(struct cham_window *s, struct cham_presents *p, uint64_t id)
+{
+    pthread_mutex_lock(&p->lock);
+    presents_poll(p); /* a program that never waits leaves them to this */
+    pthread_mutex_unlock(&p->lock);
+    s->track = p;
+    s->track_id = id;
+}
+
+void cham_presents_lost(struct cham_presents *p)
+{
+    pthread_mutex_lock(&p->lock);
+    p->lost = 1;
+    pthread_mutex_unlock(&p->lock);
+}
+
+/* Waits for something to be read from the connection, at most `ms`. Called
+ * and left with p->lock held, let go meanwhile. */
+static void presents_read(struct cham_presents *p, int ms)
+{
+    struct cham_window *s = p->w;
+    struct pollfd fd = {.events = POLLIN};
+    if (!s->d) {
+        /* Another thread of the program may read the connection first, and
+         * then nothing wakes this one: short waits. */
+        fd.fd = xcb.get_fd(s->x.c);
+        pthread_mutex_unlock(&p->lock);
+        poll(&fd, 1, ms < 2 ? ms : 2);
+        pthread_mutex_lock(&p->lock);
+        return;
+    }
+    if (wl.prepare_read_queue(s->d->wl, p->queue) != 0)
+        return; /* events came meanwhile */
+    fd.fd = wl.get_fd(s->d->wl);
+    pthread_mutex_unlock(&p->lock);
+    wl.flush(s->d->wl);
+    int lost = 0;
+    if (poll(&fd, 1, ms) > 0)
+        lost = wl.read_events(s->d->wl) < 0;
+    else
+        wl.cancel_read(s->d->wl);
+    pthread_mutex_lock(&p->lock);
+    p->lost |= lost;
+}
+
+int cham_presents_wait(struct cham_presents *p, uint64_t id, uint64_t timeout_ns)
+{
+    uint64_t now = cham_frame_now(), deadline = timeout_ns > UINT64_MAX - now ? UINT64_MAX : now + timeout_ns;
+    int result;
+    pthread_mutex_lock(&p->lock);
+    for (;; now = cham_frame_now()) {
+        presents_poll(p);
+        /* The frame waited for, if it was presented already: the first whose
+         * number is as high. */
+        struct shown_frame *f = p->frames;
+        while (f && f->id < id)
+            f = f->next;
+        if (f && !f->finished) {
+            struct pollfd done = {.fd = f->fence, .events = POLLIN};
+            if (f->fence < 0 || poll(&done, 1, 0) != 0) {
+                f->finished = now;
+                if (f->fence >= 0)
+                    close(f->fence);
+                f->fence = -1;
+            }
+        }
+        if (f && f->finished && now >= f->finished + SHOWN_ANYWAY_NS && f->id > p->done)
+            p->done = f->id;
+        if (p->done >= id) {
+            result = 0;
+            break;
+        }
+        if (p->lost) {
+            result = -1;
+            break;
+        }
+        if (now >= deadline) {
+            result = 1;
+            break;
+        }
+        /* The fence and a frame not presented yet wake nothing here. */
+        uint64_t until = f && f->finished ? f->finished + SHOWN_ANYWAY_NS : now + 20000000;
+        if (until > deadline)
+            until = deadline;
+        presents_read(p, (int)((until - now + 999999) / 1000000));
+    }
+    pthread_mutex_unlock(&p->lock);
+    return result;
 }
 
 /* ---- buffers of a caller's own (a Vulkan swapchain's images) ---- */

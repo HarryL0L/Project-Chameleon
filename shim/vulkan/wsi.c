@@ -56,6 +56,13 @@
  * to Android's swapchain; so does anything this can't set up, for 8-bit
  * RGBA (the window's reader takes nothing else: any other format is
  * refused, with the reason said, rather than shown as nothing).
+ *
+ * A swapchain of a mutable format (VK_KHR_swapchain_mutable_format) is the
+ * same thing asked for by the program: its buffers' images are made to be
+ * viewed as both plain and sRGB, or, for other views or uses, it draws into
+ * images of its own with a copy. Presents with a number (VK_KHR_present_id)
+ * are waited for (VK_KHR_present_wait) by what the compositor or the X
+ * server says of each frame (vendor/window.c).
  */
 #define _GNU_SOURCE
 #include <stdlib.h>
@@ -102,6 +109,8 @@ struct swapchain {
     int own, copy, deep; /* deep: 10-bit buffers */
     int bgra;            /* BGRA buffers (a BGRA swapchain) */
     int srgb_view;       /* sRGB: plain images viewed as sRGB, no copy */
+    int both;            /* the buffers' images may be viewed as plain and as sRGB */
+    struct cham_presents *presents; /* which numbered frame was shown; NULL if not asked for */
     VkImage temp[2];     /* sRGB images for blits and resolves (srgb_view), made when needed */
     VkDeviceMemory temp_memory[2];
     VkFormat format;
@@ -531,6 +540,15 @@ static const VkFormat *both_of(VkFormat unorm)
     return is_bgra(unorm) ? k_bgra_both : k_rgba_both;
 }
 
+/* The formats a program says it views a mutable swapchain's images as. */
+static const VkImageFormatListCreateInfo *view_formats(const VkSwapchainCreateInfoKHR *info)
+{
+    for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
+            return (const VkImageFormatListCreateInfo *)s;
+    return NULL;
+}
+
 /* One image: its buffer, brought into the driver, and when copying, an
  * image of the program's own to draw into. */
 static VkResult own_image(struct device *dev, struct swapchain *sc, const VkSwapchainCreateInfoKHR *info,
@@ -546,10 +564,10 @@ static VkResult own_image(struct device *dev, struct swapchain *sc, const VkSwap
                                                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
     VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
                                         .viewFormatCount = 2, .pViewFormats = both_of(shown_format(sc))};
-    if (sc->srgb_view)
+    if (sc->both)
         external.pNext = &list;
     VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &external,
-                             .flags = sc->srgb_view ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
+                             .flags = sc->both ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
                              .imageType = VK_IMAGE_TYPE_2D, .format = shown_format(sc),
                              .extent = {sc->width, sc->height, 1}, .mipLevels = 1, .arrayLayers = 1,
                              .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
@@ -584,6 +602,18 @@ static VkResult own_image(struct device *dev, struct swapchain *sc, const VkSwap
     VkImageCreateInfo drawn = ici;
     drawn.pNext = NULL;
     drawn.format = info->imageFormat;
+    /* What the extension says such a swapchain's images are made with. */
+    const VkImageFormatListCreateInfo *views = view_formats(info);
+    VkImageFormatListCreateInfo theirs;
+    drawn.flags = 0;
+    if (info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) {
+        drawn.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        if (views) {
+            theirs = *views;
+            theirs.pNext = NULL;
+            drawn.pNext = &theirs;
+        }
+    }
     drawn.usage = info->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     drawn.sharingMode = info->imageSharingMode;
     drawn.queueFamilyIndexCount = info->queueFamilyIndexCount;
@@ -635,7 +665,8 @@ static const char *own_create(struct device *dev, struct swapchain *sc, const Vk
         return "CHAMELEON_VULKAN_WSI=android";
     if (!dev->own.ok)
         return "Android's driver can't bring its buffers in or give sync files";
-    if (info->imageArrayLayers != 1 || info->flags)
+    int mutable = info->flags == VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+    if (info->imageArrayLayers != 1 || (info->flags && !mutable))
         return "layered or special images";
     sc->deep = info->imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     if (sc->deep && (sc->surface->x11 || !cham_window_makes(CHAM_BUFFER_DEEP)))
@@ -651,8 +682,23 @@ static const char *own_create(struct device *dev, struct swapchain *sc, const Vk
     sc->height = info->imageExtent.height;
     /* sRGB on the plain images themselves, viewed as sRGB (see the top). */
     int srgb = info->imageFormat == VK_FORMAT_R8G8B8A8_SRGB || info->imageFormat == VK_FORMAT_B8G8R8A8_SRGB;
-    sc->srgb_view = srgb && !(info->imageUsage & ~OWN_DIRECT_USAGE);
-    sc->copy = !sc->srgb_view && (info->imageFormat != shown_format(sc) || (info->imageUsage & ~OWN_DIRECT_USAGE));
+    int direct = !(info->imageUsage & ~OWN_DIRECT_USAGE);
+    /* A mutable one's views on them too, if they are those two formats. */
+    const VkImageFormatListCreateInfo *views = mutable ? view_formats(info) : NULL;
+    int two = 0;
+    if (mutable && (!views || !views->viewFormatCount))
+        direct = 0;
+    for (uint32_t i = 0; views && i < views->viewFormatCount; i++) {
+        VkFormat f = views->pViewFormats[i];
+        if (f == shown_format(sc))
+            continue;
+        two = 1;
+        if (sc->deep || f != both_of(shown_format(sc))[1])
+            direct = 0;
+    }
+    sc->srgb_view = srgb && direct;
+    sc->both = direct && (srgb || two);
+    sc->copy = !direct;
     /* Enough for a program that draws faster than the compositor takes
      * frames never to wait for one (mailbox), as a Linux driver has. */
     uint32_t count = sc->fifo ? 3 : 5;
@@ -661,8 +707,8 @@ static const char *own_create(struct device *dev, struct swapchain *sc, const Vk
     if (count > OWN_IMAGES_MAX)
         return "too many images";
 
-    if (sc->srgb_view && !own_linear_ok(dev->physical, shown_format(sc), info->imageUsage, 1)) {
-        sc->srgb_view = 0; /* the driver can't view them as sRGB: copied */
+    if (sc->both && !own_linear_ok(dev->physical, shown_format(sc), info->imageUsage, 1)) {
+        sc->srgb_view = sc->both = 0; /* the driver can't view them as sRGB: copied */
         sc->copy = 1;
     }
     if (!own_linear_ok(dev->physical, shown_format(sc), sc->copy ? OWN_SHOWN_USAGE : info->imageUsage, 0))
@@ -914,6 +960,10 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateSwapchainKHR(VkDevice device, const 
                       sc->srgb_view ? "drawn without a copy" : "each frame copied");
         sc->own = 1;
         sc->real = (VkSwapchainKHR)(uintptr_t)sc;
+    } else if (s && (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)) {
+        cham_log("vulkan: refusing a window's swapchain of a mutable format: %s", why);
+        free(sc);
+        return VK_ERROR_INITIALIZATION_FAILED;
     } else if (s && pCreateInfo->imageFormat != VK_FORMAT_R8G8B8A8_UNORM &&
                pCreateInfo->imageFormat != VK_FORMAT_R8G8B8A8_SRGB) {
         /* Android's swapchain would make buffers of that format, which the
@@ -948,6 +998,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateSwapchainKHR(VkDevice device, const 
     if (s) {
         pthread_mutex_lock(&s->lock);
         cham_window_renew(s->w, pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+        if (dev->present_wait && !(sc->presents = cham_presents_new(s->w)))
+            cham_log("vulkan: a window's frames can't be kept track of; waiting for one won't work");
         pthread_mutex_unlock(&s->lock);
     }
     pthread_mutex_lock(&dev->lock);
@@ -958,11 +1010,23 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkCreateSwapchainKHR(VkDevice device, const 
     return VK_SUCCESS;
 }
 
+static void presents_free(struct swapchain *sc)
+{
+    if (!sc->presents)
+        return;
+    pthread_mutex_lock(&sc->surface->lock);
+    cham_presents_free(sc->presents);
+    pthread_mutex_unlock(&sc->surface->lock);
+    sc->presents = NULL;
+}
+
 VKAPI_ATTR void VKAPI_CALL cham_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
                                                      const VkAllocationCallbacks *pAllocator)
 {
     struct device *dev = (struct device *)device;
     struct swapchain *sc = swapchain_for(dev, swapchain, 1);
+    if (sc)
+        presents_free(sc);
     if (sc && sc->own)
         own_free(dev, sc);
     else if (swapchain)
@@ -975,6 +1039,7 @@ void cham_wsi_device_gone(struct device *dev)
     while (dev->swapchains) {
         struct swapchain *sc = dev->swapchains;
         dev->swapchains = sc->next;
+        presents_free(sc);
         if (sc->own)
             own_free(dev, sc);
         free(sc);
@@ -1029,6 +1094,40 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkAcquireNextImage2KHR(VkDevice device,
     return r;
 }
 
+int cham_wsi_present_wait_offered(void)
+{
+    /* Off unless asked for: on a phone KWin showed a Wayland window's frame two
+     * refreshes after its present, so a program that waits for each frame
+     * before the next would draw at half the display's rate. */
+    const char *v = getenv("CHAMELEON_PRESENT_WAIT");
+    return v && strcmp(v, "1") == 0 && (cham_wsi_available() || cham_wsi_xcb_available());
+}
+
+int cham_wsi_mutable_offered(struct physical *p, const VkExtensionProperties *have, uint32_t n)
+{
+    VkPhysicalDeviceProperties props;
+    INST_FN(&p->o, vkGetPhysicalDeviceProperties)(p->o.real, &props);
+    /* Only on swapchains of the driver's own images; its view formats are
+     * named with VK_KHR_image_format_list, part of Vulkan 1.2. */
+    return own_wanted() && props.apiVersion >= VK_API_VERSION_1_1 && listed(have, n, OWN_AHB) &&
+           listed(have, n, OWN_SEMAPHORE_FD) && listed(have, n, OWN_FENCE_FD) &&
+           (props.apiVersion >= VK_API_VERSION_1_2 || listed(have, n, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)) &&
+           own_linear_ok(p, VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+}
+
+/* Not under the surface's lock: the program presents and acquires in another
+ * thread meanwhile. */
+VKAPI_ATTR VkResult VKAPI_CALL cham_vkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId,
+                                                       uint64_t timeout)
+{
+    struct swapchain *sc = swapchain_for((struct device *)device, swapchain, 0);
+    if (!sc || !sc->presents)
+        return VK_ERROR_SURFACE_LOST_KHR;
+    int r = cham_presents_wait(sc->presents, presentId, timeout);
+    return r == 0 ? VK_SUCCESS : r > 0 ? VK_TIMEOUT : VK_ERROR_SURFACE_LOST_KHR;
+}
+
 /* Each swapchain's frame: Android's swapchains queue theirs into the
  * window's reader, from where it goes to the compositor; the driver's own
  * submit theirs and show the buffer. */
@@ -1078,9 +1177,17 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
         }
     }
 
+    const VkPresentIdKHR *ids = NULL; /* the frames' numbers, if they have any */
+    for (const VkBaseInStructure *s = pPresentInfo->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR)
+            ids = (const VkPresentIdKHR *)s;
+
     VkResult android_result = VK_SUCCESS;
     if (android_count) {
         VkPresentInfoKHR info = *pPresentInfo;
+        static const VkStructureType k_id = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+        struct taken own;
+        cham_chain_take(&info, &k_id, 1, &own);
         info.swapchainCount = android_count;
         info.pSwapchains = android;
         info.pImageIndices = android_index;
@@ -1093,6 +1200,7 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
         }
         t = begin ? now_ns() : 0;
         android_result = DEV_FN(&q->o, vkQueuePresentKHR)(q->o.real, &info);
+        cham_chain_put_back(&own);
         if (begin)
             cham_frame_time(CHAM_FT_DRIVER, now_ns() - t);
     }
@@ -1101,11 +1209,14 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
         struct swapchain *sc = scs[i];
         VkResult one;
         int width = 0, height = 0, now_w = 0, now_h = 0, lost;
+        uint64_t number = ids && ids->pPresentIds ? ids->pPresentIds[i] : 0;
         if (!sc || !sc->own) {
             one = android_count ? android_results[a++] : android_result;
             if (!sc || !sc->surface || (one != VK_SUCCESS && one != VK_SUBOPTIMAL_KHR))
                 goto result;
             pthread_mutex_lock(&sc->surface->lock);
+            if (sc->presents)
+                cham_window_track(sc->surface->w, sc->presents, number);
             lost = cham_window_commit(sc->surface->w, sc->fifo, 0, 0, NULL, 0, 0, &width, &height) != 0;
             kind = sc->surface->x11 ? "a Vulkan X11 window on Android's swapchain"
                                     : "a Vulkan window on Android's swapchain";
@@ -1122,6 +1233,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
                 goto result;
             sc->images[index].acquired = 0;
             pthread_mutex_lock(&sc->surface->lock);
+            if (sc->presents)
+                cham_window_track(sc->surface->w, sc->presents, number);
             lost = cham_window_show(sc->surface->w, sc->images[index].ahb, sync_file, sc->fifo, &width, &height) != 0;
             kind = sc->surface->x11 ? (sc->copy ? "a Vulkan X11 window on this driver's swapchain with a copy"
                                                 : "a Vulkan X11 window on this driver's swapchain")
@@ -1143,6 +1256,8 @@ VKAPI_ATTR VkResult VKAPI_CALL cham_vkQueuePresentKHR(VkQueue queue, const VkPre
         else if (resized && one == VK_SUCCESS)
             one = VK_SUBOPTIMAL_KHR;
     result:
+        if (one < 0 && sc && sc->presents)
+            cham_presents_lost(sc->presents);
         if (pPresentInfo->pResults)
             pPresentInfo->pResults[i] = one;
         /* The call's result: the first error, else suboptimal if any is. */

@@ -562,7 +562,7 @@ vulkan_window() {
         CHAMELEON_ANDROID_VULKAN="$OUT/fake_android_vulkan.so" "$@"
 }
 vulkan_window "$OUT/runtime-vkw"
-if ! vulkan_window "$OUT/runtime-vkw2" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+if ! vulkan_window "$OUT/runtime-vkw2" CHAMELEON_PRESENT_WAIT=1 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
     > "$OUT/vulkan-window-validation.log" 2>&1 || grep -q "Validation Error\|VUID-" "$OUT/vulkan-window-validation.log"; then
     cat "$OUT/vulkan-window-validation.log"
     echo "Vulkan windows under the validation layer: FAILED"
@@ -570,7 +570,7 @@ if ! vulkan_window "$OUT/runtime-vkw2" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_valid
 fi
 grep "PASSED" "$OUT/vulkan-window-validation.log" | sed 's/^/  (validation layer) /'
 # ...and on Android's own swapchain, as CHAMELEON_VULKAN_WSI=android keeps to.
-vulkan_window "$OUT/runtime-vkw3" CHAMELEON_VULKAN_WSI=android
+vulkan_window "$OUT/runtime-vkw3" CHAMELEON_PRESENT_WAIT=1 CHAMELEON_VULKAN_WSI=android
 # ...and when the driver can't draw into the plain buffers the own swapchain
 # has, Android's swapchain again.
 vulkan_window "$OUT/runtime-vkw4" FAKE_NO_LINEAR=1
@@ -584,6 +584,10 @@ vulkan_window "$OUT/runtime-vkw7" FAKE_NO_BGRA=1
 wayland_test "$OUT/runtime-wl6" "" COMPOSITOR_ROWS_ONLY=1
 vulkan_window "$OUT/runtime-vkw8" COMPOSITOR_ROWS_ONLY=1
 vulkan_window "$OUT/runtime-vkw9" COMPOSITOR_ROWS_ONLY=1 CHAMELEON_VULKAN_WSI=android
+# ...and under a compositor without wp_presentation, where a frame counts as
+# shown at its frame callback; and with present waits on.
+vulkan_window "$OUT/runtime-vkw10" CHAMELEON_PRESENT_WAIT=1 COMPOSITOR_NO_PRESENTATION=1
+vulkan_window "$OUT/runtime-vkw11" CHAMELEON_PRESENT_WAIT=1
 # ...and on a kernel whose dmabufs can't be told apart: EGL and Vulkan
 # windows' buffers go by files of their own.
 (
@@ -625,7 +629,7 @@ x11_window() {
     rt=$1
     shift
     start_kernel "$rt" "$OUT/presenter-none" 0
-    env XDG_RUNTIME_DIR="$rt" "$@" VK_DRIVER_FILES="$OUT/chameleon-vulkan.json" \
+    env XDG_RUNTIME_DIR="$rt" CHAMELEON_PRESENT_WAIT=1 "$@" VK_DRIVER_FILES="$OUT/chameleon-vulkan.json" \
         CHAMELEON_ANDROID_VULKAN="$OUT/fake_android_vulkan.so" CHAMELEON_ANDROID_NATIVEWINDOW="$FAKE" \
         CHAMELEON_ANDROID_MEDIANDK="$FAKE" CHAMELEON_DRM_PATH="$OUT/card9" CHAMELEON_SOCKET="$OUT/presenter-none" \
         LD_PRELOAD="$OUT/libchameleon.so" "$OUT/x11_window_test"

@@ -70,6 +70,7 @@ have worked without.
 | `CHAMELEON_SYNC_WAIT=1` | Programs wait for the GPU before they hand a frame on, instead of handing on its fence. *program* |
 | `CHAMELEON_EARLY_FLIP=0` | A frame counts as shown only when Android has taken it. |
 | `CHAMELEON_ANDROID_QUEUE=1` or `2` | How many frames may wait in Android. Default: chosen by what the phone's Android can do. |
+| `CHAMELEON_PRESENT_WAIT=1` | Offers Vulkan programs waiting for a frame to be shown (`VK_KHR_present_id`, `VK_KHR_present_wait`). A game may answer faster to input, but one that waits for every frame can run at half the frame rate in a Wayland window. *program* |
 | `CHAMELEON_VULKAN_WSI=android` | Vulkan windows on Android's own swapchain instead of Chameleon's. *program* |
 | `CHAMELEON_ANDROID_NAMESPACE=0` | Android's libraries are loaded among the program's own instead of apart from them. *program* |
 | `CHAMELEON_GL_HIDE="NAME NAME"` | OpenGL ES extensions to hide from programs, in place of the default; empty hides none. By default only `GL_EXT_disjoint_timer_query` is hidden, where its times can't be made right. *program* |

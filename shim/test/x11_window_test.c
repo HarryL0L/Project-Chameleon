@@ -27,6 +27,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <xcb/xcb.h>
@@ -52,7 +53,9 @@ struct server {
     uint16_t seq;
     int fds[8], nfds; /* fds that came with requests */
     int width, height, depth;
-    uint32_t eid, event_mask, window_of_eid;
+    uint32_t eid, event_mask, window_of_eid; /* the first listener for Present's events... */
+    uint32_t eid2, mask2;                    /* ...and a second */
+    int silent;                              /* frames are shown, but not said to be */
     struct {
         uint32_t id;
         int fd, width, height, stride;
@@ -94,19 +97,24 @@ static void reply(struct server *s, uint8_t data, const void *body, size_t n)
 }
 
 /* A Present event: GenericEvent of `size` bytes, fields from offset 8. */
-static void present_event(struct server *s, uint16_t type, const uint8_t *fields, size_t size)
+static void present_event_to(struct server *s, uint32_t eid, uint16_t type, const uint8_t *fields, size_t size)
 {
     uint8_t e[64] = {35, PRESENT_OPCODE};
     memcpy(e + 2, &s->seq, 2);
     uint32_t length = (uint32_t)(size - 32) / 4;
     memcpy(e + 4, &length, 4);
     memcpy(e + 8, &type, 2);
-    memcpy(e + 12, &s->eid, 4);
+    memcpy(e + 12, &eid, 4);
     memcpy(e + 16, &s->window_of_eid, 4);
     memcpy(e + 20, fields + 20, size - 20);
     pthread_mutex_lock(&s->write_lock);
     put(s, e, size);
     pthread_mutex_unlock(&s->write_lock);
+}
+
+static void present_event(struct server *s, uint16_t type, const uint8_t *fields, size_t size)
+{
+    present_event_to(s, s->eid, type, fields, size);
 }
 
 static void configure_notify(struct server *s, int width, int height)
@@ -209,6 +217,11 @@ static void handle(struct server *s, const uint8_t *req, size_t len)
         memcpy(&mask, req + 12, 4);
         if (mask == 0)
             s->select_off++;
+        if (s->eid && s->event_mask && eid != s->eid) {
+            s->eid2 = eid;
+            s->mask2 = mask;
+            return;
+        }
         s->eid = eid;
         s->window_of_eid = window;
         s->event_mask = mask;
@@ -234,6 +247,8 @@ static void handle(struct server *s, const uint8_t *req, size_t len)
             f[11] = 1;
             memcpy(f + 20, &serial, 4);
             present_event(s, 1, f, 44);
+            if ((s->mask2 & 2) && !s->silent)
+                present_event_to(s, s->eid2, 1, f, 44);
         }
         /* last: the test's thread waits for this count, then looks */
         __atomic_add_fetch(&s->presents, 1, __ATOMIC_RELEASE);
@@ -349,6 +364,7 @@ static VkDevice vk_dev;
 static VkQueue vk_queue;
 static VkCommandBuffer vk_cmd;
 static VkSemaphore vk_acquired, vk_drawn;
+static uint64_t vk_number; /* the last frame's */
 
 /* One frame: the next image, filled with a colour, presented. */
 static struct server srv;
@@ -389,7 +405,11 @@ static VkResult vk_frame(VkSwapchainKHR swapchain, VkImage *images, float r, flo
     result = vkQueueSubmit(vk_queue, 1, &submit, VK_NULL_HANDLE);
     if (result != VK_SUCCESS)
         return result;
-    VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
+    static uint64_t number;
+    number++; /* the program's count of its frames */
+    vk_number = number;
+    VkPresentIdKHR id = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &number};
+    VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pNext = &id,
                                 .pWaitSemaphores = &vk_drawn, .swapchainCount = 1, .pSwapchains = &swapchain,
                                 .pImageIndices = &i};
     result = vkQueuePresentKHR(vk_queue, &present);
@@ -442,7 +462,7 @@ int main(void)
               !has_extension(exts, n, "VK_KHR_android_surface"),
           "xcb and Xlib surfaces offered next to Wayland ones (Android's own kind not)");
     const char *instance_exts[] = {"VK_KHR_surface", "VK_KHR_xcb_surface", "VK_KHR_wayland_surface"};
-    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_0};
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
     VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                 .enabledExtensionCount = 3, .ppEnabledExtensionNames = instance_exts};
     VkInstance inst;
@@ -494,9 +514,14 @@ int main(void)
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
                                    .pQueuePriorities = &priority};
-    const char *device_exts[] = {"VK_KHR_swapchain"};
+    const char *device_exts[] = {"VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait"};
+    VkPhysicalDevicePresentWaitFeaturesKHR wait_feature = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .presentWait = VK_TRUE};
+    VkPhysicalDevicePresentIdFeaturesKHR id_feature = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .pNext = &wait_feature,
+        .presentId = VK_TRUE};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1,
-                              .pQueueCreateInfos = &qci, .enabledExtensionCount = 1,
+                              .pNext = &id_feature, .pQueueCreateInfos = &qci, .enabledExtensionCount = 3,
                               .ppEnabledExtensionNames = device_exts};
     r = vkCreateDevice(phys, &dci, NULL, &vk_dev);
     if (r != VK_SUCCESS)
@@ -560,6 +585,22 @@ int main(void)
               "the driver's own swapchain: %d buffers of its own, a sync file with each frame (%d)",
               vk_state ? vk_state->buffers_imported : -1, vk_state ? vk_state->sync_files : -1);
 
+    PFN_vkWaitForPresentKHR wait = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(vk_dev, "vkWaitForPresentKHR");
+    double best = 1e9;
+    for (int i = 0; i < 3 && wait && r == VK_SUCCESS; i++) {
+        struct timespec t0, t1;
+        r = vk_frame(swapchain, images, 0, 1, 0);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (r == VK_SUCCESS)
+            r = wait(vk_dev, swapchain, vk_number, UINT64_MAX);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+        best = ms < best ? ms : best;
+    }
+    CHECK(wait && r == VK_SUCCESS && best < 50 && wait(vk_dev, swapchain, vk_number + 1, 20000000) == VK_TIMEOUT,
+          "a frame is waited for until the X server says it is shown (%d, %.1f ms); one not presented yet times out", r,
+          best);
+
     /* The window gets another size: the next present says so, and the
      * program makes a swapchain of the new size. */
     configure_notify(&srv, 96, 48);
@@ -585,6 +626,12 @@ int main(void)
     CHECK(r == VK_SUCCESS && right == 4 && srv.pixmaps_made > made && srv.last_width == 96 && srv.last_height == 48,
           "a mailbox swapchain of 96x48: 4 frames shown, as new pixmaps of that size (%d)", r);
 
+    srv.silent = 1;
+    r = vk_frame(swapchain, images, 1, 0, 0);
+    VkResult early = wait(vk_dev, swapchain, vk_number, 20000000), end = wait(vk_dev, swapchain, vk_number, UINT64_MAX);
+    CHECK(r == VK_SUCCESS && early == VK_TIMEOUT && end == VK_SUCCESS,
+          "a server that says nothing of a frame: a wait ends all the same (%d, %d)", early, end);
+
     vkDestroySwapchainKHR(vk_dev, swapchain, NULL);
     vkDestroySemaphore(vk_dev, vk_acquired, NULL);
     vkDestroySemaphore(vk_dev, vk_drawn, NULL);
@@ -592,7 +639,7 @@ int main(void)
     vkDestroyDevice(vk_dev, NULL);
     vkDestroySurfaceKHR(inst, surface, NULL);
     free(xcb_get_input_focus_reply(c, xcb_get_input_focus(c), NULL)); /* everything sent has arrived */
-    CHECK(srv.pixmaps_freed == srv.pixmaps_made && srv.select_off == 1,
+    CHECK(srv.pixmaps_freed == srv.pixmaps_made && srv.select_off == 3,
           "the surface gone: its %d pixmaps freed, Present's events for it off", srv.pixmaps_freed);
 
     /* An X server without DRI3 can't take the buffers: no presenting, and

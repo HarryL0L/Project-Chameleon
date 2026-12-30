@@ -283,7 +283,14 @@ an X server started in a session keeps `tty`, as after `startx`
   XRGB8888 / ARGB8888. An X11 window that gets BGRA lists only BGRA, as
   Mesa's X11 windows do (programs such as Proton's fullscreen scaler
   assume BGRA there). FIFO waits for the compositor's frame callback, mailbox
-  doesn't; its size is the swapchain's. Android stores an opaque window's
+  doesn't; its size is the swapchain's. With `CHAMELEON_PRESENT_WAIT=1`
+  frames can be numbered and waited for until they are shown
+  (`VK_KHR_present_id`, `VK_KHR_present_wait`; DXVK does with vsync on): the compositor says so with `wp_presentation` (its frame
+  callback where it has none), an X server with Present's events, and a frame
+  of a window that isn't on screen counts as shown 0.1 s after the GPU has
+  finished it. A swapchain may have images viewed in several formats
+  (`VK_KHR_swapchain_mutable_format`), without a copy for plain and sRGB
+  views. Android stores an opaque window's
   images as RGBA all the same, so the compositor's dmabuf import reads
   alpha as 1 from a buffer declared XBGR or XRGB, as a driver importing
   that format does (`egl/egl.c`). A limit the other way round: an XRGB8888
