@@ -206,7 +206,10 @@ an X server started in a session keeps `tty`, as after `startx`
   the fence of its GPU work, and so does a dmabuf a program hands the
   compositor itself (Xwayland's glamor). No driver makes a reader wait,
   though: only for a buffer whose reader has asked for its fences (KWin
-  does for each frame) is the wait left to it; otherwise, and for X11
+  does for each frame) is the wait left to it. A compositor that offers
+  `zwp_linux_explicit_synchronization_v1` (Weston) gets each window frame's
+  fence with the frame, and gives the buffer back with the fence of its own
+  work, which the next frame drawn into it waits for. Otherwise, and for X11
   windows, the program waits for the GPU before it hands the frame over, as
   it does for every frame with `CHAMELEON_SYNC_WAIT=1`. Limits: only
   `poll()` of the dmabuf alone is answered (polled with other files, or

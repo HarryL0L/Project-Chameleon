@@ -37,10 +37,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <drm_fourcc.h>
+#include <linux/sync_file.h>
 
 #include "../core/cham_shim.h"
 #include "vendor.h"
@@ -124,6 +126,7 @@ void cham_frame_images(int count)
 
 static const char *const k_whys[CHAM_FW_WHYS] = {
     [CHAM_FW_FENCE_LEFT] = "the GPU was not waited for here, since the compositor had asked for the buffer's fence",
+    [CHAM_FW_FENCE_SENT] = "the GPU was not waited for here, since the frame's fence went to the compositor with it",
     [CHAM_FW_GPU_NOT_ASKED] = "the GPU was waited for here, since the compositor had not asked for that buffer's "
                               "fence yet",
     [CHAM_FW_GPU_SWITCH] = "the GPU was waited for here, since CHAMELEON_SYNC_WAIT=1 is set",
@@ -319,6 +322,7 @@ static struct {
     void (*reader_delete)(AImageReader *);
     int (*image_get_ahb)(const AImage *, AHardwareBuffer **);
     void (*image_delete)(AImage *);
+    void (*image_delete_async)(AImage *, int);
 } android;
 
 static void *open_system_lib(const char *env, const char *name)
@@ -353,12 +357,13 @@ static int load_android(void)
     A(media, reader_delete, "AImageReader_delete");
     A(media, image_get_ahb, "AImage_getHardwareBuffer");
     A(media, image_delete, "AImage_delete");
+    A(media, image_delete_async, "AImage_deleteAsync");
 #undef A
     loaded = android.describe && android.get_native_handle && android.acquire && android.release &&
              android.set_geometry &&
              android.reader_new &&
              android.reader_get_window && android.reader_acquire_next && android.reader_delete &&
-             android.image_get_ahb && android.image_delete;
+             android.image_get_ahb && android.image_delete && android.image_delete_async;
     if (!loaded)
         cham_log("wayland: AImageReader/AHardwareBuffer unavailable; Wayland windows left to other vendors");
     return loaded;
@@ -635,7 +640,36 @@ static const struct wl_interface k_params_iface = {
     "zwp_linux_buffer_params_v1", 3, 4, k_params_requests, 2, k_params_events,
 };
 
+/* zwp_linux_explicit_synchronization_v1: a frame's fence goes to the
+ * compositor with it, and each frame's buffer comes back with the fence of
+ * the compositor's own work on it. */
+static const struct wl_message k_release_events[] = {
+    {"fenced_release", "h", k_null},
+    {"immediate_release", "", k_null},
+};
+static const struct wl_interface k_release_iface = {
+    "zwp_linux_buffer_release_v1", 1, 0, NULL, 2, k_release_events,
+};
+static const struct wl_interface *k_get_release_types[] = {&k_release_iface};
+static const struct wl_message k_surface_sync_requests[] = {
+    {"destroy", "", k_null},
+    {"set_acquire_fence", "h", k_null},
+    {"get_release", "n", k_get_release_types},
+};
+static const struct wl_interface k_surface_sync_iface = {
+    "zwp_linux_surface_synchronization_v1", 2, 3, k_surface_sync_requests, 0, NULL,
+};
+static const struct wl_interface *k_get_sync_types[] = {&k_surface_sync_iface, NULL /* wl_surface */};
+static const struct wl_message k_sync_requests[] = {
+    {"destroy", "", k_null},
+    {"get_synchronization", "no", k_get_sync_types},
+};
+static const struct wl_interface k_sync_iface = {
+    "zwp_linux_explicit_synchronization_v1", 2, 2, k_sync_requests, 0, NULL,
+};
+
 enum { PARAMS_DESTROY = 0, PARAMS_ADD = 1, PARAMS_CREATE_IMMED = 3 };
+enum { SYNC_DESTROY = 0, SYNC_SET_ACQUIRE_FENCE = 1, SYNC_GET_RELEASE = 2 };
 enum {
     SURFACE_ATTACH = 1,
     SURFACE_DAMAGE = 2,
@@ -651,6 +685,7 @@ struct display {
     struct wl_display *wl;
     struct wl_event_queue *queue;
     struct wl_proxy *dmabuf;
+    struct wl_proxy *sync; /* zwp_linux_explicit_synchronization_v1, if offered (Weston does) */
     /* The formats the compositor names plain rows (LINEAR) for, and whether
      * it takes a layout it isn't told (INVALID) as well. */
     struct {
@@ -735,6 +770,11 @@ static void registry_global(void *data, struct wl_proxy *registry, uint32_t name
         d->dmabuf = wl.marshal_flags(registry, 0 /* bind */, &k_dmabuf_iface, v, 0, name, iface, v, NULL);
         if (d->dmabuf)
             wl.add_listener(d->dmabuf, k_dmabuf_listener, d);
+    } else if (strcmp(iface, "zwp_linux_explicit_synchronization_v1") == 0 && !d->sync) {
+        const char *e = getenv("CHAMELEON_SYNC_WAIT"); /* =1: programs wait for the GPU themselves */
+        uint32_t v = version < 2 ? version : 2;
+        if (!e || strcmp(e, "1") != 0)
+            d->sync = wl.marshal_flags(registry, 0 /* bind */, &k_sync_iface, v, 0, name, iface, v, NULL);
     }
 }
 
@@ -770,6 +810,8 @@ static struct display *display_for(struct wl_display *wd)
         wl.proxy_destroy(registry);
         if (!d->dmabuf) {
             cham_log("wayland: the compositor offers no zwp_linux_dmabuf_v1; Wayland windows left to other drivers");
+            if (d->sync)
+                wl.marshal_flags(d->sync, 0 /* destroy */, NULL, wl.get_version(d->sync), WL_MARSHAL_FLAG_DESTROY);
             wl.queue_destroy(d->queue);
             free(d);
             d = NULL;
@@ -852,6 +894,11 @@ struct buffer {
     uint32_t handle;      /* ...as this GEM handle on the render node */
     AImage *image;        /* the reader's: held while the compositor uses the buffer */
     int out;              /* with the compositor (or X server): not released yet */
+    /* Shown with explicit synchronization: the frame's release tells when
+     * the buffer is back, not wl_buffer.release, which comes as well. */
+    int synced;
+    struct wl_proxy *release; /* zwp_linux_buffer_release_v1 of the frame it is out for */
+    int fenced, fence;        /* back, but the compositor's GPU work on it ends with this fence */
 };
 
 struct cham_window {
@@ -859,6 +906,7 @@ struct cham_window {
     struct wl_event_queue *queue; /* this window's events only */
     struct wl_proxy *dmabuf;      /* wrapper on `queue`: its wl_buffers land there */
     struct wl_proxy *wl_surface;  /* wrapper on our queue */
+    struct wl_proxy *sync;        /* its zwp_linux_surface_synchronization_v1, from its first frame on */
     uint32_t surface_version;
     uint32_t drm_format;
     /* One AImageReader for the window's life, as a SurfaceView's window: a
@@ -887,6 +935,10 @@ static void buffer_free(struct cham_window *s, struct buffer *b)
 {
     if (b->wl_buffer)
         wl.marshal_flags(b->wl_buffer, 0 /* destroy */, NULL, wl.get_version(b->wl_buffer), WL_MARSHAL_FLAG_DESTROY);
+    if (b->release)
+        wl.proxy_destroy(b->release);
+    if (b->fenced)
+        close(b->fence);
     if (b->pixmap)
         xcb.free_pixmap(s->x.c, b->pixmap);
     if (b->bo) {
@@ -902,6 +954,8 @@ static void buffer_release(void *data, struct wl_proxy *wl_buffer)
 {
     (void)wl_buffer;
     struct buffer *b = data;
+    if (b->synced)
+        return;
     if (b->image) {
         android.image_delete(b->image);
         b->image = NULL;
@@ -910,6 +964,68 @@ static void buffer_release(void *data, struct wl_proxy *wl_buffer)
 }
 
 static void (*k_buffer_listener[])(void) = {(void (*)(void))buffer_release};
+
+/* The compositor is done with a frame's buffer once its GPU work so far is:
+ * whoever draws into it next has the GPU wait for the fence. */
+static void fenced_release(void *data, struct wl_proxy *release, int32_t fence)
+{
+    struct buffer *b = data;
+    wl.proxy_destroy(release);
+    b->release = NULL;
+    b->out = 0;
+    if (b->image) {
+        android.image_delete_async(b->image, fence); /* takes the fence over */
+        b->image = NULL;
+    } else {
+        b->fenced = 1;
+        b->fence = fence;
+    }
+}
+
+static void immediate_release(void *data, struct wl_proxy *release)
+{
+    struct buffer *b = data;
+    wl.proxy_destroy(release);
+    b->release = NULL;
+    b->out = 0;
+    if (b->image) {
+        android.image_delete(b->image);
+        b->image = NULL;
+    }
+}
+
+static void (*k_release_listener[])(void) = {
+    (void (*)(void))fenced_release,
+    (void (*)(void))immediate_release,
+};
+
+/* The window's explicit synchronization, where the compositor offers it.
+ * A wl_surface can have one only, so it is asked for when a frame is shown,
+ * not by a window that never shows any. */
+static struct wl_proxy *window_sync(struct cham_window *s)
+{
+    if (!s->sync && s->d && s->d->sync) {
+        struct wl_proxy *wrapper = wl.create_wrapper(s->d->sync);
+        wl.set_queue(wrapper, s->queue);
+        s->sync = wl.marshal_flags(wrapper, 1 /* get_synchronization */, &k_surface_sync_iface,
+                                   wl.get_version(wrapper), 0, NULL, s->wl_surface);
+        wl.wrapper_destroy(wrapper);
+    }
+    return s->sync;
+}
+
+/* A compositor ends the connection over a fence it can't read, and kernels
+ * before Linux 4.7 have sync files of another kind. */
+static int sync_file_readable(int fd)
+{
+#ifdef __ANDROID__
+    struct sync_file_info info = {0};
+    return ioctl(fd, SYNC_IOC_FILE_INFO, &info) == 0 && info.num_fences > 0;
+#else
+    (void)fd; /* the tests' stand-ins are pipes */
+    return 1;
+#endif
+}
 
 static void frame_done(void *data, struct wl_proxy *callback, uint32_t time)
 {
@@ -1387,11 +1503,17 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
 {
     b->out = 1;
     /* The fence of the frame's GPU work goes with the buffer, as a driver's
-     * does on Linux, for a compositor that asks for it (core/dmabuf.c).
-     * Nothing makes a reader wait that doesn't ask, so for those, and for
-     * an X server, the GPU is waited for here. */
+     * does on Linux: sent with the frame where the compositor takes it so,
+     * else for a compositor that asks for it (core/dmabuf.c). Nothing makes
+     * a reader wait that does neither, so for those, and for an X server,
+     * the GPU is waited for here. */
+    struct wl_proxy *sync = window_sync(s);
+    int sent = -1;
     uint64_t t0 = cham_frame_timed() ? cham_frame_now() : 0, t1 = t0;
-    if (fence >= 0) {
+    if (fence >= 0 && sync && sync_file_readable(fence)) {
+        cham_frame_why(CHAM_FW_FENCE_SENT);
+        sent = fence;
+    } else if (fence >= 0) {
         int why = 3;
         int taken = s->d && b->bo && cham_dmabuf_write_fence_why(b->bo->dmabuf_fd, fence, &why);
         if (t0) {
@@ -1448,6 +1570,15 @@ static int show(struct cham_window *s, struct buffer *b, int fence, int callback
             wl.marshal_flags(s->wl_surface, SURFACE_OFFSET, NULL, s->surface_version, 0, dx, dy);
     } else {
         wl.marshal_flags(s->wl_surface, SURFACE_ATTACH, NULL, s->surface_version, 0, b->wl_buffer, dx, dy);
+    }
+    if (sync) {
+        if (sent >= 0) {
+            wl.marshal_flags(sync, SYNC_SET_ACQUIRE_FENCE, NULL, wl.get_version(sync), 0, sent);
+            close(sent); /* libwayland sends a copy */
+        }
+        b->synced = 1;
+        b->release = wl.marshal_flags(sync, SYNC_GET_RELEASE, &k_release_iface, 1, 0, NULL);
+        wl.add_listener(b->release, k_release_listener, b);
     }
     int damage_op = s->surface_version >= 4 ? SURFACE_DAMAGE_BUFFER : SURFACE_DAMAGE;
     if (rects && n > 0) {
@@ -1556,6 +1687,16 @@ int cham_window_held(struct cham_window *s, void *ahb)
     return 0;
 }
 
+int cham_window_take_fence(struct cham_window *s, void *ahb)
+{
+    for (int i = 0; i < MAX_BUFFERS; i++)
+        if (s->buffers[i].ahb == ahb && s->buffers[i].fenced) {
+            s->buffers[i].fenced = 0;
+            return s->buffers[i].fence;
+        }
+    return -1;
+}
+
 int cham_window_events(struct cham_window *s, int timeout_ms)
 {
     if (!s->d) {
@@ -1624,6 +1765,8 @@ void cham_window_destroy(struct cham_window *s)
         free(s);
         return;
     }
+    if (s->sync)
+        wl.marshal_flags(s->sync, SYNC_DESTROY, NULL, wl.get_version(s->sync), WL_MARSHAL_FLAG_DESTROY);
     wl.wrapper_destroy(s->wl_surface);
     wl.wrapper_destroy(s->dmabuf);
     wl.flush(s->d->wl);

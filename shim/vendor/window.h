@@ -63,6 +63,9 @@ int cham_window_buffer_size(void *ahb, uint32_t *width, uint32_t *height, uint32
 int cham_window_show(struct cham_window *w, void *ahb, int fence, int callback, int *width, int *height);
 /* 1 while the compositor (or X server) still holds a buffer shown. */
 int cham_window_held(struct cham_window *w, void *ahb);
+/* The fence of the compositor's GPU work on a buffer it gave back, for the
+ * next to draw into it to wait for: the caller's to close. -1: none. */
+int cham_window_take_fence(struct cham_window *w, void *ahb);
 /* Handles the window's events, waiting up to timeout_ms (-1: as long as it
  * takes) for one if none is here. 0, or -1 when the connection is lost. */
 int cham_window_events(struct cham_window *w, int timeout_ms);
@@ -106,6 +109,7 @@ enum {
  * times ("frame whys" lines). */
 enum {
     CHAM_FW_FENCE_LEFT,   /* the compositor waits for the GPU itself */
+    CHAM_FW_FENCE_SENT,   /* the frame's fence went to the compositor with it */
     CHAM_FW_GPU_NOT_ASKED, /* waited here: the compositor has not asked for the buffer's fence */
     CHAM_FW_GPU_SWITCH,   /* waited here: CHAMELEON_SYNC_WAIT=1 */
     CHAM_FW_GPU_X11,      /* waited here: an X server's window */

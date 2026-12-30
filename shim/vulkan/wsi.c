@@ -58,8 +58,10 @@
  * refused, with the reason said, rather than shown as nothing).
  */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <math.h>
 #include <time.h>
 
@@ -791,26 +793,38 @@ static VkResult own_acquire(struct device *dev, struct swapchain *sc, uint64_t t
             struct image *im = &sc->images[i];
             if (im->acquired || cham_window_held(s->w, im->ahb))
                 continue;
+            /* The GPU waits for the compositor's last work on the buffer,
+             * where it told; else for nothing: a sync file of -1 is one
+             * that has signalled. An import takes the file over. */
+            int idle = cham_window_take_fence(s->w, im->ahb);
             pthread_mutex_unlock(&s->lock);
-            /* Nothing to wait for on the GPU: a sync file of -1 is one
-             * that has signalled. */
+            int idle2 = idle >= 0 && semaphore && fence ? fcntl(idle, F_DUPFD_CLOEXEC, 0) : -1;
             if (semaphore) {
                 VkImportSemaphoreFdInfoKHR is = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
                                                  .semaphore = semaphore,
                                                  .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
                                                  .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-                                                 .fd = -1};
+                                                 .fd = idle};
                 VkResult r = dev->own.import_semaphore_fd(dev->o.real, &is);
-                if (r != VK_SUCCESS)
+                if (r != VK_SUCCESS) {
+                    if (idle >= 0)
+                        close(idle);
+                    if (idle2 >= 0)
+                        close(idle2);
                     return r;
+                }
+                idle = idle2;
             }
             if (fence) {
                 VkImportFenceFdInfoKHR is = {.sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, .fence = fence,
                                              .flags = VK_FENCE_IMPORT_TEMPORARY_BIT,
-                                             .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, .fd = -1};
+                                             .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, .fd = idle};
                 VkResult r = dev->own.import_fence_fd(dev->o.real, &is);
-                if (r != VK_SUCCESS)
+                if (r != VK_SUCCESS) {
+                    if (idle >= 0)
+                        close(idle);
                     return r;
+                }
             }
             im->acquired = 1;
             sc->turn = (i + 1) % sc->count;

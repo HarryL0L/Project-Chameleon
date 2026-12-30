@@ -80,6 +80,29 @@ static const struct wl_message k_params_events[] = {
 static const struct wl_interface k_params_iface = {"zwp_linux_buffer_params_v1", 3, 4, k_params_requests, 2,
                                                    k_params_events};
 
+/* zwp_linux_explicit_synchronization_v1, as Weston offers it: the run with
+ * COMPOSITOR_EXPLICIT_SYNC=1. */
+static const struct wl_message k_release_events[] = {
+    {"fenced_release", "h", k_null},
+    {"immediate_release", "", k_null},
+};
+static const struct wl_interface k_release_iface = {"zwp_linux_buffer_release_v1", 1, 0, NULL, 2, k_release_events};
+static const struct wl_interface *k_get_release_types[] = {&k_release_iface};
+static const struct wl_message k_surface_sync_requests[] = {
+    {"destroy", "", k_null},
+    {"set_acquire_fence", "h", k_null},
+    {"get_release", "n", k_get_release_types},
+};
+static const struct wl_interface k_surface_sync_iface = {"zwp_linux_surface_synchronization_v1", 2, 3,
+                                                         k_surface_sync_requests, 0, NULL};
+static const struct wl_interface *k_get_sync_types[] = {&k_surface_sync_iface, &wl_surface_interface};
+static const struct wl_message k_sync_requests[] = {
+    {"destroy", "", k_null},
+    {"get_synchronization", "no", k_get_sync_types},
+};
+static const struct wl_interface k_sync_iface = {"zwp_linux_explicit_synchronization_v1", 2, 2, k_sync_requests, 0,
+                                                 NULL};
+
 static int g_render = -1; /* the compositor's render node */
 static struct {
     int buffers_created, buffers_known_to_kwin, buffers_unknown, buffers_prime;
@@ -93,6 +116,9 @@ static struct {
     volatile int stop;
     volatile int hold; /* a compositor still using every buffer it was given: none released */
     struct wl_resource *held[16];
+    struct wl_resource *held_releases[16];
+    int syncs, fences, fenced_releases; /* explicit synchronization: surfaces with it, frames' fences, releases */
+    volatile int release_ms; /* the compositor's own GPU work on a buffer it gives back goes on for this long */
     int held_count;
 } srv;
 
@@ -232,6 +258,9 @@ static const char *layout_name(void)
 }
 
 struct surface {
+    struct wl_resource *sync;    /* its zwp_linux_surface_synchronization_v1 */
+    int fence;                   /* set for the next commit, or -1 */
+    struct wl_resource *release, *current_release;
     struct wl_resource *pending, *current;
     struct wl_list frames;
 };
@@ -280,27 +309,123 @@ static int first_pixel(int fd, uint8_t out[4])
     return pixels != MAP_FAILED;
 }
 
+static void *release_work(void *arg)
+{
+    usleep((useconds_t)srv.release_ms * 1000);
+    close((int)(intptr_t)arg); /* the read end is readable from then */
+    return NULL;
+}
+/* A frame's buffer given back, with the fence of what the GPU still does. */
+static void release_send(struct wl_resource *release)
+{
+    int p[2];
+    if (!release || pipe2(p, O_CLOEXEC) != 0)
+        return;
+    pthread_t t;
+    if (!srv.release_ms)
+        close(p[1]);
+    else if (pthread_create(&t, NULL, release_work, (void *)(intptr_t)p[1]) == 0)
+        pthread_detach(t);
+    wl_resource_post_event(release, 0 /* fenced_release */, p[0]);
+    close(p[0]);
+    wl_resource_destroy(release);
+    srv.fenced_releases++;
+}
+
+static void sync_destroy(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void sync_free(struct wl_resource *r)
+{
+    struct surface *s = wl_resource_get_user_data(r);
+    if (s)
+        s->sync = NULL;
+}
+static void sync_set_acquire_fence(struct wl_client *c, struct wl_resource *r, int32_t fd)
+{
+    (void)c;
+    struct surface *s = wl_resource_get_user_data(r);
+    if (!s || s->fence >= 0) {
+        wl_resource_post_error(r, 1, "no surface, or a fence already");
+        close(fd);
+        return;
+    }
+    s->fence = fd;
+    srv.fences++;
+}
+static void sync_get_release(struct wl_client *c, struct wl_resource *r, uint32_t id)
+{
+    struct surface *s = wl_resource_get_user_data(r);
+    if (!s || s->release) {
+        wl_resource_post_error(r, 2, "no surface, or a release already");
+        return;
+    }
+    s->release = wl_resource_create(c, &k_release_iface, 1, id);
+}
+static const struct {
+    void *fns[3];
+} k_surface_sync_impl = {{sync_destroy, sync_set_acquire_fence, sync_get_release}};
+static void sync_get_synchronization(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                                     struct wl_resource *surface)
+{
+    struct surface *s = wl_resource_get_user_data(surface);
+    if (s->sync) {
+        wl_resource_post_error(r, 0, "the surface has a synchronization object already");
+        return;
+    }
+    s->sync = wl_resource_create(c, &k_surface_sync_iface, wl_resource_get_version(r), id);
+    wl_resource_set_implementation(s->sync, &k_surface_sync_impl, s, sync_free);
+    srv.syncs++;
+}
+static const struct {
+    void *fns[2];
+} k_sync_impl = {{sync_destroy, sync_get_synchronization}};
+static void bind_sync(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    struct wl_resource *r = wl_resource_create(client, &k_sync_iface, (int)version, id);
+    wl_resource_set_implementation(r, &k_sync_impl, NULL, NULL);
+}
+
 static void surface_commit(struct wl_client *c, struct wl_resource *r)
 {
     (void)c;
     struct surface *s = wl_resource_get_user_data(r);
+    if ((s->fence >= 0 || s->release) && !s->pending)
+        wl_resource_post_error(s->sync, 5, "no buffer for the fence or release");
     if (s->pending && s->pending != s->current) {
         if (s->current && srv.hold && srv.held_count < 16) {
+            /* wl_buffer.release says nothing of a frame with a release of
+             * its own: sent at once there, to be passed over. */
+            if (s->current_release)
+                wl_resource_post_event(s->current, 0 /* release */);
+            srv.held_releases[srv.held_count] = s->current_release;
             srv.held[srv.held_count++] = s->current;
         } else if (s->current) {
             wl_resource_post_event(s->current, 0 /* release */);
+            release_send(s->current_release);
             srv.releases++;
         }
         s->current = s->pending;
+        s->current_release = s->release;
+        s->release = NULL;
     }
     s->pending = NULL;
     if (s->current) { /* what a compositor would sample */
         struct buffer *b = wl_resource_get_user_data(s->current);
         first_pixel(b->fd, srv.shown);
-        /* ...after asking whether it is finished, as KWin does */
-        struct pollfd ready = {.fd = b->fd, .events = POLLIN};
-        srv.last_ready = poll(&ready, 1, 0);
-        srv.last_fd = b->fd;
+        /* ...after asking whether it is finished, as KWin does; or, as
+         * Weston, going by the fence that came with it and nothing else */
+        static int last_fence = -1;
+        if (last_fence >= 0)
+            close(last_fence);
+        last_fence = s->fence;
+        s->fence = -1;
+        struct pollfd ready = {.fd = s->sync ? last_fence : b->fd, .events = POLLIN};
+        srv.last_ready = ready.fd < 0 || poll(&ready, 1, 0);
+        srv.last_fd = ready.fd;
     }
     srv.commits++;
     struct wl_resource *cb, *tmp;
@@ -334,11 +459,15 @@ static const struct wl_surface_interface k_surface_impl = {
 };
 static void surface_free(struct wl_resource *r)
 {
+    struct surface *s = wl_resource_get_user_data(r);
+    if (s->sync)
+        wl_resource_set_user_data(s->sync, NULL);
     free(wl_resource_get_user_data(r));
 }
 static void compositor_create_surface(struct wl_client *client, struct wl_resource *r, uint32_t id)
 {
     struct surface *s = calloc(1, sizeof *s);
+    s->fence = -1;
     wl_list_init(&s->frames);
     struct wl_resource *res = wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(r), id);
     wl_resource_set_implementation(res, &k_surface_impl, s, surface_free);
@@ -365,7 +494,11 @@ static void *server_main(void *arg)
     while (!srv.stop) {
         wl_event_loop_dispatch(loop, 10);
         while (!srv.hold && srv.held_count > 0) { /* done with them now */
-            wl_resource_post_event(srv.held[--srv.held_count], 0 /* release */);
+            srv.held_count--;
+            if (srv.held_releases[srv.held_count])
+                release_send(srv.held_releases[srv.held_count]);
+            else
+                wl_resource_post_event(srv.held[srv.held_count], 0 /* release */);
             srv.releases++;
         }
         wl_display_flush_clients(display);
@@ -1573,10 +1706,18 @@ static void vulkan_app(struct wl_display *display, struct wl_surface *surface)
               "the compositor holding all 5 buffers: no image to acquire at once (%d)", none);
         CHECK(timed == VK_TIMEOUT && waited_ms >= 15, "...and a wait for one ends when its time is up (%d, %ld ms)",
               timed, waited_ms);
+        srv.release_ms = 60;
         srv.hold = 0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         VkResult back = vkAcquireNextImageKHR(vk_dev, swapchain, UINT64_MAX, VK_NULL_HANDLE, fence, &index);
         CHECK(back == VK_SUCCESS && vkWaitForFences(vk_dev, 1, &fence, VK_TRUE, 1000000000) == VK_SUCCESS,
               "buffers given back: an image acquired, its fence signalled (%d)", back);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        waited_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        if (getenv("COMPOSITOR_EXPLICIT_SYNC"))
+            CHECK(waited_ms >= 50 && srv.syncs > 0,
+                  "...once the compositor's GPU work on it has ended as well (%ld ms of 60)", waited_ms);
+        srv.release_ms = 0;
         vkDestroyFence(vk_dev, fence, NULL);
     }
 
@@ -1693,6 +1834,8 @@ int main(void)
     }
     wl_global_create(server, &wl_compositor_interface, 4, NULL, bind_compositor);
     wl_global_create(server, &k_dmabuf_iface, 3, NULL, bind_dmabuf);
+    if (getenv("COMPOSITOR_EXPLICIT_SYNC"))
+        wl_global_create(server, &k_sync_iface, 2, NULL, bind_sync);
     pthread_t thread;
     pthread_create(&thread, NULL, server_main, server);
 
@@ -1839,6 +1982,26 @@ int main(void)
         }
         fake->gpu_ms = 0;
         usleep(80000);
+        int *async, *pending;
+        void *gl = dlopen(getenv("CHAMELEON_ANDROID_MEDIANDK"), RTLD_NOW | RTLD_NOLOAD);
+        *(void **)&async = dlsym(gl, "fake_async_deletes");
+        *(void **)&pending = dlsym(gl, "fake_async_pending");
+        if (getenv("COMPOSITOR_EXPLICIT_SYNC") && !keep) {
+            srv.release_ms = 60;
+            int before = *pending;
+            for (int i = 0; i < 6; i++) {
+                eglSwapBuffers(dpy, surf);
+                wl_display_roundtrip(display);
+            }
+            srv.release_ms = 0;
+            CHECK(srv.syncs == 1 && srv.fences > 0, "the fence came with the frame (%d so far)", srv.fences);
+            CHECK(*async > 0 && *pending > before,
+                  "buffers go back to Android with the compositor's fence, not waited for (%d, %d still pending)",
+                  *async, *pending);
+            usleep(80000);
+        } else {
+            CHECK(srv.syncs == 0 && srv.fences == 0 && *async == 0, "no explicit synchronization");
+        }
     }
 
     /* A client rendering into gbm buffers and handing them over itself, as

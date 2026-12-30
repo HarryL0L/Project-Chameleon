@@ -25,11 +25,13 @@
  * sync file given is one of -1, a finished one.
  */
 #define _GNU_SOURCE
+#include <poll.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/mman.h>
 #include <vulkan/vulkan_core.h>
 
@@ -783,13 +785,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_semaphore_fd(VkDevice device, const Vk
     return VK_SUCCESS;
 }
 
+/* A sync file imported: its end, waited for here instead of on the GPU. */
+static void sync_file_wait(int fd)
+{
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    if (fd < 0)
+        return;
+    poll(&p, 1, 1000);
+    close(fd);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL import_semaphore_fd(VkDevice device, const VkImportSemaphoreFdInfoKHR *info)
 {
-    if (info->handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT || info->fd != -1 ||
+    if (info->handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT ||
         !(info->flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT)) {
-        fprintf(stderr, "fake_android_vulkan: only finished sync files are taken, for the time being\n");
+        fprintf(stderr, "fake_android_vulkan: a sync file is taken for the time being\n");
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
+    sync_file_wait(info->fd);
     VkSubmitInfo signal = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .signalSemaphoreCount = 1,
                            .pSignalSemaphores = &info->semaphore};
     return DEVICE_FN(device, vkQueueSubmit)(first_queue(device), 1, &signal, VK_NULL_HANDLE);
@@ -797,11 +810,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL import_semaphore_fd(VkDevice device, const
 
 static VKAPI_ATTR VkResult VKAPI_CALL import_fence_fd(VkDevice device, const VkImportFenceFdInfoKHR *info)
 {
-    if (info->handleType != VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT || info->fd != -1 ||
+    if (info->handleType != VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT ||
         !(info->flags & VK_FENCE_IMPORT_TEMPORARY_BIT)) {
-        fprintf(stderr, "fake_android_vulkan: only finished sync files are taken, for the time being\n");
+        fprintf(stderr, "fake_android_vulkan: a sync file is taken for the time being\n");
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
+    sync_file_wait(info->fd);
     return DEVICE_FN(device, vkQueueSubmit)(first_queue(device), 0, NULL, info->fence);
 }
 

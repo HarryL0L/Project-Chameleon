@@ -584,6 +584,12 @@ vulkan_window "$OUT/runtime-vkw7" FAKE_NO_BGRA=1
 wayland_test "$OUT/runtime-wl6" "" COMPOSITOR_ROWS_ONLY=1
 vulkan_window "$OUT/runtime-vkw8" COMPOSITOR_ROWS_ONLY=1
 vulkan_window "$OUT/runtime-vkw9" COMPOSITOR_ROWS_ONLY=1 CHAMELEON_VULKAN_WSI=android
+# ...and under one that takes a frame's fence with it (Weston), unless told
+# to wait for the GPU here.
+wayland_test "$OUT/runtime-wl7" "" COMPOSITOR_EXPLICIT_SYNC=1
+wayland_test "$OUT/runtime-wl8" "" COMPOSITOR_EXPLICIT_SYNC=1 CHAMELEON_SYNC_WAIT=1 FENCE_TEST_FORCE_WAIT=1
+vulkan_window "$OUT/runtime-vkw10" COMPOSITOR_EXPLICIT_SYNC=1
+vulkan_window "$OUT/runtime-vkw11" COMPOSITOR_EXPLICIT_SYNC=1 CHAMELEON_VULKAN_WSI=android
 # ...and on a kernel whose dmabufs can't be told apart: EGL and Vulkan
 # windows' buffers go by files of their own.
 (

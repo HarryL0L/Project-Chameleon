@@ -12,6 +12,7 @@
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -314,6 +315,19 @@ API void AImage_delete(AImage *image)
     image->reader->state[image->slot] = FREE;
     image->reader->acquired--;
     free(image);
+}
+/* Images given back with a fence for the next to draw into them, and those
+ * whose fence was still pending then. */
+API int fake_async_deletes, fake_async_pending;
+API void AImage_deleteAsync(AImage *image, int fence)
+{
+    if (fence >= 0) {
+        struct pollfd p = {.fd = fence, .events = POLLIN};
+        fake_async_deletes++;
+        fake_async_pending += poll(&p, 1, 0) == 0;
+        close(fence);
+    }
+    AImage_delete(image);
 }
 API void AImageReader_delete(AImageReader *r)
 {
