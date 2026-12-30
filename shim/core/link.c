@@ -86,6 +86,11 @@ static uint64_t g_presented_frame, g_presented_prev; /* newest frames handed to 
  * (g_vbl_ns: the last one counted). A completed flip is a vblank. */
 static uint32_t g_vbl_seq;
 static uint64_t g_vbl_ns, g_vbl_period;
+/* The latest time a program was told for a vblank or a page flip. The count
+ * above goes on at the mode's rate, a flip is on the display's own vsync, so
+ * a flip's time could be a little before a vblank already told; a CRTC's
+ * times never go back, and Weston ends itself if they do. */
+static uint64_t g_told_ns;
 #define VBL_EVENTS 16
 static struct vbl_event {
     int active;
@@ -421,8 +426,16 @@ static void vbl_flip_locked(uint64_t ts)
     }
 }
 
+static uint64_t told_locked(uint64_t ns)
+{
+    if (ns > g_told_ns)
+        g_told_ns = ns;
+    return ns;
+}
+
 static void vbl_send(const struct vbl_event *e, uint64_t ns)
 {
+    told_locked(ns);
     ssize_t n, want;
     if (e->type == DRM_EVENT_VBLANK) {
         struct drm_event_vblank ev = {.base = {.type = DRM_EVENT_VBLANK, .length = sizeof ev},
@@ -471,7 +484,7 @@ void link_vblank_locked(uint32_t refresh_mhz, uint32_t *seq, uint64_t *ns)
     g_vbl_period = 1000000000000ull / (refresh_mhz ? refresh_mhz : 60000);
     vbl_advance_locked(now_ns());
     *seq = g_vbl_seq;
-    *ns = g_vbl_ns;
+    *ns = told_locked(g_vbl_ns);
 }
 
 int link_vblank_event_locked(uint32_t seq, uint32_t type, uint64_t user_data, uint32_t crtc_id, int event_fd)
@@ -504,6 +517,9 @@ int link_vblank_sleep_locked(uint32_t seq, uint64_t give_up_ns)
 
 static void emit_flip_locked(uint64_t ts_ns)
 {
+    if (ts_ns < g_told_ns)
+        ts_ns = g_told_ns;
+    told_locked(ts_ns);
     vbl_flip_locked(ts_ns);
     struct drm_event_vblank ev = {
         .base = {.type = DRM_EVENT_FLIP_COMPLETE, .length = sizeof ev},

@@ -87,7 +87,11 @@ static volatile int g_no_latch; /* FRAME_DONE says -1: Android latched nothing (
 /* A display with its own vsync (VSYNC_PERIOD from g_vsync0): Android latches
  * a frame VSYNC_LATCH before a vsync, late by up to 3 ms (its load), shows it
  * on that vsync and sends its present fence (CHAM_PRESENTED). */
-#define VSYNC_PERIOD 8400000ull /* the display's real rate: nearly 1% off the mode's 120.00 Hz */
+#define VSYNC_SLOWER 8400000ull /* the display's real rate: nearly 1% off the mode's 120.00 Hz */
+#define VSYNC_FASTER 8265000ull
+static volatile uint64_t g_vsync_period = VSYNC_SLOWER;
+#define VSYNC_PERIOD g_vsync_period
+static volatile int g_late_latch; /* a frame still makes a refresh whose latch is late */
 #define VSYNC_LATCH 3000000ull
 static volatile uint64_t g_vsync0;
 /* The cursor plane as the app last heard it (CHAM_CURSOR), and how often. */
@@ -126,9 +130,12 @@ static void stub_vsync_frame(int c, uint64_t frame, uint32_t id)
 {
     static uint32_t rnd = 1;
     uint64_t v0 = g_vsync0, t = now_ns() + 500000; /* the copy */
-    uint64_t k = (t + VSYNC_LATCH - v0) / VSYNC_PERIOD + 1, vsync = v0 + k * VSYNC_PERIOD;
+    uint64_t k = (t + VSYNC_LATCH - v0 - (g_late_latch ? 2500000 : 0)) / VSYNC_PERIOD + 1;
+    uint64_t vsync = v0 + k * VSYNC_PERIOD;
     rnd = rnd * 1103515245u + 12345u;
     uint64_t latch = vsync - VSYNC_LATCH + (rnd >> 8) % 3000000;
+    if (latch < t)
+        latch = t;
     sleep_until(latch);
     struct cham_msg rel = {CHAM_RELEASE, id, 0, 0};
     cham_send(c, &rel, -1);
@@ -666,6 +673,50 @@ static void vsync_flips(int fd, uint32_t plane_id, uint32_t p_fb, const uint32_t
           g_recorded, worst_phase);
 }
 
+/* A compositor that draws again after a pause asks for the last vblank and
+ * then flips (Weston): the flip's time is never before that vblank's. The
+ * display is faster than its mode says, so in a pause the vblanks, counted
+ * at the mode's rate, come later than its real ones. */
+static void vblank_then_flip(int fd, uint32_t plane_id, uint32_t p_fb, const uint32_t *fbs)
+{
+    int ok = 1, flips = 0, back = 0;
+    uint64_t told = 0, worst = 0;
+    g_vsync_period = VSYNC_FASTER;
+    g_vsync0 = now_ns();
+    g_late_latch = 1;
+    for (int i = 0; i < 40 && ok; i++) { /* the display's own rate gets known */
+        flip_to(fd, plane_id, p_fb, fbs[i % 3]);
+        ok = wait_flip(fd, 200);
+    }
+    for (int i = 0; i < 100 && ok; i++) {
+        usleep(i % 3 ? 3000 + i * 131 % 9000 : 100000 + i * 777 % 9000);
+        drmVBlank v = {.request = {.type = DRM_VBLANK_RELATIVE}};
+        ok = drmWaitVBlank(fd, &v) == 0;
+        uint64_t t = (uint64_t)v.reply.tval_sec * 1000000 + (uint64_t)v.reply.tval_usec;
+        back += t < told;
+        told = t;
+        usleep(i * 53 % 1500);
+        g_recorded = 0;
+        g_record = 1;
+        flip_to(fd, plane_id, p_fb, fbs[i % 3]);
+        ok &= wait_flip(fd, 300);
+        g_record = 0;
+        t = g_flip_times[0] / 1000;
+        flips += ok;
+        if (t < told) {
+            back++;
+            worst = told - t > worst ? told - t : worst;
+        }
+        told = t;
+    }
+    usleep(30000);
+    g_vsync0 = 0;
+    g_late_latch = 0;
+    g_vsync_period = VSYNC_SLOWER;
+    CHECK(ok && flips == 100 && !back, "no time told is before the last one (%d flips, %d back, by %.2f ms at most)",
+          flips, back, (double)worst / 1e3);
+}
+
 /* Exports a syncobj made signalled as a sync file: 0, or the errno. */
 static void *first_fence(void *dev_path)
 {
@@ -1169,6 +1220,8 @@ int main(int argc, char **argv)
     drmModeAtomicAddProperty(req, crtc_id, p_mode, blob);
     CHECK(drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL) == 0, "back to 120 Hz");
     drmModeAtomicFree(req);
+    printf("a vblank asked for, then a flip\n");
+    vblank_then_flip(fd, plane_id, p_fb, fbs);
 
     printf("app reconnects\n");
     int added = g_buffers_added, accepts = g_accepts;
