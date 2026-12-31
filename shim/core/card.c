@@ -166,14 +166,20 @@ static void reap_closed(void)
     pthread_mutex_lock(&g_reap_lock);
     pthread_mutex_lock(&g_card_lock);
     for (struct fake_fd **q = &g_card_files; *q;) {
-        struct pollfd pfd = {(*q)->event_wfd, 0, 0};
-        if (poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLERR)) {
-            struct fake_fd *f = *q;
-            *q = f->next;
-            f->next = dead;
-            dead = f;
-        } else {
-            q = &(*q)->next;
+        struct pollfd p[64]; /* asked about in one go: this runs before every request */
+        nfds_t n = 0;
+        for (struct fake_fd *f = *q; f && n < sizeof p / sizeof p[0]; f = f->next)
+            p[n++] = (struct pollfd){f->event_wfd, 0, 0};
+        int any = poll(p, n, 0) > 0;
+        for (nfds_t i = 0; i < n; i++) {
+            if (any && (p[i].revents & POLLERR)) {
+                struct fake_fd *f = *q;
+                *q = f->next;
+                f->next = dead;
+                dead = f;
+            } else {
+                q = &(*q)->next;
+            }
         }
     }
     pthread_mutex_unlock(&g_card_lock);

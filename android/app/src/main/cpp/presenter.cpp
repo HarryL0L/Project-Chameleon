@@ -357,9 +357,6 @@ void on_complete(void *context, ASurfaceTransactionStats *stats)
 struct {
     unsigned presents, shown, skipped;
     int64_t since;
-    bool sample;          // read back the next copied frame's centre pixel
-    uint8_t pixel[4];     // ...last result
-    bool have_pixel;
 } g_stats;
 
 int64_t mono_ns()
@@ -376,14 +373,10 @@ void stats_log_locked()
         g_stats.since = now;
     if (now - g_stats.since < 5000000000)
         return;
-    char pixel[48] = "";
-    if (g_stats.have_pixel)
-        snprintf(pixel, sizeof pixel, "; centre pixel %u,%u,%u", g_stats.pixel[0], g_stats.pixel[1], g_stats.pixel[2]);
-    LOGI("last 5 s: %u presents, %u shown, %u skipped (no surface/buffer or copy failed); surface %dx%d%s",
-         g_stats.presents, g_stats.shown, g_stats.skipped, g_width, g_height, pixel);
+    LOGI("last 5 s: %u presents, %u shown, %u skipped (no surface/buffer or copy failed); surface %dx%d",
+         g_stats.presents, g_stats.shown, g_stats.skipped, g_width, g_height);
     g_stats = {};
     g_stats.since = now;
-    g_stats.sample = true;
 }
 
 // A frame that can't be shown: hand the buffer straight back and keep the
@@ -757,13 +750,6 @@ void present_copy_locked(uint32_t id, uint64_t frame, int fence, Buffer *buf, co
         bool same = pg->src.right - pg->src.left == x1 - x0 && pg->src.bottom - pg->src.top == y1 - y0;
         glBlitFramebuffer(pg->src.left, pg->src.top, pg->src.right, pg->src.bottom, x0, y0, x1, y1,
                           GL_COLOR_BUFFER_BIT, same ? GL_NEAREST : GL_LINEAR);
-    }
-    if (g_stats.sample) {
-        // Once per stats period: is the copied frame actually non-black?
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, p.fbo);
-        glReadPixels(p.width / 2, p.height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, g_stats.pixel);
-        g_stats.have_pixel = true;
-        g_stats.sample = false;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     int blit_fence = gpu_fence();
