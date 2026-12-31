@@ -206,7 +206,9 @@ an X server started in a session keeps `tty`, as after `startx`
   the fence of its GPU work, and so does a dmabuf a program hands the
   compositor itself (Xwayland's glamor). No driver makes a reader wait,
   though: only for a buffer whose reader has asked for its fences (KWin
-  does for each frame) is the wait left to it. A compositor that offers
+  does for each frame) is the wait left to it. From then on the writer leaves
+  its fences in a mailbox, a socket `chameleon-kernel` empties before it
+  answers anyone, and doesn't wait for a reply. A compositor that offers
   `zwp_linux_explicit_synchronization_v1` (Weston) gets each window frame's
   fence with the frame, and gives the buffer back with the fence of its own
   work, which the next frame drawn into it waits for. Otherwise, and for X11

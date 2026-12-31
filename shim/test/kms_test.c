@@ -1863,6 +1863,68 @@ int main(int argc, char **argv)
         CHECK(cham_dmabuf_write_fence && cham_dmabuf_write_fence(sfd, w2[0]) == 1, "the next writer is told its fence is asked for");
         ok = write(w[1], "x", 1) == 1;
         CHECK(ok && poll(&sp, 1, 0) == 0, "the first work done: still not ready, the second is pending");
+        {
+            /* From here the writer's fences go into the mailbox. Another
+             * process is the writer: whoever hears from it that a frame is
+             * there must find that frame's fence. */
+            struct gbm_bo *mbo[2];
+            int mfd[2], say[2], ack[2], missed = 0, late = 0;
+            ok = pipe(say) == 0 && pipe(ack) == 0;
+            for (int i = 0; i < 2; i++) {
+                mbo[i] = gbm_bo_create(gbm, 64, 64, GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING);
+                mfd[i] = gbm_bo_get_fd(mbo[i]);
+                struct pollfd ask = {.fd = mfd[i], .events = POLLIN};
+                poll(&ask, 1, 0); /* a reader asks for this buffer's fences */
+            }
+            int work[2][2], frames = 2000;
+            ok = ok && pipe(work[0]) == 0 && pipe(work[1]) == 0;
+            pid_t writer = fork();
+            if (writer == 0) {
+                char c;
+                int good = 1;
+                for (int i = 0; i < frames && good; i++) {
+                    good = cham_dmabuf_write_fence(mfd[i % 2], work[i % 2][0]) == 1 && write(say[1], "x", 1) == 1 &&
+                           read(ack[0], &c, 1) == 1;
+                }
+                _exit(!good);
+            }
+            pid_t other = fork();
+            for (int i = 1; other == 0; i++) { /* a third one asks all the time: it empties the mailbox too */
+                struct pollfd ask = {.fd = mfd[i % 2], .events = POLLIN};
+                poll(&ask, 1, 0);
+            }
+            for (int i = 0; i < frames; i++) {
+                char c;
+                struct pollfd heard = {.fd = say[0], .events = POLLIN}, ask = {.fd = mfd[i % 2], .events = POLLIN};
+                if (poll(&heard, 1, 5000) != 1 || read(say[0], &c, 1) != 1) {
+                    ok = 0;
+                    break;
+                }
+                missed += poll(&ask, 1, 0) != 0; /* its work isn't done */
+                if (write(work[i % 2][1], "x", 1) != 1 || poll(&ask, 1, 1000) != 1)
+                    late++;
+                if (read(work[i % 2][0], &c, 1) != 1 || write(ack[1], "x", 1) != 1)
+                    ok = 0;
+            }
+            int mst = -1;
+            waitpid(writer, &mst, 0);
+            kill(other, SIGKILL);
+            waitpid(other, NULL, 0);
+            CHECK(ok && mst == 0 && !missed && !late,
+                  "%d frames of another process: the reader finds each one's fence (%d missed), and its end (%d late)",
+                  frames, missed, late);
+            /* Nobody asks for a while: more fences than the mailbox holds. */
+            int full = 1;
+            for (int i = 0; i < 3000; i++)
+                full = full && cham_dmabuf_write_fence(mfd[0], work[0][0]) == 1;
+            struct pollfd ask = {.fd = mfd[0], .events = POLLIN};
+            CHECK(full && poll(&ask, 1, 0) == 0 && write(work[0][1], "x", 1) == 1 && poll(&ask, 1, 1000) == 1,
+                  "a full mailbox: every fence is still taken");
+            for (int i = 0; i < 2; i++) {
+                close(say[i]), close(ack[i]), close(work[0][i]), close(work[1][i]), close(mfd[i]);
+                gbm_bo_destroy(mbo[i]);
+            }
+        }
         pid_t waiter = fork();
         if (waiter == 0) { /* another program with the buffer waits for it */
             struct pollfd cp = {.fd = sfd, .events = POLLIN};

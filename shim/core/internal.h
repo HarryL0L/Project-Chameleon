@@ -281,6 +281,8 @@ enum {
     CARD_DMABUF,   /* id = DMABUF_* | argument << 8, a and b = st_dev and st_ino of a
                     * dmabuf, maybe + a fence: see dmabuf.c. -ENOENT if it isn't
                     * one of the session's buffers */
+    CARD_MAILBOX,  /* -> 0 and a socket that takes CARD_DMABUF requests of DMABUF_WRITE
+                    * without an answer (dmabuf.c), or -errno */
     CARD_REPORT,   /* -> 0 and a file with the session's report (report.c), to read */
     CARD_DONE = 100,
     /* While an ioctl runs the service may ask its caller, as the kernel's
@@ -321,6 +323,8 @@ enum {
 };
 /* Takes over `fence` (-1 if none came); *out gets an fd for the caller, or -1. */
 int64_t dmabuf_sync(dev_t dev, ino_t ino, int op, unsigned arg, int fence, int *out);
+int dmabuf_mailbox(void); /* the end programs write to (ours still), or -1 */
+void dmabuf_report(FILE *out);
 int is_sync_file(int fd); /* kms.c */
 /* Under g_lock: a new fd of a fence that has signalled (-1 if none has
  * been seen yet), and handing back one we are done with (kept as that).

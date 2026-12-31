@@ -17,6 +17,13 @@
  * buffer wait; nothing does that here, so the answer tells whether the
  * buffer's reader has ever asked for its fences. If not, the writer waits
  * for its work itself before it hands the buffer on, as it always did.
+ *
+ * A writer that has been told so once for a buffer needs no more answers: it
+ * leaves its next fences in the mailbox, a socket every program writes to,
+ * and goes on. Every call below empties the mailbox before it looks at a
+ * buffer. A message is in the socket when its send returns, so whoever asks
+ * about a frame after hearing of it finds its fence, as on Linux, where the
+ * driver attaches it before the program's submit returns.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -26,6 +33,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -164,9 +172,69 @@ static void add_locked(int *slot, int fence)
     *slot = fence;
 }
 
+/* ---- the mailbox ---- */
+
+/* Held from taking a message out until its fence is with its buffer: a call
+ * that finds the mailbox empty must also find what was in it. Taken before
+ * g_lock. */
+static pthread_mutex_t g_mail_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_mail[2] = {-1, -1}; /* read, write */
+static uint64_t g_left, g_answered;
+
+int dmabuf_mailbox(void)
+{
+    pthread_mutex_lock(&g_mail_lock);
+    if (g_mail[0] < 0 && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, g_mail) != 0)
+        g_mail[0] = g_mail[1] = -1;
+    int fd = g_mail[1];
+    pthread_mutex_unlock(&g_mail_lock);
+    return fd;
+}
+
+static void write_fence(struct cham_bo *bo, int fence)
+{
+    pthread_mutex_lock(&g_lock);
+    add_locked(&bo->fence[0], fence);
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void empty_mailbox(void)
+{
+    struct cham_msg m;
+    int fence, r;
+    pthread_mutex_lock(&g_mail_lock);
+    /* What came before this call is far less than the limit, which only keeps
+     * a program that never stops writing from holding the others up. */
+    for (int i = 0; g_mail[0] >= 0 && i < 4096; i++) {
+        r = cham_recv(g_mail[0], &m, &fence);
+        if (r != 1 && r != -EPROTO)
+            break;
+        if (r != 1 || fence < 0)
+            continue;
+        struct cham_bo *bo = ahb_bo_for_dmabuf((dev_t)m.a, (ino_t)m.b);
+        if (bo) {
+            write_fence(bo, fence);
+            cham_bo_unref(bo);
+            g_left++;
+        } else {
+            close(fence); /* the buffer has gone */
+        }
+    }
+    pthread_mutex_unlock(&g_mail_lock);
+}
+
+void dmabuf_report(FILE *out)
+{
+    pthread_mutex_lock(&g_mail_lock);
+    fprintf(out, "fences of finished frames: %llu left in the mailbox, %llu given in a call that was waited for\n",
+            (unsigned long long)g_left, (unsigned long long)__atomic_load_n(&g_answered, __ATOMIC_RELAXED));
+    pthread_mutex_unlock(&g_mail_lock);
+}
+
 int64_t dmabuf_sync(dev_t dev, ino_t ino, int op, unsigned arg, int fence, int *out)
 {
     *out = -1;
+    empty_mailbox();
     struct cham_bo *bo = ahb_bo_for_dmabuf(dev, ino);
     if (!bo) {
         if (fence >= 0)
@@ -218,6 +286,7 @@ int64_t dmabuf_sync(dev_t dev, ino_t ino, int op, unsigned arg, int fence, int *
         fence = -1;
         break;
     case DMABUF_WRITE:
+        __atomic_add_fetch(&g_answered, 1, __ATOMIC_RELAXED);
         if (fence >= 0)
             add_locked(&bo->fence[0], fence);
         fence = -1;

@@ -358,6 +358,11 @@ static void handle(struct caller *c, const struct cham_msg *m, int fd)
             close(out);
         break;
     }
+    case CARD_MAILBOX: {
+        int box = dmabuf_mailbox();
+        answer(c, box >= 0 ? 0 : -EMFILE, box);
+        break;
+    }
     case CARD_REPORT: {
         /* a file, not a pipe: the report is longer than a pipe holds */
         int mem = (int)syscall(__NR_memfd_create, "chameleon-report", 1u /* MFD_CLOEXEC */);

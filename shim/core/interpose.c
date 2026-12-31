@@ -269,6 +269,8 @@ static struct known {
 } g_known[KNOWN];
 static unsigned g_known_next;
 
+static int g_mailbox = -1; /* the service's (dmabuf.c); -1: not asked for, -2: none. Under g_conn_lock */
+
 static void lock_conn(void) { pthread_mutex_lock(&g_conn_lock); }
 static void unlock_conn(void) { pthread_mutex_unlock(&g_conn_lock); }
 
@@ -283,6 +285,9 @@ static void disconnect_locked(void)
     if (g_conn >= 0)
         close(g_conn);
     g_conn = -1;
+    if (g_mailbox >= 0)
+        close(g_mailbox);
+    g_mailbox = -1;
     memset(g_known, 0, sizeof g_known); /* a new service has new files */
 }
 
@@ -733,44 +738,96 @@ int fstat64(int fd, struct stat64 *st)
 
 #define NOT_OURS (-2)
 
-/* Asks the service about the dmabuf `fd`; NOT_OURS unless it can be one of
- * the session's buffers and the service knows it. A dmabuf's stat() names the
- * one filesystem all dmabufs are on, so any other file costs an fstat(). */
-static int64_t dmabuf_call(int fd, int op, unsigned arg, int fence, int *out)
+/* The request about the dmabuf `fd`; 0 if it can't be one of the session's
+ * buffers. A dmabuf's stat() names the one filesystem all dmabufs are on, so
+ * any other file costs an fstat(). */
+static int dmabuf_request(int fd, int op, unsigned arg, struct cham_msg *req)
 {
     dev_t dev = __atomic_load_n(&g_dmabuf_dev, __ATOMIC_RELAXED);
     struct stat st;
+    if (!dev || fd < 0 || real_fstat(fd, &st) != 0 || st.st_dev != dev)
+        return 0;
+    *req = (struct cham_msg){CARD_DMABUF, (uint32_t)op | arg << 8, (uint64_t)st.st_dev, (uint64_t)st.st_ino};
+    return 1;
+}
+
+/* Asks the service about the dmabuf `fd`; NOT_OURS unless it knows it. */
+static int64_t dmabuf_call(int fd, int op, unsigned arg, int fence, int *out)
+{
+    struct cham_msg req;
     if (out)
         *out = -1;
-    if (!dev || fd < 0 || real_fstat(fd, &st) != 0 || st.st_dev != dev)
+    if (!dmabuf_request(fd, op, arg, &req))
         return NOT_OURS;
-    struct cham_msg req = {CARD_DMABUF, (uint32_t)op | arg << 8, (uint64_t)st.st_dev, (uint64_t)st.st_ino};
     lock_conn();
     int64_t ret = call_locked(req, fence, NULL, out);
     unlock_conn();
     return ret == -ENOENT || ret == -ENODEV ? NOT_OURS : ret;
 }
 
-int cham_dmabuf_write_fence(int dmabuf, int fence)
+/* The buffers whose readers ask for their fences, as the service said: their
+ * writers need no answer any more. As with g_known, inode numbers aren't
+ * reused. Under g_conn_lock. */
+static struct {
+    dev_t dev;
+    ino_t ino;
+} g_watched[KNOWN];
+static unsigned g_watched_next;
+
+/* Leaves the fence in the service's mailbox (dmabuf.c). 1 if it is in; 0 when
+ * the service must be asked: the mailbox is full, or the service is gone. */
+static int leave_fence_locked(const struct cham_msg *req, int fence)
+{
+    if (connect_locked() < 0)
+        return 0;
+    if (g_mailbox == -1) {
+        struct cham_msg ask = {CARD_MAILBOX, 0, 0, 0};
+        int box;
+        if (call_locked(ask, -1, NULL, &box) != 0 || box < 0)
+            box = -2; /* none: not asked again */
+        g_mailbox = box;
+    }
+    return g_mailbox >= 0 && cham_send(g_mailbox, req, fence) == 0;
+}
+
+/* The caller has drawn into `dmabuf` until `fence`. 0 if the reader waits for
+ * that, else why the caller must (cham_shim.h). */
+static int write_fence(int dmabuf, int fence)
 {
     static int always = -1; /* CHAMELEON_SYNC_WAIT=1: writers never leave the wait to the reader */
     if (always < 0) {
         const char *e = getenv("CHAMELEON_SYNC_WAIT");
         always = e && *e == '1';
     }
-    return dmabuf_call(dmabuf, DMABUF_WRITE, 0, fence, NULL) == 1 && !always;
+    struct cham_msg req;
+    if (!dmabuf_request(dmabuf, DMABUF_WRITE, 0, &req))
+        return always ? 2 : 3;
+    lock_conn();
+    int known = 0;
+    for (int i = 0; i < KNOWN && !known; i++)
+        known = g_watched[i].ino && g_watched[i].ino == (ino_t)req.b && g_watched[i].dev == (dev_t)req.a;
+    if (known && !always && fence >= 0 && leave_fence_locked(&req, fence)) {
+        unlock_conn();
+        return 0;
+    }
+    int64_t ret = call_locked(req, fence, NULL, NULL);
+    if (ret == 1 && !known) {
+        g_watched[g_watched_next % KNOWN].dev = (dev_t)req.a;
+        g_watched[g_watched_next++ % KNOWN].ino = (ino_t)req.b;
+    }
+    unlock_conn();
+    return always ? 2 : ret == 1 ? 0 : ret == 0 ? 1 : 3;
+}
+
+int cham_dmabuf_write_fence(int dmabuf, int fence)
+{
+    return write_fence(dmabuf, fence) == 0;
 }
 
 /* The same, saying why the caller is left to wait (cham_shim.h). */
 int cham_dmabuf_write_fence_why(int dmabuf, int fence, int *why)
 {
-    static int always = -1;
-    if (always < 0) {
-        const char *e = getenv("CHAMELEON_SYNC_WAIT");
-        always = e && *e == '1';
-    }
-    int64_t ret = dmabuf_call(dmabuf, DMABUF_WRITE, 0, fence, NULL);
-    *why = always ? 2 : ret == 1 ? 0 : ret == 0 ? 1 : 3;
+    *why = write_fence(dmabuf, fence);
     return *why == 0;
 }
 
