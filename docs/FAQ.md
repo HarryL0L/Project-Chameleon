@@ -70,7 +70,8 @@ KWin (Plasma) is what every change is tried with. GNOME Shell, sway, Weston,
 Hyprland and COSMIC have run on the same device layer, with far less
 testing. They need builds with their DRM backend and libinput; Termux's own
 sway and Weston packages are built without them, so they don't start on
-Chameleon as packaged. XFCE is an X11 desktop and hasn't been tried.
+Chameleon as packaged. XFCE is an X11 desktop: it has run on a
+plain Xorg on Chameleon's card, which also needs a build of its own.
 
 ## Desktop OpenGL apps run slowly or say llvmpipe
 
