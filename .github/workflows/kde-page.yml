@@ -1,0 +1,72 @@
+name: KDE page
+
+# Copies the KDE packages from the page they are published on
+# (github.com/BullyMaguire-lol/termux-packages, release "kde") to the release
+# "kde" here, whenever they changed. Runs once a day, or by "Run workflow" on
+# the Actions tab. GitHub switches the daily run off after 60 days without a
+# commit; the Actions tab then has a button to switch it on again.
+on:
+  schedule:
+    - cron: "23 14 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: kde-page
+
+jobs:
+  copy:
+    if: github.repository == 'HarryL0L/Project-Chameleon' # not in forks
+    permissions:
+      contents: write # the release page
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE: BullyMaguire-lol/termux-packages
+    steps:
+      - name: Copy the packages if they changed
+        shell: bash # with pipefail
+        run: |
+          # asset REPO NAME FIELD: a field of a file on that repository's page
+          asset() {
+            gh api "repos/$1/releases/tags/kde" \
+              --jq ".assets[] | select(.name == \"$2\") | .$3 // empty"
+          }
+          rename() {
+            gh api -X PATCH "repos/$GH_REPO/releases/assets/$1" -f name="$2" > /dev/null
+          }
+
+          # the source page's text, with this page's download link
+          gh api "repos/$SOURCE/releases/tags/kde" --jq .body | tr -d '\r' \
+            | sed "s|$SOURCE/releases/download/|$GH_REPO/releases/download/|g" > page.md
+          digest="$(asset "$SOURCE" kde-aarch64.tar digest)"
+          if [ -z "$digest" ]; then
+            echo "::error::no kde-aarch64.tar on $SOURCE's page"
+            exit 1
+          fi
+
+          # not "latest": that stays Chameleon's own release
+          gh release view kde > /dev/null 2>&1 \
+            || gh release create kde --latest=false --target main \
+                 --title "KDE Plasma for Chameleon" --notes-file page.md
+
+          if [ "$(asset "$GH_REPO" kde-aarch64.tar digest)" = "$digest" ]; then
+            echo "The packages here are the newest."
+          else
+            gh release download kde -R "$SOURCE" -p kde-aarch64.tar -O kde-aarch64-new.tar
+            echo "${digest#sha256:}  kde-aarch64-new.tar" | sha256sum -c
+            gh release upload kde kde-aarch64-new.tar --clobber
+            # the build that is there now stays as the previous one
+            now="$(asset "$GH_REPO" kde-aarch64.tar id)"
+            if [ -n "$now" ]; then
+              if [ -n "$(asset "$GH_REPO" kde-aarch64-previous.tar id)" ]; then
+                gh release delete-asset kde kde-aarch64-previous.tar --yes
+              fi
+              rename "$now" kde-aarch64-previous.tar
+            fi
+            rename "$(asset "$GH_REPO" kde-aarch64-new.tar id)" kde-aarch64.tar
+          fi
+          gh release edit kde --notes-file page.md

@@ -52,8 +52,21 @@ rendering; see [issue #20](https://github.com/HarryL0L/Project-Chameleon/issues/
 ## Where do I get KDE? `startplasma-wayland` or `kwin_wayland` isn't found
 
 Termux's own repository has KDE only for X11 (`kwin-x11`). Chameleon needs
-KWin's Wayland compositor. The release page has those packages as one
-archive, and the release notes have the install steps.
+KWin's Wayland compositor. The
+[KDE packages page](https://github.com/HarryL0L/Project-Chameleon/releases/tag/kde)
+has KDE Plasma with it, and the commands to install it. The page is updated
+on its own, not with Chameleon's releases, and its links stay the same.
+
+## KDE stopped working after `pkg upgrade`, or its packages don't install
+
+Termux updated something the KDE packages are built against, or replaced one
+of them with its own. Run the commands on the
+[KDE packages page](https://github.com/HarryL0L/Project-Chameleon/releases/tag/kde)
+again: they install its newest build over what is there. If that doesn't
+help, the page is waiting for a rebuild.
+
+The KDE archive attached to Chameleon 0.2.0 is too old for today's Termux.
+Use the page instead.
 
 ## How is this different from Termux:X11?
 
