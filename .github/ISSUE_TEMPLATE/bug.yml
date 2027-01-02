@@ -43,7 +43,7 @@ body:
     attributes:
       label: KDE packages
       options:
-        - The ones from the release page
+        - The ones from the KDE packages page
         - Built myself
         - Not using KDE
     validations:

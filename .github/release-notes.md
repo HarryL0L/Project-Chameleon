@@ -9,10 +9,9 @@
 | `chameleon.apk` | The Chameleon app: the desktop's screen, plus touch, mouse and keyboard input |
 | `chameleon-shareduid.apk` | The same app, sharing Termux's user and running inside Termux's process: for phones that otherwise keep the desktop on their slowest cores (Samsung's One UI). Only for Termux from GitHub; see below |
 | `{{DEB}}` | The Termux side: the `chameleon` launcher and the device layer the compositor runs on |
-| `debs-aarch64-….tar` | Plasma 6.8.3 for this release, as Termux packages: KWin's Wayland compositor, a Wayland Plasma session, Xwayland built to draw on the GPU, libinput and the rest of the Plasma set. Termux's own repository doesn't have these yet |
 | `SHA256SUMS` | Checksums of the two apps and the Chameleon `.deb` |
 
-The KDE packages are built from [BullyMaguire-lol/termux-packages `dev/kwin-wayland`](https://github.com/BullyMaguire-lol/termux-packages/tree/dev/kwin-wayland).
+KDE Plasma has a page of its own, updated apart from Chameleon's releases: **[KDE packages](https://github.com/HarryL0L/Project-Chameleon/releases/tag/kde)**. It has KWin's Wayland compositor, the rest of Plasma and an Xwayland that draws on the GPU, which Termux's own repository doesn't have yet. The steps below download it.
 
 ## Install
 
@@ -23,12 +22,12 @@ The KDE packages are built from [BullyMaguire-lol/termux-packages `dev/kwin-wayl
    ```sh
    termux-setup-storage          # once, so Termux can read Downloads
    pkg install x11-repo          # Termux's repository with the KDE packages
-   pkg upgrade                   # the Plasma packages are built against current Termux
-   cd /sdcard/Download
-   rm -rf debs                   # a folder left by an earlier install
-   tar xf debs-aarch64-*.tar     # makes the folder debs/
-   rm -f debs/*-static_* debs/*-cross-tools_*   # only needed for building software
-   apt install ./{{DEB}} ./debs/*.deb
+   pkg upgrade                   # the KDE packages are built against current Termux
+   cd ~
+   curl -LO https://github.com/HarryL0L/Project-Chameleon/releases/download/kde/kde-aarch64.tar
+   tar xf kde-aarch64.tar        # makes the folder kde-debs/
+   apt install --reinstall /sdcard/Download/{{DEB}} ./kde-debs/*.deb
+   rm -rf kde-aarch64.tar kde-debs
    ```
 
    apt fetches everything else these need from Termux's repositories.
@@ -48,7 +47,7 @@ The KDE packages are built from [BullyMaguire-lol/termux-packages `dev/kwin-wayl
 
 5. Switch to the Chameleon app. Tap the Chameleon icon (drag it anywhere) for the keyboard and the settings (direct touch or trackpad, orientation, keyboard behaviour).
 
-> **Updating Termux:** a later `pkg upgrade` can replace these KDE packages with Termux's own versions, once Termux ships newer ones. If KWin or Plasma stops working after an upgrade, install the debs from the newest Chameleon release again.
+> **Updating Termux:** a later `pkg upgrade` can break the KDE packages or replace them with Termux's own versions. If KWin or Plasma stops working after an upgrade, run the commands on the [KDE packages page](https://github.com/HarryL0L/Project-Chameleon/releases/tag/kde) again.
 
 ## New since v0.1.0
 

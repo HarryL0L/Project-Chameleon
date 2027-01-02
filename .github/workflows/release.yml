@@ -2,7 +2,8 @@ name: Release
 
 # Only on request: pushing a version tag (v0.1.0), or "Run workflow" on the
 # Actions tab. Creates a draft release with the two apps and the Chameleon .deb;
-# attach the KDE debs to the draft, check the notes, then publish it.
+# check the notes, then publish it. The KDE packages have their own page
+# (kde-page.yml).
 on:
   push:
     tags: ["v*"]

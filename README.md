@@ -78,8 +78,8 @@ You need Termux (from [GitHub](https://github.com/termux/termux-app/releases)
 or [F-Droid](https://f-droid.org/packages/com.termux/)) with KWin's Wayland
 compositor installed, and a phone that meets the list above. Termux's own
 repository doesn't have that KWin yet; the
-[release page](https://github.com/HarryL0L/Project-Chameleon/releases/latest)
-has the packages and the steps to install them.
+[KDE packages page](https://github.com/HarryL0L/Project-Chameleon/releases/tag/kde)
+has KDE Plasma with it and the commands to install or update it.
 
 1. Download `chameleon.apk` and the `chameleon` package from the
    [latest release](https://github.com/HarryL0L/Project-Chameleon/releases/latest).
